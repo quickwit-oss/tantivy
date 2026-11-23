@@ -11,13 +11,12 @@
 use std::fmt::Debug;
 use std::io;
 
-use columnar::ColumnType;
 use common::StrictlySortedU32Slice;
 use datasketches::hll::Coupon;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use super::term_ord_accumulator::TermOrdAccumulator;
-use super::{CardinalityAggReqData, CardinalityCollector};
+use super::{coupon_from_str_bytes, CardinalityAggReqData, CardinalityCollector};
 use crate::aggregation::agg_data::AggregationsSegmentCtx;
 use crate::aggregation::intermediate_agg_result::{
     IntermediateAggregationResult, IntermediateAggregationResults, IntermediateMetricResult,
@@ -93,10 +92,8 @@ impl<S: TermOrdAccumulator> Debug for SegmentStrCardinalityCollector<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("SegmentStrCardinalityCollector")
             .field("num_buckets", &self.buckets.len())
-            .field(
-                "missing_value_for_accessor",
-                &self.req_data.missing_value_for_accessor,
-            )
+            .field("missing_term_ord", &self.req_data.missing_term_ord)
+            .field("missing_coupon", &self.req_data.missing_coupon)
             .finish()
     }
 }
@@ -122,25 +119,12 @@ fn build_coupon_cache<S: TermOrdAccumulator>(
     let mut coupons: Vec<Coupon> = Vec::with_capacity(term_ords.len());
     let all_term_ords_found: bool =
         dictionary.sorted_ords_to_term_cb(&term_ords, &mut |term_bytes| {
-            let coupon: Coupon = Coupon::from_value(term_bytes);
+            let coupon: Coupon = coupon_from_str_bytes(term_bytes);
             coupons.push(coupon);
         })?;
     assert!(all_term_ords_found);
 
     Ok(CouponCache::new(term_ords, coupons))
-}
-
-/// The coupon of the `missing` parameter of the request.
-fn missing_value_coupon(missing_key: &Key) -> Coupon {
-    if let Key::Str(missing_value_str) = missing_key {
-        return Coupon::from_value(missing_value_str.as_bytes());
-    }
-    // See https://github.com/quickwit-oss/tantivy/issues/2891
-    // A missing key with a type different from Str will not work as intended
-    // for the moment.
-    //
-    // Right now this is just a partial workaround.
-    Coupon::from_value("__tantivy_missing_non_str__".as_bytes())
 }
 
 fn append_to_sketch(
@@ -214,13 +198,13 @@ impl<S: TermOrdAccumulator + 'static> SegmentAggregationCollector
                 "the same bucket should not be finalized twice.".to_string(),
             ));
         };
-        let mut cardinality = CardinalityCollector::new(ColumnType::Str as u8);
+        let mut cardinality = CardinalityCollector::default();
         if let Some(coupon_cache) = self.coupon_cache.as_ref() {
             append_to_sketch(&term_ords, coupon_cache, &mut cardinality);
         }
         if self.has_missing_value(bucket_id) {
-            if let Some(missing_key) = req_data.req.missing.as_ref() {
-                cardinality.insert_coupon(missing_value_coupon(missing_key));
+            if let Some(missing_coupon) = req_data.missing_coupon {
+                cardinality.insert_coupon(missing_coupon);
             }
         }
         results.push(
@@ -256,8 +240,12 @@ impl<S: TermOrdAccumulator + 'static> SegmentAggregationCollector
         // BitSet path.
         term_ords.maybe_compact();
         term_ords.extend_from_iter(loaded.values.iter().copied());
-        if self.req_data.missing_value_for_accessor.is_some() {
-            self.has_missing_value[parent_bucket_id as usize] |= loaded.num_docs_without_value > 0;
+        if loaded.num_docs_without_value > 0 {
+            if let Some(missing_term_ord) = self.req_data.missing_term_ord {
+                term_ords.insert(missing_term_ord);
+            } else if self.req_data.missing_coupon.is_some() {
+                self.has_missing_value[parent_bucket_id as usize] = true;
+            }
         }
         Ok(())
     }
@@ -272,7 +260,7 @@ impl<S: TermOrdAccumulator + 'static> SegmentAggregationCollector
             self.buckets.resize_with(max_bucket as usize + 1, || {
                 Some(S::new(max_term_ord_inclusive))
             });
-            if self.req_data.missing_value_for_accessor.is_some() {
+            if self.req_data.missing_coupon.is_some() {
                 self.has_missing_value.resize(self.buckets.len(), false);
             }
         }
@@ -290,8 +278,9 @@ impl<S: TermOrdAccumulator + 'static> SegmentAggregationCollector
             return None;
         }
         // The sketch isn't built until finalization; the term_ord set's len is
-        // the exact distinct count of the terms. The missing value counts for one more, even if it
-        // is equal to one of the terms.
+        // the exact distinct count of dictionary terms (including an in-dictionary
+        // `missing` key), and `has_missing_value` is only set when `missing` is
+        // disjoint from the dictionary.
         let term_ords = self.buckets.get(bucket_id as usize)?.as_ref()?;
         let num_distinct_values: usize =
             term_ords.len() + usize::from(self.has_missing_value(bucket_id));
