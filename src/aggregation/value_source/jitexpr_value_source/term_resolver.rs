@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use columnar::Dictionary;
+use columnar::{Dictionary, StrTermCache};
 use rustc_hash::FxHashMap;
 
 use crate::{TantivyError, COLLECT_BLOCK_BUFFER_LEN};
@@ -20,7 +20,7 @@ pub(super) enum TermResolver {
     /// Not a text input.
     None,
     /// All of the terms of the dictionary, decoded upfront. The arena index is the term ord.
-    Full(TermArena),
+    Full(StrTermCache),
     /// Terms decoded on demand, cached across blocks.
     Cached(CachedTerms),
 }
@@ -29,7 +29,8 @@ impl TermResolver {
     /// Decodes the whole dictionary if it is small, and decodes terms on demand otherwise.
     pub(super) fn for_dictionary(term_dictionary: Arc<Dictionary>) -> crate::Result<TermResolver> {
         if term_dictionary.num_terms() <= FULL_DECODE_MAX_NUM_TERMS {
-            let all_terms = decode_all_terms(&term_dictionary)?;
+            let all_terms = StrTermCache::from_dictionary(&term_dictionary)
+                .map_err(|_| corrupted_dictionary())?;
             return Ok(TermResolver::Full(all_terms));
         }
         Ok(TermResolver::Cached(CachedTerms::new(
@@ -75,70 +76,8 @@ impl TermResolver {
     }
 }
 
-/// Decodes all of the terms of `term_dictionary`. The term of term ord `i` gets index `i`.
-fn decode_all_terms(term_dictionary: &Dictionary) -> crate::Result<TermArena> {
-    let num_terms = term_dictionary.num_terms();
-    let mut all_terms = TermArena::with_num_terms(num_terms);
-    // The stream returns the terms in term ord order, starting at 0.
-    let mut term_stream = term_dictionary.stream()?;
-    while term_stream.advance() {
-        let term = std::str::from_utf8(term_stream.key()).map_err(|_| corrupted_dictionary())?;
-        all_terms.push(term);
-    }
-    if all_terms.num_terms() != num_terms {
-        return Err(corrupted_dictionary());
-    }
-    Ok(all_terms)
-}
-
 fn corrupted_dictionary() -> TantivyError {
     TantivyError::InternalError("fast-field string dictionary is corrupted".to_string())
-}
-
-/// Terms concatenated in a single buffer.
-pub(super) struct TermArena {
-    buffer: String,
-    /// `buffer[offsets[idx]..offsets[idx + 1]]` is the term of index `idx`.
-    ///
-    /// Invariant: `offsets[0] == 0`, and `offsets.len() == num_terms() + 1`.
-    offsets: Vec<usize>,
-}
-
-impl TermArena {
-    fn with_num_terms(num_terms: usize) -> TermArena {
-        let mut offsets = Vec::with_capacity(num_terms + 1);
-        offsets.push(0);
-        TermArena {
-            buffer: String::new(),
-            offsets,
-        }
-    }
-
-    fn num_terms(&self) -> usize {
-        self.offsets.len() - 1
-    }
-
-    fn num_bytes(&self) -> usize {
-        self.buffer.len()
-    }
-
-    /// Appends `term` and returns its index.
-    fn push(&mut self, term: &str) -> usize {
-        let idx = self.num_terms();
-        self.buffer.push_str(term);
-        self.offsets.push(self.buffer.len());
-        idx
-    }
-
-    #[inline]
-    fn get(&self, idx: usize) -> &str {
-        &self.buffer[self.offsets[idx]..self.offsets[idx + 1]]
-    }
-
-    fn clear(&mut self) {
-        self.buffer.clear();
-        self.offsets.truncate(1);
-    }
 }
 
 /// Terms decoded on demand, cached across blocks.
@@ -154,7 +93,7 @@ pub(super) struct CachedTerms {
     max_num_terms: usize,
     /// Term ord -> index of its term in `arena`.
     ord_to_idx: FxHashMap<u64, usize>,
-    arena: TermArena,
+    arena: StrTermCache,
     /// Scratch buffer: the term ords of the block missing from the cache.
     missing_ords: Vec<u64>,
     /// Scratch buffer: the bytes of a term decoded by `term_for_ord`.
@@ -175,7 +114,7 @@ impl CachedTerms {
             max_num_bytes,
             max_num_terms,
             ord_to_idx: FxHashMap::default(),
-            arena: TermArena::with_num_terms(0),
+            arena: StrTermCache::with_num_terms(0),
             missing_ords: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
             term_bytes: Vec::new(),
             doc_term_idx: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
