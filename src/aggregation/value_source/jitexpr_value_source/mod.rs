@@ -9,8 +9,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use columnar::{ColumnType, DynamicColumnHandle};
-use jitexpr::ast::{infer_types, infer_types_with_target, InferredTypeSet, TypeError, UntypedExpr};
-use jitexpr::compile::CompiledFn;
+use jitexpr::ast::{
+    InferredTypeSet, TypeError, UntypedExpr, VariablePresenceCondition, infer_types,
+    infer_types_with_target, required_presence,
+};
+use jitexpr::compile::{CompiledFn, TypedVariable};
 use jitexpr::types::VarType;
 
 use self::input_column::InputColumn;
@@ -52,13 +55,20 @@ use crate::{SegmentReader, TantivyError};
 #[derive(Clone, Debug)]
 pub struct JitExprValueSourceProvider {
     expression: UntypedExpr,
+    /// A necessary condition on the presence of the variables for `expression` to produce a
+    /// value.
+    required_presence: VariablePresenceCondition,
 }
 
 impl JitExprValueSourceProvider {
     /// Creates a provider. Returns an error if the expression is not well typed.
     pub fn new(expression: UntypedExpr) -> Result<JitExprValueSourceProvider, TypeError> {
         infer_types(&expression)?;
-        Ok(JitExprValueSourceProvider { expression })
+        let required_presence = required_presence(&expression);
+        Ok(JitExprValueSourceProvider {
+            expression,
+            required_presence,
+        })
     }
 
     /// Returns the expression evaluated by this provider.
@@ -164,12 +174,51 @@ impl JitExprValueSourceProvider {
             }
             inputs.push(input);
         }
-        Ok(JitExprSegmentSource::Variable(JitExprValueSource::new(
-            compiled_fn.context(),
-            column_type,
-            inputs,
+        let required_inputs =
+            required_input_positions(&self.required_presence, compiled_fn.inputs());
+        if self.required_presence == VariablePresenceCondition::Never
+            || required_inputs
+                .iter()
+                .any(|&input_pos| inputs[input_pos].column.values.num_vals() == 0)
+        {
+            return Ok(JitExprSegmentSource::AlwaysNull(column_type));
+        }
+        Ok(JitExprSegmentSource::Variable(Box::new(
+            JitExprValueSource::new(compiled_fn.context(), column_type, inputs, required_inputs),
         )))
     }
+}
+
+/// Returns the positions of the inputs that every doc producing a value has a value for.
+///
+/// These are the variables required by `required_presence` itself, or by each branch of its
+/// top-level conjunction: a weaker necessary condition than `required_presence`, which skips its
+/// disjunctions. A required variable that is not an input of the compiled function is ignored,
+/// which only weakens the condition further, so the docs filtered out by the returned inputs never
+/// produce a value.
+fn required_input_positions(
+    required_presence: &VariablePresenceCondition,
+    compiled_inputs: &[TypedVariable],
+) -> Vec<usize> {
+    let required_variables: Vec<&str> = match required_presence {
+        VariablePresenceCondition::Present(variable_name) => vec![variable_name.as_ref()],
+        VariablePresenceCondition::All(conditions) => conditions
+            .iter()
+            .filter_map(|condition| match condition {
+                VariablePresenceCondition::Present(variable_name) => Some(variable_name.as_ref()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    compiled_inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, compiled_input)| {
+            required_variables.contains(&compiled_input.variable_name.as_ref())
+        })
+        .map(|(input_pos, _)| input_pos)
+        .collect()
 }
 
 /// The source of a jitexpr expression on a segment, returned by
@@ -180,7 +229,7 @@ pub(crate) enum JitExprSegmentSource {
     AlwaysNull(ColumnType),
     /// The expression does not depend on the doc, and is not null.
     Constant(ConstantValueSource),
-    Variable(JitExprValueSource),
+    Variable(Box<JitExprValueSource>),
 }
 
 impl ValueSourceProvider for JitExprValueSourceProvider {
@@ -196,7 +245,7 @@ impl ValueSourceProvider for JitExprValueSourceProvider {
                 empty_source(reader, column_type, allowed_column_types)
             }
             JitExprSegmentSource::Constant(constant_source) => Box::new(constant_source),
-            JitExprSegmentSource::Variable(value_source) => Box::new(value_source),
+            JitExprSegmentSource::Variable(value_source) => value_source,
         };
         Ok(Some(source))
     }
@@ -294,13 +343,13 @@ fn empty_source(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::aggregation::agg_req::Aggregations;
     use crate::aggregation::{AggContextParams, AggregationCollector, ValueSourceRegistry};
     use crate::query::AllQuery;
-    use crate::schema::{Schema, FAST, STRING};
+    use crate::schema::{FAST, STRING, Schema};
     use crate::{Index, TantivyDocument};
 
     fn registry(jitexpr_fields: &[(&str, &str)]) -> ValueSourceRegistry {

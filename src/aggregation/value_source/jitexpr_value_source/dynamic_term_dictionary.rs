@@ -3,8 +3,8 @@
 use std::hash::BuildHasher;
 use std::{fmt, io};
 
-use hashbrown::hash_table::Entry;
 use hashbrown::HashTable;
+use hashbrown::hash_table::Entry;
 use rustc_hash::FxBuildHasher;
 
 use crate::aggregation::value_source::ValueSourceDictionary;
