@@ -10,6 +10,7 @@ use std::fmt::Debug;
 use std::marker::PhantomData;
 
 use columnar::{BytesColumn, Column, DynamicColumn, HasAssociatedColumnType};
+use common::BitSet;
 
 use crate::collector::{Collector, SegmentCollector};
 use crate::schema::Schema;
@@ -289,7 +290,7 @@ where
         segment_local_id: u32,
         segment_reader: &SegmentReader,
     ) -> crate::Result<Self::Child> {
-        let column_opt = segment_reader.fast_fields().bytes(&self.field)?;
+        let column_opt = open_bytes_filter_column(segment_reader, &self.field, &self.predicate)?;
 
         let segment_collector = self
             .collector
@@ -299,7 +300,6 @@ where
             column_opt,
             segment_collector,
             predicate: self.predicate.clone(),
-            buffer: Vec::new(),
             filtered_docs: Vec::with_capacity(crate::COLLECT_BLOCK_BUFFER_LEN),
         })
     }
@@ -316,13 +316,72 @@ where
     }
 }
 
+/// The bytes column of a segment, read by the [`BytesFilterSegmentCollector`].
+enum BytesFilterColumn {
+    /// The predicate is evaluated once per term of the dictionary, when the segment is opened.
+    Dictionary {
+        term_ords: Column<u64>,
+        /// Term ordinals whose value matches the predicate.
+        matching_term_ords: BitSet,
+    },
+    #[cfg(feature = "plain_codec")]
+    Plain {
+        plain_value_reader: columnar::PlainValueReader,
+        value_buffer: Vec<u8>,
+    },
+}
+
+/// Opens the bytes column of `field`, whatever its codec.
+fn open_bytes_filter_column(
+    segment_reader: &SegmentReader,
+    field: &str,
+    predicate: &impl Fn(&[u8]) -> bool,
+) -> crate::Result<Option<BytesFilterColumn>> {
+    let fast_field_readers = segment_reader.fast_fields();
+    #[cfg(feature = "plain_codec")]
+    if let Some(plain_bytes_column) = fast_field_readers.plain_bytes(field)? {
+        return Ok(Some(BytesFilterColumn::Plain {
+            plain_value_reader: plain_bytes_column.reader(),
+            value_buffer: Vec::new(),
+        }));
+    }
+    let Some(bytes_column) = fast_field_readers.bytes(field)? else {
+        return Ok(None);
+    };
+    let matching_term_ords = matching_term_ords(&bytes_column, predicate)?;
+    Ok(Some(BytesFilterColumn::Dictionary {
+        term_ords: bytes_column.ords().clone(),
+        matching_term_ords,
+    }))
+}
+
+/// Streams the whole dictionary of `bytes_column`, and returns the term ordinals whose value
+/// matches `predicate`.
+fn matching_term_ords(
+    bytes_column: &BytesColumn,
+    predicate: &impl Fn(&[u8]) -> bool,
+) -> crate::Result<BitSet> {
+    // A segment never has more distinct terms than values, and value row ids are `u32`.
+    let num_terms =
+        u32::try_from(bytes_column.num_terms()).expect("the number of terms should fit in a u32");
+    let mut matching_term_ords = BitSet::with_max_value(num_terms);
+    let mut term_streamer = bytes_column.dictionary().stream()?;
+    while term_streamer.advance() {
+        if predicate(term_streamer.key()) {
+            matching_term_ords.insert(term_streamer.term_ord() as u32);
+        }
+    }
+    Ok(matching_term_ords)
+}
+
 pub struct BytesFilterSegmentCollector<TSegmentCollector, TPredicate>
 where TPredicate: 'static
 {
-    column_opt: Option<BytesColumn>,
+    column_opt: Option<BytesFilterColumn>,
     segment_collector: TSegmentCollector,
+    /// Only read for plain columns: dictionary columns use `matching_term_ords`.
+    #[cfg_attr(not(feature = "plain_codec"), allow(dead_code))]
     predicate: TPredicate,
-    buffer: Vec<u8>,
     filtered_docs: Vec<DocId>,
 }
 
@@ -331,16 +390,42 @@ where
     TSegmentCollector: SegmentCollector,
     TPredicate: 'static + Fn(&[u8]) -> bool + Send + Sync,
 {
+    /// Returns true if at least one value of `doc_id` matches the predicate.
+    ///
+    /// With the plain codec, a value that fails to be read is treated as not matching.
     #[inline]
     fn accept_document(&mut self, doc_id: DocId) -> bool {
-        if let Some(column) = &self.column_opt {
-            for ord in column.term_ords(doc_id) {
-                self.buffer.clear();
-
-                let found = column.ord_to_bytes(ord, &mut self.buffer).unwrap_or(false);
-
-                if found && (self.predicate)(&self.buffer) {
-                    return true;
+        let Some(column) = &mut self.column_opt else {
+            return false;
+        };
+        match column {
+            BytesFilterColumn::Dictionary {
+                term_ords,
+                matching_term_ords,
+            } => {
+                for term_ord in term_ords.values_for_doc(doc_id) {
+                    if matching_term_ords.contains(term_ord as u32) {
+                        return true;
+                    }
+                }
+            }
+            #[cfg(feature = "plain_codec")]
+            BytesFilterColumn::Plain {
+                plain_value_reader,
+                value_buffer,
+            } => {
+                let value_range = plain_value_reader
+                    .column()
+                    .column_index()
+                    .value_row_ids(doc_id);
+                for value_idx in value_range {
+                    value_buffer.clear();
+                    let found = plain_value_reader
+                        .append_value(value_idx, value_buffer)
+                        .is_ok();
+                    if found && (self.predicate)(value_buffer) {
+                        return true;
+                    }
                 }
             }
         }
@@ -378,5 +463,55 @@ where
 
     fn harvest(self) -> TSegmentCollector::Fruit {
         self.segment_collector.harvest()
+    }
+}
+
+#[cfg(all(test, feature = "plain_codec"))]
+mod tests {
+    use columnar::StrColumnCodec;
+
+    use super::BytesFilterCollector;
+    use crate::collector::DocSetCollector;
+    use crate::query::AllQuery;
+    use crate::schema::{BytesOptions, Schema, FAST};
+    use crate::{DocAddress, Index, IndexWriter, TantivyDocument};
+
+    #[test]
+    fn test_bytes_filter_collector_plain_codec() {
+        let mut schema_builder = Schema::builder();
+        let plain_field = schema_builder.add_bytes_field(
+            "plain",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dictionary_field = schema_builder.add_bytes_field("dictionary", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        // Doc 0 matches with its second value, doc 2 has no value.
+        let doc_values: [&[&[u8]]; 4] = [&[b"10", b"01a"], &[b"11"], &[], &[b"01b"]];
+        for values in doc_values {
+            let mut document = TantivyDocument::new();
+            for value in values {
+                document.add_bytes(plain_field, value);
+                document.add_bytes(dictionary_field, value);
+            }
+            index_writer.add_document(document).unwrap();
+        }
+        index_writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+
+        let filtered_docs = |field_name: &str| {
+            let collector = BytesFilterCollector::new(
+                field_name.to_string(),
+                |bytes: &[u8]| bytes.starts_with(b"01"),
+                DocSetCollector,
+            );
+            searcher.search(&AllQuery, &collector).unwrap()
+        };
+        let plain_docs = filtered_docs("plain");
+        let expected_docs = [DocAddress::new(0, 0), DocAddress::new(0, 3)]
+            .into_iter()
+            .collect();
+        assert_eq!(plain_docs, expected_docs);
+        assert_eq!(plain_docs, filtered_docs("dictionary"));
     }
 }
