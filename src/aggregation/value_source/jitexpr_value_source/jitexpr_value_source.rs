@@ -7,9 +7,9 @@ use jitexpr::types::{VarType, VariableValue};
 
 use super::dynamic_term_dictionary::DynamicTermDictionary;
 use super::input_column::InputColumn;
-use crate::DocId;
 use crate::aggregation::f64_from_fastfield_u64;
-use crate::aggregation::value_source::{ValueSource, ValueSourceDictionary, coerce_to_f64};
+use crate::aggregation::value_source::{coerce_to_f64, ValueSource, ValueSourceDictionary};
+use crate::DocId;
 
 /// An expression of a single text input whose dictionary has at most this many terms gets its
 /// results memoized per input term ord, see [`TermOrdResults`].
@@ -529,12 +529,12 @@ unsafe fn encode_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Index;
-    use crate::aggregation::ValueSourceProvider;
     use crate::aggregation::jitexpr_value_source::{
         JitExprSegmentSource, JitExprValueSourceProvider,
     };
-    use crate::schema::{FAST, STRING, Schema};
+    use crate::aggregation::ValueSourceProvider;
+    use crate::schema::{Schema, FAST, STRING};
+    use crate::Index;
 
     /// One segment: doc `i` has `number = i` and `label = labels[i]`, except for the docs of
     /// `null_docs`, which have neither.

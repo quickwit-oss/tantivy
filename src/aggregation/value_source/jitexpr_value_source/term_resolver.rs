@@ -5,7 +5,7 @@ use std::sync::Arc;
 use columnar::Dictionary;
 use rustc_hash::FxHashMap;
 
-use crate::{COLLECT_BLOCK_BUFFER_LEN, TantivyError};
+use crate::{TantivyError, COLLECT_BLOCK_BUFFER_LEN};
 
 const MISSING_TERM_ORD_SENTINEL: usize = usize::MAX;
 /// Dictionaries with at most this many terms are decoded entirely when the column is opened.

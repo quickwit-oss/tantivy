@@ -5,7 +5,7 @@ use jitexpr::types::{VarType, VariableValue};
 
 use super::term_resolver::TermResolver;
 use super::var_type_for_column_type;
-use crate::{COLLECT_BLOCK_BUFFER_LEN, DocId, TantivyError};
+use crate::{DocId, TantivyError, COLLECT_BLOCK_BUFFER_LEN};
 
 /// A fast-field column bound to an input of the compiled expression.
 pub(super) struct InputColumn {
