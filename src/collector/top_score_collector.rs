@@ -143,14 +143,16 @@ impl TopDocs {
         }
     }
 
-    /// Set top-K to rank documents by a given fast field.
+    /// Set top-K to rank documents by a given u64 fast field.
     ///
-    /// If the field is not a fast or does not exist, this method returns successfully (it is not
-    /// aware of any schema). An error will be returned at the moment of search.
+    /// If the field does not exist, is not a fast field, or is not a u64 field, this method
+    /// returns successfully (it is not aware of any schema). An error will be returned at the
+    /// moment of search.
     ///
-    /// If the field is a FAST field but not a u64 field, search will return successfully but it
-    /// will return returns a monotonic u64-representation (ie. the order is still correct) of
-    /// the requested field type.
+    /// For an `i64`, `f64`, `bool` or date field, use
+    /// [`.order_by_fast_field(...)`](TopDocs::order_by_fast_field) with the matching type
+    /// instead. If the type of the field is only known at runtime, order by
+    /// [`SortByErasedType`](crate::collector::sort_key::SortByErasedType).
     ///
     /// # Example
     ///
@@ -231,7 +233,7 @@ impl TopDocs {
     ///
     /// If the field is not a fast field, or its field type does not match the generic type, this
     /// method does not panic, but an explicit error will be returned at the moment of
-    /// collection.
+    /// collection. For instance, an `i64` field has to be read as `i64`, not as `u64`.
     ///
     /// Note that this method is a generic. The requested fast field type will be often
     /// inferred in your code by the rust compiler.
@@ -268,7 +270,7 @@ impl TopDocs {
     /// #   Ok(())
     /// # }
     /// /// Searches the document matching the given query, and
-    /// /// collects the top 10 documents, order by the u64-`field`
+    /// /// collects the top 10 documents, order by the i64-`field`
     /// /// given in argument.
     /// fn docs_sorted_by_revenue(searcher: &Searcher,
     ///                          query: &dyn Query,
@@ -1517,6 +1519,20 @@ mod tests {
         assert!(
             matches!(err, crate::TantivyError::SchemaError(msg) if msg == "Field `size` is not a fast field.")
         );
+    }
+
+    #[test]
+    fn test_order_by_u64_field_on_i64_field() {
+        let mut schema_builder = Schema::builder();
+        let _size = schema_builder.add_i64_field(SIZE, FAST);
+        let schema = schema_builder.build();
+        let top_collector = TopDocs::with_limit(4).order_by_u64_field(SIZE, Order::Desc);
+        let err = top_collector.check_schema(&schema).err().unwrap();
+        assert!(
+            matches!(err, crate::TantivyError::SchemaError(msg) if msg == "Field `size` is of type I64, not of the type U64.")
+        );
+        let top_collector = TopDocs::with_limit(4).order_by_fast_field::<i64>(SIZE, Order::Desc);
+        assert!(top_collector.check_schema(&schema).is_ok());
     }
 
     #[test]
