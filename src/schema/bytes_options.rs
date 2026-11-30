@@ -26,7 +26,7 @@ mod fast_field_bytes_options_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize, Deserialize)]
-    #[serde(untagged)]
+    #[serde(untagged, deny_unknown_fields)]
     enum WireFormat {
         IsEnabled(bool),
         EnabledWithOptions {
@@ -413,5 +413,15 @@ mod tests {
             (BytesOptions::from(STORED) | plain_options).get_fast_field_codec(),
             Some(StrColumnCodec::Plain)
         );
+    }
+
+    #[test]
+    fn test_bytes_options_fast_unknown_key_rejected() {
+        let result: Result<BytesOptions, _> = serde_json::from_value(serde_json::json!({
+            "indexed": false,
+            "stored": false,
+            "fast": { "codecc": "plain" }
+        }));
+        assert!(result.is_err(), "unknown key should be rejected");
     }
 }

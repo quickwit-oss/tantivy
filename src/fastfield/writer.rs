@@ -37,7 +37,8 @@ fn resolve_fast_field_tokenizer(
 ///
 /// Returns an error if the codec is not supported for this field.
 fn fast_field_str_or_bytes_codec(
-    field_name: &str,
+    // Only used in the error message when the `plain_codec` feature is disabled.
+    #[cfg_attr(feature = "plain_codec", allow(unused_variables))] field_name: &str,
     field_type: &FieldType,
 ) -> crate::Result<Option<(ColumnType, StrColumnCodec)>> {
     let (column_type, codec) = match field_type {
@@ -45,20 +46,13 @@ fn fast_field_str_or_bytes_codec(
         FieldType::Bytes(bytes_options) => {
             (ColumnType::Bytes, bytes_options.get_fast_field_codec())
         }
-        FieldType::JsonObject(json_object_options) => {
-            if json_object_options.get_fast_field_codec() == Some(StrColumnCodec::Plain) {
-                return Err(TantivyError::InvalidArgument(format!(
-                    "the plain fast field codec is not supported for the JSON field `{field_name}`"
-                )));
-            }
-            return Ok(None);
-        }
         _ => return Ok(None),
     };
     let Some(codec) = codec else {
         return Ok(None);
     };
-    if codec == StrColumnCodec::Plain && !cfg!(feature = "plain_codec") {
+    #[cfg(not(feature = "plain_codec"))]
+    if codec == StrColumnCodec::Plain {
         return Err(TantivyError::InvalidArgument(format!(
             "the plain fast field codec of field `{field_name}` requires the `plain_codec` feature"
         )));
@@ -537,28 +531,6 @@ mod tests {
         assert_eq!(
             dictionary_text_handle.str_codec(),
             Some(StrColumnCodec::Dictionary)
-        );
-    }
-
-    #[test]
-    fn test_plain_codec_json_field_rejected() {
-        let json_options: crate::schema::JsonObjectOptions =
-            serde_json::from_value(serde_json::json!({
-                "stored": false,
-                "fast": { "codec": "plain" }
-            }))
-            .unwrap();
-        let mut schema_builder = Schema::builder();
-        schema_builder.add_json_field("json", json_options);
-        let schema = schema_builder.build();
-        let Err(error) = FastFieldsWriter::from_schema(&schema) else {
-            panic!("the plain codec should be rejected for JSON fields");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("not supported for the JSON field"),
-            "unexpected error: {error}"
         );
     }
 

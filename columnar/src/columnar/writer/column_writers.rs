@@ -318,10 +318,10 @@ impl StrOrBytesColumnWriter {
                 value_bytes,
                 num_bytes,
             } => {
-                let len: u32 = u32::try_from(bytes.len()).expect("field value to large");
+                let len: u32 = u32::try_from(bytes.len()).expect("field value too large");
                 let span = PlainValueSpan {
                     start: *num_bytes,
-                    len: len as u32,
+                    len,
                 };
                 value_bytes.writer(arena).extend_from_slice(bytes);
                 *num_bytes += len as u64;

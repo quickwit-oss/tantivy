@@ -84,7 +84,7 @@ pub(super) mod fast_field_text_options_serde {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(untagged)]
+    #[serde(untagged, deny_unknown_fields)]
     enum WireFormat {
         IsEnabled(bool),
         EnabledWithOptions {
@@ -625,5 +625,18 @@ mod tests {
             assert_eq!(options.get_fast_field_tokenizer_name(), Some("default"));
         }
         assert_eq!(TextOptions::default().get_fast_field_codec(), None);
+    }
+
+    #[test]
+    fn test_fast_field_options_unknown_key_rejected() {
+        for fast in [
+            serde_json::json!({ "codecc": "plain" }),
+            serde_json::json!({ "with_tokenzier": "raw" }),
+            serde_json::json!({ "with_tokenizer": "raw", "codecc": "plain" }),
+        ] {
+            let result: Result<TextOptions, _> =
+                serde_json::from_value(serde_json::json!({ "stored": false, "fast": fast }));
+            assert!(result.is_err(), "unknown key should be rejected: {fast}");
+        }
     }
 }
