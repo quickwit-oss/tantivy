@@ -5,7 +5,7 @@ use jitexpr::types::{VarType, VariableValue};
 
 use super::term_resolver::TermResolver;
 use super::var_type_for_column_type;
-use crate::{DocId, TantivyError, COLLECT_BLOCK_BUFFER_LEN};
+use crate::{COLLECT_BLOCK_BUFFER_LEN, DocId, TantivyError};
 
 /// A fast-field column bound to an input of the compiled expression.
 pub(super) struct InputColumn {
@@ -64,6 +64,34 @@ impl InputColumn {
     /// types.
     pub(super) fn num_terms(&self) -> Option<usize> {
         self.term_resolver.num_terms()
+    }
+
+    /// Returns true if this is a `Str` input whose terms are decoded on demand.
+    #[inline]
+    pub(super) fn is_cached_terms(&self) -> bool {
+        self.term_resolver.is_cached()
+    }
+
+    /// Resolves `ords` in a single sorted dictionary scan without caching them across blocks.
+    pub(super) fn load_transient_ords(&mut self, ords: &mut Vec<u64>) {
+        self.term_resolver.load_transient_ords(ords);
+    }
+
+    /// Returns the variable value of `value` using terms loaded by `load_transient_ords` (or
+    /// decoded upfront for small dictionaries).
+    #[inline]
+    pub(super) fn transient_value_of(&self, value: Option<u64>) -> VariableValue<'_> {
+        let Some(value) = value else {
+            return VariableValue::none();
+        };
+        match self.var_type {
+            VarType::Bool => VariableValue::from(bool::from_u64(value)),
+            VarType::I64 => VariableValue::from(i64::from_u64(value)),
+            VarType::U64 => VariableValue::from(value),
+            VarType::F64 => VariableValue::from(f64::from_u64(value)),
+            VarType::Str => VariableValue::from(self.term_resolver.transient_term(value)),
+            VarType::None => VariableValue::none(),
+        }
     }
 
     /// Loads the first value of each doc of `docs` in `first_values`, without resolving their

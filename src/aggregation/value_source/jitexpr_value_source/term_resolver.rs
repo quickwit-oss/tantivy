@@ -5,7 +5,7 @@ use std::sync::Arc;
 use columnar::Dictionary;
 use rustc_hash::FxHashMap;
 
-use crate::{TantivyError, COLLECT_BLOCK_BUFFER_LEN};
+use crate::{COLLECT_BLOCK_BUFFER_LEN, TantivyError};
 
 const MISSING_TERM_ORD_SENTINEL: usize = usize::MAX;
 /// Dictionaries with at most this many terms are decoded entirely when the column is opened.
@@ -45,6 +45,32 @@ impl TermResolver {
             TermResolver::None => None,
             TermResolver::Full(all_terms) => Some(all_terms.num_terms()),
             TermResolver::Cached(cached_terms) => Some(cached_terms.term_dictionary.num_terms()),
+        }
+    }
+
+    /// Returns true if terms are decoded on demand rather than upfront.
+    #[inline]
+    pub(super) fn is_cached(&self) -> bool {
+        matches!(self, TermResolver::Cached(_))
+    }
+
+    /// Resolves `ords` in a single sorted dictionary scan without caching them across blocks.
+    ///
+    /// Invalidates the last `load` call. Afterwards, each ord in `ords` can be read with
+    /// `transient_term`.
+    pub(super) fn load_transient_ords(&mut self, ords: &mut Vec<u64>) {
+        if let TermResolver::Cached(cached_terms) = self {
+            cached_terms.load_transient_ords(ords);
+        }
+    }
+
+    /// Returns the term of `term_ord` loaded by `load_transient_ords` (or from `Full`).
+    #[inline]
+    pub(super) fn transient_term(&self, term_ord: u64) -> &str {
+        match self {
+            TermResolver::None => unreachable!("only text inputs have terms"),
+            TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
+            TermResolver::Cached(cached_terms) => cached_terms.transient_term(term_ord),
         }
     }
 
@@ -252,6 +278,37 @@ impl CachedTerms {
     #[inline]
     fn term(&self, doc_pos: usize) -> &str {
         self.arena.get(self.doc_term_idx[doc_pos])
+    }
+
+    /// Resolves `ords` in a single sorted dictionary scan, replacing the cache contents with only
+    /// those terms so callers that memoize expression results do not accumulate decoded terms.
+    ///
+    /// Panics if the dictionary is corrupted.
+    fn load_transient_ords(&mut self, ords: &mut Vec<u64>) {
+        self.ord_to_idx.clear();
+        self.arena.clear();
+        if ords.is_empty() {
+            return;
+        }
+        ords.sort_unstable();
+        ords.dedup();
+        let mut ords_iter = ords.iter();
+        let all_found = self
+            .term_dictionary
+            .sorted_ords_to_term_cb(ords, |term| {
+                let term_str =
+                    std::str::from_utf8(term).expect("fast-field string dictionary is corrupted");
+                let term_ord = *ords_iter.next().expect("one callback call per missing ord");
+                let idx = self.arena.push(term_str);
+                self.ord_to_idx.insert(term_ord, idx);
+            })
+            .expect("fast-field string dictionary is corrupted");
+        assert!(all_found, "fast-field string dictionary is corrupted");
+    }
+
+    #[inline]
+    fn transient_term(&self, term_ord: u64) -> &str {
+        self.arena.get(self.ord_to_idx[&term_ord])
     }
 
     /// Returns the term of `term_ord`, decoding it if it is not in the cache.

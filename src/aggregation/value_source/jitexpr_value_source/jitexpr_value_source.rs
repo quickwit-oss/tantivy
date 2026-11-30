@@ -7,9 +7,9 @@ use jitexpr::types::{VarType, VariableValue};
 
 use super::dynamic_term_dictionary::DynamicTermDictionary;
 use super::input_column::InputColumn;
-use crate::aggregation::f64_from_fastfield_u64;
-use crate::aggregation::value_source::{coerce_to_f64, ValueSource, ValueSourceDictionary};
 use crate::DocId;
+use crate::aggregation::f64_from_fastfield_u64;
+use crate::aggregation::value_source::{ValueSource, ValueSourceDictionary, coerce_to_f64};
 
 /// An expression of a single text input whose dictionary has at most this many terms gets its
 /// results memoized per input term ord, see [`TermOrdResults`].
@@ -66,16 +66,22 @@ enum Evaluation {
 /// order of the docs, so term ords are assigned in the same first-seen order as without
 /// memoization.
 ///
-/// It has one slot per term of the input dictionary, 9 bytes each, allocated zeroed when the
-/// source is opened, and a separate slot for the docs without a value, which the expression can
-/// still turn into a value (e.g. `IS_NULL`). It is limited to dictionaries of at most
-/// `TERM_ORD_RESULTS_MAX_NUM_TERMS` terms: larger dictionaries tend to be identifiers, with few
-/// repeated terms.
+/// It has one slot per term of the input dictionary, 9 bytes each, lazily allocated zeroed on
+/// the first non-null term lookup (so segments with no matching docs allocate nothing), and a
+/// separate slot for the docs without a value, which the expression can still turn into a value
+/// (e.g. `IS_NULL`). It is limited to dictionaries of at most `TERM_ORD_RESULTS_MAX_NUM_TERMS`
+/// terms: larger dictionaries tend to be identifiers, with few repeated terms.
 struct TermOrdResults {
+    /// Number of terms of the input dictionary.
+    num_terms: usize,
     /// `states[term_ord]` tells whether the result of `term_ord` is unknown, null, or a value.
+    /// Empty until the first non-null term is evaluated.
     states: Box<[u8]>,
     /// `values[term_ord]` is the result of `term_ord` if its state is `RESULT_VALUE`.
+    /// Empty until the first non-null term is evaluated.
     values: Box<[u64]>,
+    /// Scratch buffer for collecting uncomputed term ords in a block when resolving cached terms.
+    scratch_ords: Vec<u64>,
     /// The state and the value of the result for the docs without a value, like `states` and
     /// `values`.
     no_value_state: u8,
@@ -88,14 +94,27 @@ const RESULT_VALUE: u8 = 2;
 
 impl TermOrdResults {
     fn new(num_terms: usize) -> TermOrdResults {
-        // `vec!` of zeroes allocates zeroed memory, and its capacity is its length: converting it
-        // to a boxed slice does not reallocate.
         TermOrdResults {
-            states: vec![RESULT_UNKNOWN; num_terms].into_boxed_slice(),
-            values: vec![0; num_terms].into_boxed_slice(),
+            num_terms,
+            states: Box::default(),
+            values: Box::default(),
+            scratch_ords: Vec::new(),
             no_value_state: RESULT_UNKNOWN,
             no_value_value: 0,
         }
+    }
+
+    #[inline]
+    fn is_unknown(&self, term_ord: u64) -> bool {
+        self.states.is_empty() || self.states[term_ord as usize] == RESULT_UNKNOWN
+    }
+
+    #[cold]
+    fn allocate(&mut self) {
+        // `vec!` of zeroes allocates zeroed memory, and its capacity is its length: converting it
+        // to a boxed slice does not reallocate.
+        self.states = vec![RESULT_UNKNOWN; self.num_terms].into_boxed_slice();
+        self.values = vec![0; self.num_terms].into_boxed_slice();
     }
 
     /// Returns the result for `input_value`, computing it with `eval` the first time.
@@ -107,32 +126,49 @@ impl TermOrdResults {
         input_value: Option<u64>,
         eval: impl FnOnce() -> Option<u64>,
     ) -> Option<u64> {
-        let (state, value) = match input_value {
-            Some(term_ord) => (
-                &mut self.states[term_ord as usize],
-                &mut self.values[term_ord as usize],
-            ),
-            None => (&mut self.no_value_state, &mut self.no_value_value),
+        let Some(term_ord) = input_value else {
+            match self.no_value_state {
+                RESULT_VALUE => return Some(self.no_value_value),
+                RESULT_NULL => return None,
+                _ => {}
+            }
+            let result = eval();
+            match result {
+                Some(result_value) => {
+                    self.no_value_state = RESULT_VALUE;
+                    self.no_value_value = result_value;
+                }
+                None => self.no_value_state = RESULT_NULL,
+            }
+            return result;
         };
-        match *state {
-            RESULT_VALUE => return Some(*value),
-            RESULT_NULL => return None,
-            _ => {}
+        let idx = term_ord as usize;
+        if !self.states.is_empty() {
+            match self.states[idx] {
+                RESULT_VALUE => return Some(self.values[idx]),
+                RESULT_NULL => return None,
+                _ => {}
+            }
         }
         let result = eval();
+        if self.states.is_empty() {
+            self.allocate();
+        }
         match result {
             Some(result_value) => {
-                *state = RESULT_VALUE;
-                *value = result_value;
+                self.states[idx] = RESULT_VALUE;
+                self.values[idx] = result_value;
             }
-            None => *state = RESULT_NULL,
+            None => self.states[idx] = RESULT_NULL,
         }
         result
     }
 
     /// Forgets all of the results.
     fn clear(&mut self) {
-        self.states.fill(RESULT_UNKNOWN);
+        if !self.states.is_empty() {
+            self.states.fill(RESULT_UNKNOWN);
+        }
         self.no_value_state = RESULT_UNKNOWN;
     }
 }
@@ -151,6 +187,24 @@ fn eval_single_input(
     let result_type: VarType = compiled_fn.result_type();
     let mut args = args.borrow::<VariableValue>();
     args.push(input.value_of(input_value));
+    // SAFETY: `args` follow the compiled inputs, with their types (precondition). The string is
+    // borrowed from `input`, which is not modified during the call.
+    let result: VariableValue = unsafe { compiled_fn.call(&args) };
+    // SAFETY: `result` has the result type of the compiled function.
+    unsafe { encode_result(result, result_type, term_dictionary) }
+}
+
+/// Same as `eval_single_input`, reading the term from `load_transient_ords` (or `Full`).
+fn eval_single_input_transient(
+    compiled_fn: &mut CompiledFnCtx,
+    args: &mut VersatileBuffer<VariableValue<'static>>,
+    term_dictionary: &mut DynamicTermDictionary,
+    input: &InputColumn,
+    input_value: Option<u64>,
+) -> Option<u64> {
+    let result_type: VarType = compiled_fn.result_type();
+    let mut args = args.borrow::<VariableValue>();
+    args.push(input.transient_value_of(input_value));
     // SAFETY: `args` follow the compiled inputs, with their types (precondition). The string is
     // borrowed from `input`, which is not modified during the call.
     let result: VariableValue = unsafe { compiled_fn.call(&args) };
@@ -281,10 +335,29 @@ impl ValueSource for JitExprValueSource {
                 let input = &mut inputs[0];
                 // Terms are only resolved for the term ords evaluated for the first time.
                 input.load_block_values(docs);
+                if input.is_cached_terms() {
+                    // Batch-resolve only the uncomputed term ords of this block in a single sorted
+                    // dictionary scan, without growing the term cache across blocks.
+                    results.scratch_ords.clear();
+                    for &term_ord in input.first_values.iter().flatten() {
+                        if results.is_unknown(term_ord) {
+                            results.scratch_ords.push(term_ord);
+                        }
+                    }
+                    if !results.scratch_ords.is_empty() {
+                        input.load_transient_ords(&mut results.scratch_ords);
+                    }
+                }
                 for (doc_pos, &doc) in docs.iter().enumerate() {
                     let input_value = input.first_values[doc_pos];
                     let value_opt = results.get_or_eval(input_value, || {
-                        eval_single_input(compiled_fn, args, term_dictionary, input, input_value)
+                        eval_single_input_transient(
+                            compiled_fn,
+                            args,
+                            term_dictionary,
+                            input,
+                            input_value,
+                        )
                     });
                     if let Some(value) = value_opt {
                         values.push(value);
@@ -456,12 +529,12 @@ unsafe fn encode_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Index;
+    use crate::aggregation::ValueSourceProvider;
     use crate::aggregation::jitexpr_value_source::{
         JitExprSegmentSource, JitExprValueSourceProvider,
     };
-    use crate::aggregation::ValueSourceProvider;
-    use crate::schema::{Schema, FAST, STRING};
-    use crate::Index;
+    use crate::schema::{FAST, STRING, Schema};
 
     /// One segment: doc `i` has `number = i` and `label = labels[i]`, except for the docs of
     /// `null_docs`, which have neither.
@@ -754,6 +827,78 @@ mod tests {
         let (_, values, _) = load_block(&mut *source, &[0, 1, 2]);
         let decoded: Vec<f64> = values.iter().map(|value| f64::from_u64(*value)).collect();
         assert_eq!(decoded, vec![1.0, 2.0, 1.0]);
+    }
+
+    #[test]
+    fn test_term_ord_results_with_cached_term_resolver() {
+        // More than `FULL_DECODE_MAX_NUM_TERMS` (1024) but <= `TERM_ORD_RESULTS_MAX_NUM_TERMS`:
+        // exercises `TermResolver::Cached` together with `Evaluation::PerTermOrd`.
+        let mut schema_builder = Schema::builder();
+        let label = schema_builder.add_text_field("label", STRING | FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_with_num_threads(1, 50_000_000).unwrap();
+        let num_terms = 1_500u32;
+        for i in 0..num_terms {
+            writer
+                .add_document(doc!(label => format!("term_{i:04}")))
+                .unwrap();
+        }
+        // Duplicate some terms and add a null doc.
+        writer.add_document(doc!()).unwrap();
+        writer.add_document(doc!(label => "term_0042")).unwrap();
+        writer.commit().unwrap();
+        assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
+
+        let mut memoized = open_variable_source(&index, "(UPPER label)");
+        assert!(matches!(memoized.evaluation, Evaluation::PerTermOrd(_)));
+        assert!(memoized.inputs[0].is_cached_terms());
+        // Lazily allocated: nothing allocated before the first non-null lookup.
+        if let Evaluation::PerTermOrd(ref results) = memoized.evaluation {
+            assert!(results.states.is_empty());
+        }
+        let mut per_doc = open_variable_source(&index, "(UPPER label)");
+        per_doc.evaluation = Evaluation::PerDoc;
+
+        let blocks: [&[DocId]; 3] = [
+            &[1400, 10, 1500, 42, 10],
+            &[1501, 42, 1400, 777],
+            &[1500, 1501],
+        ];
+        for docs in blocks {
+            assert_eq!(
+                load_block(&mut memoized, docs),
+                load_block(&mut per_doc, docs),
+                "on {docs:?}"
+            );
+        }
+        let num_out = per_doc.term_dictionary.num_terms();
+        let all_ords: Vec<u64> = (0..num_out).collect();
+        assert_eq!(terms(&memoized, &all_ords), terms(&per_doc, &all_ords));
+    }
+
+    #[test]
+    fn test_term_ord_results_output_collision_and_empty_dict() {
+        // Distinct input terms collapsing to the same output string preserve first-seen ord.
+        let index = create_index(&["b", "a", "A", "B", "a"], &[]);
+        let mut memoized = open_variable_source(&index, "(UPPER label)");
+        let mut per_doc = open_variable_source(&index, "(UPPER label)");
+        per_doc.evaluation = Evaluation::PerDoc;
+        assert_eq!(
+            load_block(&mut memoized, &[0, 1, 2, 3, 4]),
+            load_block(&mut per_doc, &[0, 1, 2, 3, 4])
+        );
+        assert_eq!(terms(&memoized, &[0, 1]), vec!["B", "A"]);
+
+        // Empty text column (`num_terms == 0`): lazy slices stay empty and null slot works.
+        let empty_index = create_index(&["x", "y"], &[0, 1]);
+        let mut source = open_variable_source(&empty_index, "(IS_NULL label)");
+        assert!(matches!(source.evaluation, Evaluation::PerTermOrd(_)));
+        let (cardinality, values, _) = load_block(&mut source, &[0, 1]);
+        assert_eq!(cardinality, Cardinality::Full);
+        assert_eq!(values, vec![1, 1]);
+        if let Evaluation::PerTermOrd(ref results) = source.evaluation {
+            assert!(results.states.is_empty());
+        }
     }
 
     #[test]
