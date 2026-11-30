@@ -202,16 +202,24 @@ fn retain_docs_with_values(
         if present_docs.is_empty() {
             return;
         }
-        scratch_docs.clear();
-        scratch_row_ids.clear();
-        inputs[input_pos].column.index.docids_to_rowids(
-            present_docs,
-            scratch_docs,
-            scratch_row_ids,
-        );
-        // A multivalued column repeats a doc once per value.
-        scratch_docs.dedup();
-        std::mem::swap(present_docs, scratch_docs);
+        match &inputs[input_pos].column.index {
+            ColumnIndex::Empty { .. } => {
+                present_docs.clear();
+                return;
+            }
+            ColumnIndex::Full => {}
+            ColumnIndex::Optional(optional_index) => {
+                scratch_docs.clear();
+                scratch_row_ids.clear();
+                optional_index.rank_if_exists_batch(present_docs, scratch_docs, scratch_row_ids);
+                std::mem::swap(present_docs, scratch_docs);
+            }
+            ColumnIndex::Multivalued(_) => {
+                // Check presence directly instead of expanding every value via `docids_to_rowids`.
+                let index = &inputs[input_pos].column.index;
+                present_docs.retain(|&doc| index.has_value(doc));
+            }
+        }
     }
 }
 
@@ -283,8 +291,11 @@ impl JitExprValueSource {
             _ => Evaluation::PerDoc,
         };
         // Every doc has a value for a full column: filtering on it is a no-op.
+        // Order remaining inputs sparsest-first so the most selective column short-circuits first.
         required_inputs
             .retain(|&input_pos| !matches!(inputs[input_pos].column.index, ColumnIndex::Full));
+        required_inputs
+            .sort_unstable_by_key(|&input_pos| inputs[input_pos].column.values.num_vals());
         JitExprValueSource {
             compiled_fn,
             column_type,
@@ -401,6 +412,13 @@ impl ValueSource for JitExprValueSource {
             );
             present_docs
         };
+        if docs.is_empty() {
+            return if num_docs == 0 {
+                Cardinality::Full
+            } else {
+                Cardinality::Optional
+            };
+        }
         match evaluation {
             Evaluation::PerTermOrd(results) => {
                 let input = &mut inputs[0];
@@ -996,6 +1014,56 @@ mod tests {
         let (_, values, docids) = load_block(&mut filtered, &[0, 1, 2, 3]);
         assert_eq!(docids, vec![0, 2, 3]);
         assert_eq!(values.len(), 3);
+    }
+
+    #[test]
+    fn test_presence_filter_empty_required_input_and_unsorted_and_mixed_all_any() {
+        // An empty required input collapses the segment source to `AlwaysNull`.
+        let empty = create_sparse_index(&[(None, Some(10)), (None, Some(20))]);
+        let provider =
+            JitExprValueSourceProvider::new(jitexpr::ast::deserialize("(ADD a b)").unwrap())
+                .unwrap();
+        let searcher = empty.reader().unwrap().searcher();
+        assert!(matches!(
+            provider
+                .open_segment(searcher.segment_reader(0), None)
+                .unwrap(),
+            JitExprSegmentSource::AlwaysNull(ColumnType::U64)
+        ));
+
+        // Mixed All + Any (`a` is required, `b` or `c` is a disjunction) and unsorted docs.
+        let mut schema_builder = Schema::builder();
+        let a = schema_builder.add_u64_field("a", FAST);
+        let b = schema_builder.add_u64_field("b", FAST);
+        let c = schema_builder.add_u64_field("c", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer.add_document(doc!(a => 1u64, b => 10u64)).unwrap();
+        writer.add_document(doc!(b => 20u64, c => 30u64)).unwrap();
+        writer.add_document(doc!(a => 3u64, c => 40u64)).unwrap();
+        writer.add_document(doc!(a => 4u64)).unwrap();
+        writer.commit().unwrap();
+
+        let expr = "(ADD a (IF (IS_NULL b) c b))";
+        let mut filtered = open_variable_source(&index, expr);
+        assert_eq!(filtered.required_inputs.len(), 1);
+        let mut unfiltered = open_variable_source(&index, expr);
+        unfiltered.required_inputs.clear();
+        for docs in [&[3, 0, 2, 1][..], &[0, 1, 2, 3], &[1, 3]] {
+            assert_eq!(
+                load_block(&mut filtered, docs),
+                load_block(&mut unfiltered, docs),
+                "on {docs:?}"
+            );
+        }
+
+        // `to_f64` preserves `required_inputs` filtering.
+        let mut coerced = Box::new(open_variable_source(&index, expr)).to_f64();
+        let (cardinality, values, docids) = load_block(&mut *coerced, &[0, 1, 2, 3]);
+        assert_eq!(cardinality, Cardinality::Optional);
+        assert_eq!(docids, vec![0, 2]);
+        let decoded: Vec<f64> = values.iter().map(|&v| f64::from_u64(v)).collect();
+        assert_eq!(decoded, vec![11.0, 43.0]);
     }
 
     #[test]

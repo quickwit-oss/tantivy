@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use columnar::{ColumnType, DynamicColumnHandle};
 use jitexpr::ast::{
-    infer_types, infer_types_with_target, required_presence, InferredTypeSet, TypeError,
-    UntypedExpr, VariablePresenceCondition,
+    InferredTypeSet, TypeError, UntypedExpr, VariablePresenceCondition, infer_types,
+    infer_types_with_target, required_presence,
 };
 use jitexpr::compile::{CompiledFn, TypedVariable};
 use jitexpr::types::VarType;
@@ -176,6 +176,13 @@ impl JitExprValueSourceProvider {
         }
         let required_inputs =
             required_input_positions(&self.required_presence, compiled_fn.inputs());
+        if self.required_presence == VariablePresenceCondition::Never
+            || required_inputs
+                .iter()
+                .any(|&input_pos| inputs[input_pos].column.values.num_vals() == 0)
+        {
+            return Ok(JitExprSegmentSource::AlwaysNull(column_type));
+        }
         Ok(JitExprSegmentSource::Variable(Box::new(
             JitExprValueSource::new(compiled_fn.context(), column_type, inputs, required_inputs),
         )))
@@ -336,13 +343,13 @@ fn empty_source(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::aggregation::agg_req::Aggregations;
     use crate::aggregation::{AggContextParams, AggregationCollector, ValueSourceRegistry};
     use crate::query::AllQuery;
-    use crate::schema::{Schema, FAST, STRING};
+    use crate::schema::{FAST, STRING, Schema};
     use crate::{Index, TantivyDocument};
 
     fn registry(jitexpr_fields: &[(&str, &str)]) -> ValueSourceRegistry {
