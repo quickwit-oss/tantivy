@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use columnar::{
     BytesColumn, Column, ColumnType, ColumnValues, ColumnarReader, DynamicColumn,
-    DynamicColumnHandle, HasAssociatedColumnType, StrColumn,
+    DynamicColumnHandle, HasAssociatedColumnType, StrColumn, StrColumnCodec,
 };
 use common::ByteCount;
 
@@ -191,10 +191,33 @@ impl FastFieldReaders {
         self.column(field)
     }
 
+    /// Returns the handle of a dictionary-encoded `str` or `bytes` column.
+    ///
+    /// Returns an error if the column uses the plain codec: it has no dictionary.
+    fn dictionary_column_handle(
+        &self,
+        field_name: &str,
+        column_type: ColumnType,
+    ) -> crate::Result<Option<DynamicColumnHandle>> {
+        let Some(dynamic_column_handle) = self.dynamic_column_handle(field_name, column_type)?
+        else {
+            return Ok(None);
+        };
+        if dynamic_column_handle.str_codec() == Some(StrColumnCodec::Plain) {
+            return Err(TantivyError::InvalidArgument(format!(
+                "the fast field `{field_name}` uses the plain codec, which is not supported by \
+                 this operation"
+            )));
+        }
+        Ok(Some(dynamic_column_handle))
+    }
+
     /// Returns a `str` column.
+    ///
+    /// Returns an error if the column uses the plain codec.
     pub fn str(&self, field_name: &str) -> crate::Result<Option<StrColumn>> {
         let Some(dynamic_column_handle) =
-            self.dynamic_column_handle(field_name, ColumnType::Str)?
+            self.dictionary_column_handle(field_name, ColumnType::Str)?
         else {
             return Ok(None);
         };
@@ -203,12 +226,35 @@ impl FastFieldReaders {
     }
 
     /// Returns a `bytes` column.
+    ///
+    /// Returns an error if the column uses the plain codec.
     pub fn bytes(&self, field_name: &str) -> crate::Result<Option<BytesColumn>> {
+        let Some(dynamic_column_handle) =
+            self.dictionary_column_handle(field_name, ColumnType::Bytes)?
+        else {
+            return Ok(None);
+        };
+        let dynamic_column = dynamic_column_handle.open()?;
+        Ok(dynamic_column.into())
+    }
+
+    /// Returns a plain-encoded `bytes` column.
+    ///
+    /// Returns `None` if the field has no bytes column, or if its bytes column uses the
+    /// dictionary codec.
+    #[cfg(feature = "plain_codec")]
+    pub fn plain_bytes(
+        &self,
+        field_name: &str,
+    ) -> crate::Result<Option<columnar::PlainBytesColumn>> {
         let Some(dynamic_column_handle) =
             self.dynamic_column_handle(field_name, ColumnType::Bytes)?
         else {
             return Ok(None);
         };
+        if dynamic_column_handle.str_codec() != Some(StrColumnCodec::Plain) {
+            return Ok(None);
+        }
         let dynamic_column = dynamic_column_handle.open()?;
         Ok(dynamic_column.into())
     }
@@ -514,5 +560,51 @@ mod tests {
             .dynamic_subpath_column_handles("json.foo")
             .unwrap();
         assert_eq!(foo_subcolumns.len(), 0);
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_str_and_bytes_readers_reject_plain_codec() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::{BytesOptions, TextOptions};
+
+        let mut schema_builder = Schema::builder();
+        let text_field = schema_builder.add_text_field(
+            "text",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let bytes_field = schema_builder.add_bytes_field(
+            "bytes",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dictionary_bytes_field = schema_builder.add_bytes_field("dictionary_bytes", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer
+            .add_document(crate::doc!(
+                text_field => "hello",
+                bytes_field => b"world".to_vec(),
+                dictionary_bytes_field => b"world".to_vec(),
+            ))
+            .unwrap();
+        index_writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let fast_fields = searcher.segment_reader(0).fast_fields();
+
+        let str_error = fast_fields.str("text").unwrap_err();
+        assert!(str_error.to_string().contains("plain codec"), "{str_error}");
+        let bytes_error = fast_fields.bytes("bytes").unwrap_err();
+        assert!(
+            bytes_error.to_string().contains("plain codec"),
+            "{bytes_error}"
+        );
+
+        assert!(fast_fields.plain_bytes("bytes").unwrap().is_some());
+        assert!(fast_fields
+            .plain_bytes("dictionary_bytes")
+            .unwrap()
+            .is_none());
+        assert!(fast_fields.plain_bytes("missing").unwrap().is_none());
     }
 }
