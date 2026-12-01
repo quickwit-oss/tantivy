@@ -48,11 +48,6 @@ impl TermResolver {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn is_cached(&self) -> bool {
-        matches!(self, TermResolver::Cached(_))
-    }
-
     /// Resolves `ords` in a single sorted dictionary scan without caching them across blocks.
     ///
     /// No-op for `TermResolver::Full` (the iterator is not consumed). Invalidates the last `load`
@@ -119,6 +114,11 @@ impl TermResolver {
             TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
             TermResolver::Cached(cached_terms) => cached_terms.term_for_ord(term_ord),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cached(&self) -> bool {
+        matches!(self, TermResolver::Cached(_))
     }
 }
 

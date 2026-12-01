@@ -67,11 +67,6 @@ impl InputColumn {
         self.term_resolver.num_terms()
     }
 
-    #[cfg(test)]
-    pub(super) fn is_cached_terms(&self) -> bool {
-        self.term_resolver.is_cached()
-    }
-
     /// Returns the first monotonic `u64` value (or term ord) of `doc`, without decoding terms.
     #[inline]
     pub(super) fn first_value(&self, doc: DocId) -> Option<u64> {
@@ -175,5 +170,10 @@ impl InputColumn {
     /// Returns the index of the column: which docs have a value.
     pub(super) fn column_index(&self) -> &ColumnIndex {
         &self.column.index
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cached_terms(&self) -> bool {
+        self.term_resolver.is_cached()
     }
 }
