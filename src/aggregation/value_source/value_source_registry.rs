@@ -1,6 +1,6 @@
 //! Registration of named, computed value sources.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use columnar::ColumnType;
@@ -27,13 +27,6 @@ pub trait ValueSourceProvider: Send + Sync + 'static {
     /// Fast fields read by this value source, if any.
     fn fast_field_names(&self) -> &[String] {
         &[]
-    }
-
-    /// Returns `true` if this provider always shadows a physical fast field of the same name
-    /// (i.e. `for_segment` never falls back to the physical column by returning `Ok(None)` or a
-    /// disallowed column type).
-    fn shadows_fast_field(&self) -> bool {
-        false
     }
 }
 
@@ -62,32 +55,9 @@ impl ValueSourceRegistry {
         self.providers.contains_key(name)
     }
 
-    /// Resolves `field_names` to the physical fast fields that may be read during aggregation.
-    ///
-    /// For each registered provider, its [`ValueSourceProvider::fast_field_names`] are included.
-    /// The registered name itself is omitted only when
-    /// [`ValueSourceProvider::shadows_fast_field`] is `true`; otherwise it is retained to account
-    /// for fallback to the physical column.
-    pub fn resolve_fast_field_names(&self, field_names: HashSet<String>) -> HashSet<String> {
-        if self.providers.is_empty() {
-            return field_names;
-        }
-        let mut fast_field_names: HashSet<String> = HashSet::with_capacity(field_names.len());
-        for field_name in field_names {
-            let Some(provider) = self.providers.get(&field_name) else {
-                fast_field_names.insert(field_name);
-                continue;
-            };
-            fast_field_names.extend(provider.fast_field_names().iter().cloned());
-            if !provider.shadows_fast_field() {
-                fast_field_names.insert(field_name);
-            }
-        }
-        fast_field_names
-    }
-
+    /// Returns the provider registered under `name`, if any.
     #[inline]
-    pub(crate) fn get(&self, name: &str) -> Option<&Arc<dyn ValueSourceProvider>> {
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn ValueSourceProvider>> {
         self.providers.get(name)
     }
 }
@@ -110,63 +80,9 @@ mod tests {
         assert!(registry.get("absent").is_none());
     }
 
-    #[test]
-    fn test_resolve_fast_field_names() {
-        struct FieldsProvider {
-            fields: Vec<String>,
-            shadows: bool,
-        }
-
-        impl ValueSourceProvider for FieldsProvider {
-            fn for_segment(
-                &self,
-                _reader: &SegmentReader,
-                _allowed_column_types: Option<&[ColumnType]>,
-            ) -> crate::Result<Option<Box<dyn ValueSource>>> {
-                Ok(None)
-            }
-
-            fn fast_field_names(&self) -> &[String] {
-                &self.fields
-            }
-
-            fn shadows_fast_field(&self) -> bool {
-                self.shadows
-            }
-        }
-
-        let mut registry = ValueSourceRegistry::default();
-        registry.register(
-            "ratio",
-            Arc::new(FieldsProvider {
-                fields: vec!["latency".to_string(), "duration".to_string()],
-                shadows: true,
-            }),
-        );
-        // Non-shadowing provider: `score` must be retained in case execution falls back to the
-        // physical column.
-        registry.register("score", Arc::new(ConstantProvider(1)));
-
-        let field_names: HashSet<String> = [
-            "ratio".to_string(),
-            "score".to_string(),
-            "service".to_string(),
-        ]
-        .into();
-        let resolved = registry.resolve_fast_field_names(field_names);
-        let expected: HashSet<String> = [
-            "latency".to_string(),
-            "duration".to_string(),
-            "score".to_string(),
-            "service".to_string(),
-        ]
-        .into();
-        assert_eq!(resolved, expected);
-    }
-
     #[cfg(feature = "jitexpr")]
     #[test]
-    fn test_resolve_fast_field_names_jitexpr() {
+    fn test_jitexpr_fast_field_names() {
         use crate::aggregation::JitExprValueSourceProvider;
 
         let mut registry = ValueSourceRegistry::default();
@@ -181,20 +97,15 @@ mod tests {
             Arc::new(JitExprValueSourceProvider::new(const_expr).unwrap()),
         );
 
-        let field_names: HashSet<String> = [
-            "ratio".to_string(),
-            "const_num".to_string(),
-            "service".to_string(),
-        ]
-        .into();
-        let resolved = registry.resolve_fast_field_names(field_names);
-        let expected: HashSet<String> = [
-            "latency".to_string(),
-            "duration".to_string(),
-            "service".to_string(),
-        ]
-        .into();
-        assert_eq!(resolved, expected);
+        assert_eq!(
+            registry.get("ratio").unwrap().fast_field_names(),
+            &["duration".to_string(), "latency".to_string()]
+        );
+        assert!(registry
+            .get("const_num")
+            .unwrap()
+            .fast_field_names()
+            .is_empty());
     }
 
     #[test]

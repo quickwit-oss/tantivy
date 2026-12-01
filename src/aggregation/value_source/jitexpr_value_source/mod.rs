@@ -214,10 +214,6 @@ impl ValueSourceProvider for JitExprValueSourceProvider {
     fn fast_field_names(&self) -> &[String] {
         &self.input_fields
     }
-
-    fn shadows_fast_field(&self) -> bool {
-        true
-    }
 }
 
 /// Returns the handle of the first column of `name` with a type in `accepted_types`.
