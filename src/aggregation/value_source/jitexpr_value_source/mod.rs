@@ -52,13 +52,23 @@ use crate::{SegmentReader, TantivyError};
 #[derive(Clone, Debug)]
 pub struct JitExprValueSourceProvider {
     expression: UntypedExpr,
+    /// Fast fields read by `expression`, extracted during type inference.
+    input_fields: Vec<String>,
 }
 
 impl JitExprValueSourceProvider {
     /// Creates a provider. Returns an error if the expression is not well typed.
     pub fn new(expression: UntypedExpr) -> Result<JitExprValueSourceProvider, TypeError> {
-        infer_types(&expression)?;
-        Ok(JitExprValueSourceProvider { expression })
+        let inferred_types = infer_types(&expression)?;
+        let mut input_fields: Vec<String> = inferred_types
+            .into_keys()
+            .map(|variable_name| variable_name.to_string())
+            .collect();
+        input_fields.sort();
+        Ok(JitExprValueSourceProvider {
+            expression,
+            input_fields,
+        })
     }
 
     /// Returns the expression evaluated by this provider.
@@ -199,6 +209,10 @@ impl ValueSourceProvider for JitExprValueSourceProvider {
             JitExprSegmentSource::Variable(value_source) => Box::new(value_source),
         };
         Ok(Some(source))
+    }
+
+    fn fast_field_names(&self) -> &[String] {
+        &self.input_fields
     }
 }
 
