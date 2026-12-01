@@ -71,26 +71,26 @@ enum Evaluation {
 /// separate slot for the docs without a value, which the expression can still turn into a value
 /// (e.g. `IS_NULL`). It is limited to dictionaries of at most `TERM_ORD_RESULTS_MAX_NUM_TERMS`
 /// terms: larger dictionaries tend to be identifiers, with few repeated terms.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Unknown = 0,
+    Null = 1,
+    Value = 2,
+}
+
 struct TermOrdResults {
     /// Number of terms of the input dictionary.
     num_terms: usize,
     /// `states[term_ord]` tells whether the result of `term_ord` is unknown, null, or a value.
     /// Empty until the first non-null term is evaluated.
-    states: Box<[u8]>,
-    /// `values[term_ord]` is the result of `term_ord` if its state is `RESULT_VALUE`.
+    states: Box<[SlotState]>,
+    /// `values[term_ord]` is the result of `term_ord` if its state is `SlotState::Value`.
     /// Empty until the first non-null term is evaluated.
     values: Box<[u64]>,
-    /// Scratch buffer for collecting uncomputed term ords in a block when resolving cached terms.
-    scratch_ords: Vec<u64>,
-    /// The state and the value of the result for the docs without a value, like `states` and
-    /// `values`.
-    no_value_state: u8,
-    no_value_value: u64,
+    /// Cached result for docs without a value (`None` = not yet evaluated).
+    no_value: Option<Option<u64>>,
 }
-
-const RESULT_UNKNOWN: u8 = 0;
-const RESULT_NULL: u8 = 1;
-const RESULT_VALUE: u8 = 2;
 
 impl TermOrdResults {
     fn new(num_terms: usize) -> TermOrdResults {
@@ -98,22 +98,20 @@ impl TermOrdResults {
             num_terms,
             states: Box::default(),
             values: Box::default(),
-            scratch_ords: Vec::new(),
-            no_value_state: RESULT_UNKNOWN,
-            no_value_value: 0,
+            no_value: None,
         }
     }
 
     #[inline]
     fn is_unknown(&self, term_ord: u64) -> bool {
-        self.states.is_empty() || self.states[term_ord as usize] == RESULT_UNKNOWN
+        self.states.is_empty() || self.states[term_ord as usize] == SlotState::Unknown
     }
 
     #[cold]
     fn allocate(&mut self) {
         // `vec!` of zeroes allocates zeroed memory, and its capacity is its length: converting it
         // to a boxed slice does not reallocate.
-        self.states = vec![RESULT_UNKNOWN; self.num_terms].into_boxed_slice();
+        self.states = vec![SlotState::Unknown; self.num_terms].into_boxed_slice();
         self.values = vec![0; self.num_terms].into_boxed_slice();
     }
 
@@ -127,27 +125,14 @@ impl TermOrdResults {
         eval: impl FnOnce() -> Option<u64>,
     ) -> Option<u64> {
         let Some(term_ord) = input_value else {
-            match self.no_value_state {
-                RESULT_VALUE => return Some(self.no_value_value),
-                RESULT_NULL => return None,
-                _ => {}
-            }
-            let result = eval();
-            match result {
-                Some(result_value) => {
-                    self.no_value_state = RESULT_VALUE;
-                    self.no_value_value = result_value;
-                }
-                None => self.no_value_state = RESULT_NULL,
-            }
-            return result;
+            return *self.no_value.get_or_insert_with(eval);
         };
         let idx = term_ord as usize;
         if !self.states.is_empty() {
             match self.states[idx] {
-                RESULT_VALUE => return Some(self.values[idx]),
-                RESULT_NULL => return None,
-                _ => {}
+                SlotState::Value => return Some(self.values[idx]),
+                SlotState::Null => return None,
+                SlotState::Unknown => {}
             }
         }
         let result = eval();
@@ -156,57 +141,35 @@ impl TermOrdResults {
         }
         match result {
             Some(result_value) => {
-                self.states[idx] = RESULT_VALUE;
+                self.states[idx] = SlotState::Value;
                 self.values[idx] = result_value;
             }
-            None => self.states[idx] = RESULT_NULL,
+            None => self.states[idx] = SlotState::Null,
         }
         result
     }
 
     /// Forgets all of the results.
     fn clear(&mut self) {
-        if !self.states.is_empty() {
-            self.states.fill(RESULT_UNKNOWN);
-        }
-        self.no_value_state = RESULT_UNKNOWN;
+        self.states.fill(SlotState::Unknown);
+        self.no_value = None;
     }
 }
 
-/// Evaluates an expression of a single input on `input_value`, the value of `input` in its
-/// monotonic `u64` mapping, and returns the encoded result.
+/// Evaluates an expression of a single input on `value` and returns the encoded result.
 ///
-/// Precondition: `input` is the only input of `compiled_fn`, with the same type.
-fn eval_single_input(
+/// Precondition: `value` matches the single input type of `compiled_fn`.
+#[inline]
+fn eval_single_value(
     compiled_fn: &mut CompiledFnCtx,
     args: &mut VersatileBuffer<VariableValue<'static>>,
     term_dictionary: &mut DynamicTermDictionary,
-    input: &mut InputColumn,
-    input_value: Option<u64>,
+    value: VariableValue<'_>,
 ) -> Option<u64> {
     let result_type: VarType = compiled_fn.result_type();
     let mut args = args.borrow::<VariableValue>();
-    args.push(input.value_of(input_value));
-    // SAFETY: `args` follow the compiled inputs, with their types (precondition). The string is
-    // borrowed from `input`, which is not modified during the call.
-    let result: VariableValue = unsafe { compiled_fn.call(&args) };
-    // SAFETY: `result` has the result type of the compiled function.
-    unsafe { encode_result(result, result_type, term_dictionary) }
-}
-
-/// Same as `eval_single_input`, reading the term from `load_transient_ords` (or `Full`).
-fn eval_single_input_transient(
-    compiled_fn: &mut CompiledFnCtx,
-    args: &mut VersatileBuffer<VariableValue<'static>>,
-    term_dictionary: &mut DynamicTermDictionary,
-    input: &InputColumn,
-    input_value: Option<u64>,
-) -> Option<u64> {
-    let result_type: VarType = compiled_fn.result_type();
-    let mut args = args.borrow::<VariableValue>();
-    args.push(input.transient_value_of(input_value));
-    // SAFETY: `args` follow the compiled inputs, with their types (precondition). The string is
-    // borrowed from `input`, which is not modified during the call.
+    args.push(value);
+    // SAFETY: `args` follow the compiled inputs, with their types (precondition).
     let result: VariableValue = unsafe { compiled_fn.call(&args) };
     // SAFETY: `result` has the result type of the compiled function.
     unsafe { encode_result(result, result_type, term_dictionary) }
@@ -265,9 +228,14 @@ impl JitExprValueSource {
         match evaluation {
             Evaluation::PerTermOrd(results) => {
                 let input = &mut inputs[0];
-                let input_value = input.column.first(doc);
+                let input_value = input.first_value(doc);
                 results.get_or_eval(input_value, || {
-                    eval_single_input(compiled_fn, args, term_dictionary, input, input_value)
+                    eval_single_value(
+                        compiled_fn,
+                        args,
+                        term_dictionary,
+                        input.transient_str_value_for_ord(input_value),
+                    )
                 })
             }
             Evaluation::PerDoc => {
@@ -275,7 +243,7 @@ impl JitExprValueSource {
                 let mut args = args.borrow::<VariableValue>();
                 // Each input is borrowed once: the values can borrow their input.
                 for input in inputs.iter_mut() {
-                    args.push(input.value_of(input.column.first(doc)));
+                    args.push(input.value_for_doc(doc));
                 }
                 // SAFETY: `args` follow the compiled inputs, with their types (see `new`). The
                 // strings are borrowed from `inputs`, which are not modified during the call.
@@ -293,7 +261,7 @@ impl JitExprValueSource {
             .iter()
             .zip(&self.inputs)
             .map(|(compiled_input, input)| {
-                (compiled_input.variable_name.as_ref(), &input.column.index)
+                (compiled_input.variable_name.as_ref(), input.column_index())
             })
     }
 }
@@ -333,30 +301,16 @@ impl ValueSource for JitExprValueSource {
         match evaluation {
             Evaluation::PerTermOrd(results) => {
                 let input = &mut inputs[0];
-                // Terms are only resolved for the term ords evaluated for the first time.
-                input.load_block_values(docs);
-                if input.is_cached_terms() {
-                    // Batch-resolve only the uncomputed term ords of this block in a single sorted
-                    // dictionary scan, without growing the term cache across blocks.
-                    results.scratch_ords.clear();
-                    for &term_ord in input.first_values.iter().flatten() {
-                        if results.is_unknown(term_ord) {
-                            results.scratch_ords.push(term_ord);
-                        }
-                    }
-                    if !results.scratch_ords.is_empty() {
-                        input.load_transient_ords(&mut results.scratch_ords);
-                    }
-                }
-                for (doc_pos, &doc) in docs.iter().enumerate() {
-                    let input_value = input.first_values[doc_pos];
+                // Terms are only resolved for the uncomputed term ords of this block, in a single
+                // sorted dictionary scan without accumulating terms across blocks.
+                input.load_block_transient(docs, |term_ord| results.is_unknown(term_ord));
+                for (&doc, &input_value) in docs.iter().zip(input.first_values()) {
                     let value_opt = results.get_or_eval(input_value, || {
-                        eval_single_input_transient(
+                        eval_single_value(
                             compiled_fn,
                             args,
                             term_dictionary,
-                            input,
-                            input_value,
+                            input.transient_str_value(input_value),
                         )
                     });
                     if let Some(value) = value_opt {

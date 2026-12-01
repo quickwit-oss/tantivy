@@ -1,6 +1,8 @@
 //! The fast-field columns bound to the inputs of a compiled jitexpr expression.
 
-use columnar::{Column, DynamicColumn, DynamicColumnHandle, MonotonicallyMappableToU64};
+use columnar::{
+    Column, ColumnIndex, DynamicColumn, DynamicColumnHandle, MonotonicallyMappableToU64,
+};
 use jitexpr::types::{VarType, VariableValue};
 
 use super::term_resolver::TermResolver;
@@ -10,11 +12,10 @@ use crate::{DocId, TantivyError, COLLECT_BLOCK_BUFFER_LEN};
 /// A fast-field column bound to an input of the compiled expression.
 pub(super) struct InputColumn {
     var_type: VarType,
-    /// Values in their monotonic `u64` mapping. Term ords for a `Str` input. Its index tells
-    /// which docs have a value.
-    pub(super) column: Column<u64>,
+    /// Values in their monotonic `u64` mapping. Term ords for a `Str` input.
+    column: Column<u64>,
     /// `first_values[i]` is the first value of `docs[i]`, for the docs of the last block.
-    pub(super) first_values: Vec<Option<u64>>,
+    first_values: Vec<Option<u64>>,
     /// The terms of `first_values`. Not `TermResolver::None` if and only if `var_type` is `Str`.
     term_resolver: TermResolver,
 }
@@ -66,51 +67,71 @@ impl InputColumn {
         self.term_resolver.num_terms()
     }
 
-    /// Returns true if this is a `Str` input whose terms are decoded on demand.
-    #[inline]
+    #[cfg(test)]
     pub(super) fn is_cached_terms(&self) -> bool {
         self.term_resolver.is_cached()
     }
 
-    /// Resolves `ords` in a single sorted dictionary scan without caching them across blocks.
-    pub(super) fn load_transient_ords(&mut self, ords: &mut Vec<u64>) {
-        self.term_resolver.load_transient_ords(ords);
-    }
-
-    /// Returns the variable value of `value` using terms loaded by `load_transient_ords` (or
-    /// decoded upfront for small dictionaries).
+    /// Returns the first monotonic `u64` value (or term ord) of `doc`, without decoding terms.
     #[inline]
-    pub(super) fn transient_value_of(&self, value: Option<u64>) -> VariableValue<'_> {
-        let Some(value) = value else {
-            return VariableValue::none();
-        };
-        match self.var_type {
-            VarType::Bool => VariableValue::from(bool::from_u64(value)),
-            VarType::I64 => VariableValue::from(i64::from_u64(value)),
-            VarType::U64 => VariableValue::from(value),
-            VarType::F64 => VariableValue::from(f64::from_u64(value)),
-            VarType::Str => VariableValue::from(self.term_resolver.transient_term(value)),
-            VarType::None => VariableValue::none(),
-        }
+    pub(super) fn first_value(&self, doc: DocId) -> Option<u64> {
+        self.column.first(doc)
     }
 
-    /// Loads the first value of each doc of `docs` in `first_values`, without resolving their
-    /// terms.
-    ///
-    /// Afterwards, resolve the terms with `value_of`: `value` must not be called before the next
-    /// `load_block`.
-    pub(super) fn load_block_values(&mut self, docs: &[DocId]) {
-        // `first_vals` does not write the entries of the docs without a value: we reset them.
+    /// Returns the raw first values loaded by the last `load_block*` call.
+    #[inline]
+    pub(super) fn first_values(&self) -> &[Option<u64>] {
+        &self.first_values
+    }
+
+    /// Loads `first_values` for `docs` and resolves only the `Str` term ords for which `is_needed`
+    /// returns true, in a single sorted dictionary scan without caching them across blocks.
+    pub(super) fn load_block_transient(
+        &mut self,
+        docs: &[DocId],
+        mut is_needed: impl FnMut(u64) -> bool,
+    ) {
         self.first_values.clear();
         self.first_values.resize(docs.len(), None);
         self.column.first_vals(docs, &mut self.first_values);
+        self.term_resolver.load_transient_ords(
+            self.first_values
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&ord| is_needed(ord)),
+        );
+    }
+
+    /// Returns the `Str` variable value of `term_ord` loaded by `load_block_transient`.
+    #[inline]
+    pub(super) fn transient_str_value(&self, term_ord: Option<u64>) -> VariableValue<'_> {
+        match term_ord {
+            Some(ord) => VariableValue::from(self.term_resolver.transient_term(ord)),
+            None => VariableValue::none(),
+        }
+    }
+
+    /// Returns the `Str` variable value of `term_ord` outside of the block path without caching it.
+    #[inline]
+    pub(super) fn transient_str_value_for_ord(
+        &mut self,
+        term_ord: Option<u64>,
+    ) -> VariableValue<'_> {
+        match term_ord {
+            Some(ord) => VariableValue::from(self.term_resolver.transient_term_for_ord(ord)),
+            None => VariableValue::none(),
+        }
     }
 
     /// Loads the first value of each doc of `docs`.
     ///
     /// Panics if the dictionary of a text column is corrupted.
     pub(super) fn load_block(&mut self, docs: &[DocId]) {
-        self.load_block_values(docs);
+        // `first_vals` does not write the entries of the docs without a value: we reset them.
+        self.first_values.clear();
+        self.first_values.resize(docs.len(), None);
+        self.column.first_vals(docs, &mut self.first_values);
         self.term_resolver.load(&self.first_values);
     }
 
@@ -130,16 +151,15 @@ impl InputColumn {
         }
     }
 
-    /// Returns the variable value of `value`, a value of the column in its monotonic `u64`
-    /// mapping, or null. Resolves the term of a `Str` input outside of the block path.
+    /// Returns the value of `doc`, without going through `load_block`.
     ///
     /// Invalidates the last `load_block` call: `value` must not be called before the next
     /// `load_block`.
     ///
     /// Panics if the dictionary of a text column is corrupted.
     #[inline]
-    pub(super) fn value_of(&mut self, value: Option<u64>) -> VariableValue<'_> {
-        let Some(value) = value else {
+    pub(super) fn value_for_doc(&mut self, doc: DocId) -> VariableValue<'_> {
+        let Some(value) = self.column.first(doc) else {
             return VariableValue::none();
         };
         match self.var_type {
@@ -150,5 +170,10 @@ impl InputColumn {
             VarType::Str => VariableValue::from(self.term_resolver.term_for_ord(value)),
             VarType::None => VariableValue::none(),
         }
+    }
+
+    /// Returns the index of the column: which docs have a value.
+    pub(super) fn column_index(&self) -> &ColumnIndex {
+        &self.column.index
     }
 }

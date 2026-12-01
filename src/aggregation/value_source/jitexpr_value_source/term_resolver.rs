@@ -48,17 +48,16 @@ impl TermResolver {
         }
     }
 
-    /// Returns true if terms are decoded on demand rather than upfront.
-    #[inline]
+    #[cfg(test)]
     pub(super) fn is_cached(&self) -> bool {
         matches!(self, TermResolver::Cached(_))
     }
 
     /// Resolves `ords` in a single sorted dictionary scan without caching them across blocks.
     ///
-    /// Invalidates the last `load` call. Afterwards, each ord in `ords` can be read with
-    /// `transient_term`.
-    pub(super) fn load_transient_ords(&mut self, ords: &mut Vec<u64>) {
+    /// No-op for `TermResolver::Full` (the iterator is not consumed). Invalidates the last `load`
+    /// call. Afterwards, each yielded ord can be read with `transient_term`.
+    pub(super) fn load_transient_ords(&mut self, ords: impl Iterator<Item = u64>) {
         if let TermResolver::Cached(cached_terms) = self {
             cached_terms.load_transient_ords(ords);
         }
@@ -71,6 +70,19 @@ impl TermResolver {
             TermResolver::None => unreachable!("only text inputs have terms"),
             TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
             TermResolver::Cached(cached_terms) => cached_terms.transient_term(term_ord),
+        }
+    }
+
+    /// Returns the term of `term_ord` outside of the block path without inserting it into the
+    /// decoded-term cache (for callers that already memoize their own results per term ord).
+    ///
+    /// Panics if the dictionary is corrupted.
+    #[inline]
+    pub(super) fn transient_term_for_ord(&mut self, term_ord: u64) -> &str {
+        match self {
+            TermResolver::None => unreachable!("only text inputs have terms"),
+            TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
+            TermResolver::Cached(cached_terms) => cached_terms.decode_single_term(term_ord),
         }
     }
 
@@ -226,51 +238,49 @@ impl CachedTerms {
         }
     }
 
+    /// Sorts, deduplicates, and decodes `self.missing_ords` into `self.arena` and
+    /// `self.ord_to_idx`.
+    fn decode_missing_ords(&mut self) {
+        if self.missing_ords.is_empty() {
+            return;
+        }
+        self.missing_ords.sort_unstable();
+        self.missing_ords.dedup();
+        // The callback is called once per ord of `missing_ords`, in order: they are deduped.
+        let mut missing_ords_iter = self.missing_ords.iter();
+        let all_found = self
+            .term_dictionary
+            .sorted_ords_to_term_cb(&self.missing_ords, |term| {
+                let term_str =
+                    std::str::from_utf8(term).expect("fast-field string dictionary is corrupted");
+                let term_ord = *missing_ords_iter
+                    .next()
+                    .expect("one callback call per missing ord");
+                let idx = self.arena.push(term_str);
+                self.ord_to_idx.insert(term_ord, idx);
+            })
+            .expect("fast-field string dictionary is corrupted");
+        assert!(all_found, "fast-field string dictionary is corrupted");
+    }
+
     /// Panics if the dictionary is corrupted.
     fn load(&mut self, term_ords: &[Option<u64>]) {
         // Evicting before resolving the block ensures that all of its terms are in the cache.
         self.evict_if_too_large();
-        let CachedTerms {
-            term_dictionary,
-            ord_to_idx,
-            arena,
-            missing_ords,
-            doc_term_idx,
-            ..
-        } = self;
-        missing_ords.clear();
-        // identify the term ord that are not in cache.
+        self.missing_ords.clear();
         for &term_ord in term_ords.iter().flatten() {
-            if !ord_to_idx.contains_key(&term_ord) {
-                missing_ords.push(term_ord);
+            if !self.ord_to_idx.contains_key(&term_ord) {
+                self.missing_ords.push(term_ord);
             }
         }
-        // If we do have missing term_ord, we need to populate those from the cache.
-        if !missing_ords.is_empty() {
-            missing_ords.sort_unstable();
-            missing_ords.dedup();
-            // The callback is called once per ord of `missing_ords`, in order: they are deduped.
-            let mut missing_ords_iter = missing_ords.iter();
-            let all_found = term_dictionary
-                .sorted_ords_to_term_cb(missing_ords, |term| {
-                    let term_str = std::str::from_utf8(term)
-                        .expect("fast-field string dictionary is corrupted");
-                    let term_ord = *missing_ords_iter
-                        .next()
-                        .expect("one callback call per missing ord");
-                    let idx = arena.push(term_str);
-                    ord_to_idx.insert(term_ord, idx);
-                })
-                .expect("fast-field string dictionary is corrupted");
-            assert!(all_found, "fast-field string dictionary is corrupted");
-        }
-        doc_term_idx.clear();
+        self.decode_missing_ords();
+        self.doc_term_idx.clear();
         for term_ord_opt in term_ords {
             let idx: usize = match term_ord_opt {
-                Some(term_ord) => ord_to_idx[term_ord],
+                Some(term_ord) => self.ord_to_idx[term_ord],
                 None => MISSING_TERM_ORD_SENTINEL,
             };
-            doc_term_idx.push(idx);
+            self.doc_term_idx.push(idx);
         }
     }
 
@@ -284,31 +294,31 @@ impl CachedTerms {
     /// those terms so callers that memoize expression results do not accumulate decoded terms.
     ///
     /// Panics if the dictionary is corrupted.
-    fn load_transient_ords(&mut self, ords: &mut Vec<u64>) {
-        self.ord_to_idx.clear();
-        self.arena.clear();
-        if ords.is_empty() {
+    fn load_transient_ords(&mut self, ords: impl Iterator<Item = u64>) {
+        self.missing_ords.clear();
+        self.missing_ords.extend(ords);
+        if self.missing_ords.is_empty() {
             return;
         }
-        ords.sort_unstable();
-        ords.dedup();
-        let mut ords_iter = ords.iter();
-        let all_found = self
-            .term_dictionary
-            .sorted_ords_to_term_cb(ords, |term| {
-                let term_str =
-                    std::str::from_utf8(term).expect("fast-field string dictionary is corrupted");
-                let term_ord = *ords_iter.next().expect("one callback call per missing ord");
-                let idx = self.arena.push(term_str);
-                self.ord_to_idx.insert(term_ord, idx);
-            })
-            .expect("fast-field string dictionary is corrupted");
-        assert!(all_found, "fast-field string dictionary is corrupted");
+        self.ord_to_idx.clear();
+        self.arena.clear();
+        self.decode_missing_ords();
     }
 
     #[inline]
     fn transient_term(&self, term_ord: u64) -> &str {
         self.arena.get(self.ord_to_idx[&term_ord])
+    }
+
+    /// Decodes a single term into `self.term_bytes` without inserting it into the cache.
+    fn decode_single_term(&mut self, term_ord: u64) -> &str {
+        self.term_bytes.clear();
+        let found = self
+            .term_dictionary
+            .ord_to_term(term_ord, &mut self.term_bytes)
+            .expect("fast-field string dictionary is corrupted");
+        assert!(found, "fast-field string dictionary is corrupted");
+        std::str::from_utf8(&self.term_bytes).expect("fast-field string dictionary is corrupted")
     }
 
     /// Returns the term of `term_ord`, decoding it if it is not in the cache.
