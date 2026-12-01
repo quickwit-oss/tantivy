@@ -61,26 +61,25 @@ impl InputColumn {
         self.var_type
     }
 
-    /// Returns the number of terms of the dictionary of a `Str` input, or `None` for the other
-    /// types.
+    /// Dictionary term count for `Str` inputs, or `None` for other types.
     pub(super) fn num_terms(&self) -> Option<usize> {
         self.term_resolver.num_terms()
     }
 
-    /// Returns the first monotonic `u64` value (or term ord) of `doc`, without decoding terms.
+    /// Returns the first `u64` value (or term ord) of `doc` without decoding terms.
     #[inline]
     pub(super) fn first_value(&self, doc: DocId) -> Option<u64> {
         self.column.first(doc)
     }
 
-    /// Returns the raw first values loaded by the last `load_block*` call.
+    /// Raw first values loaded by the last `load_block*` call.
     #[inline]
     pub(super) fn first_values(&self) -> &[Option<u64>] {
         &self.first_values
     }
 
-    /// Loads `first_values` for `docs` and resolves only the `Str` term ords for which `is_needed`
-    /// returns true, in a single sorted dictionary scan without caching them across blocks.
+    /// Loads `first_values` for `docs` and transiently resolves only the `Str` term ords matching
+    /// `is_needed` in a single sorted scan (invalidates `value()`).
     pub(super) fn load_block_transient(
         &mut self,
         docs: &[DocId],
@@ -98,7 +97,7 @@ impl InputColumn {
         );
     }
 
-    /// Returns the `Str` variable value of `term_ord` loaded by `load_block_transient`.
+    /// `Str` value for a term ord loaded by `load_block_transient`.
     #[inline]
     pub(super) fn transient_str_value(&self, term_ord: Option<u64>) -> VariableValue<'_> {
         match term_ord {
@@ -107,7 +106,7 @@ impl InputColumn {
         }
     }
 
-    /// Returns the `Str` variable value of `term_ord` outside of the block path without caching it.
+    /// `Str` value for a single term ord decoded without caching (invalidates `value()`).
     #[inline]
     pub(super) fn transient_str_value_for_ord(
         &mut self,

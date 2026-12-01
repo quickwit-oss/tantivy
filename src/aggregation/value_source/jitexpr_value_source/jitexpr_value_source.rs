@@ -11,8 +11,7 @@ use crate::aggregation::f64_from_fastfield_u64;
 use crate::aggregation::value_source::{coerce_to_f64, ValueSource, ValueSourceDictionary};
 use crate::DocId;
 
-/// An expression of a single text input whose dictionary has at most this many terms gets its
-/// results memoized per input term ord, see [`TermOrdResults`].
+/// Maximum input dictionary size eligible for per-term-ord memoization ([`TermOrdResults`]).
 const TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 65_536;
 
 /// The value source of a jitexpr expression on a segment.
@@ -27,9 +26,8 @@ const TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 65_536;
 ///
 /// Values use the monotonic `u64` mapping of fast fields. `Str` results are interned in a
 /// [`DynamicTermDictionary`] owned by the source: their values are term ords in first-seen order.
-///
-/// An expression of a single text input with a small dictionary is evaluated once per input
-/// term instead of once per doc, see [`TermOrdResults`].
+/// Single-text-input expressions with small dictionaries are memoized per input term ord
+/// ([`TermOrdResults`]).
 pub(crate) struct JitExprValueSource {
     compiled_fn: CompiledFnCtx,
     /// The column type of the result type of `compiled_fn`.
@@ -41,36 +39,19 @@ pub(crate) struct JitExprValueSource {
     /// Reusable allocation for the arguments of `compiled_fn`, lent as a `Vec<VariableValue>` for
     /// each block.
     args: VersatileBuffer<VariableValue<'static>>,
-    /// Whether the expression is evaluated once per doc, or once per input term ord.
     evaluation: Evaluation,
 }
 
-/// How a [`JitExprValueSource`] evaluates its expression.
 enum Evaluation {
-    /// Once per doc.
     PerDoc,
-    /// Once per term ord of the input, for an expression of a single text input whose
-    /// dictionary has at most `TERM_ORD_RESULTS_MAX_NUM_TERMS` terms.
     PerTermOrd(TermOrdResults),
 }
 
-/// The results of an expression of a single text input, per term ord of the input.
+/// Per-term-ord memo of encoded results for a deterministic single-text-input expression.
 ///
-/// jitexpr functions are deterministic, so the result of a doc only depends on the term of its
-/// input: the expression is evaluated on the first doc of each term, and later docs reuse the
-/// result. Text inputs are dictionary encoded and typically have few distinct terms per segment
-/// (service names, hosts, statuses), while evaluating the expression can be expensive (regular
-/// expressions).
-///
-/// The results are the encoded results: `Str` results are interned when first evaluated, in the
-/// order of the docs, so term ords are assigned in the same first-seen order as without
-/// memoization.
-///
-/// It has one slot per term of the input dictionary, 9 bytes each, lazily allocated zeroed on
-/// the first non-null term lookup (so segments with no matching docs allocate nothing), and a
-/// separate slot for the docs without a value, which the expression can still turn into a value
-/// (e.g. `IS_NULL`). It is limited to dictionaries of at most `TERM_ORD_RESULTS_MAX_NUM_TERMS`
-/// terms: larger dictionaries tend to be identifiers, with few repeated terms.
+/// Evaluated on first encounter of each term ord, preserving first-seen `Str` interning order.
+/// Backing arrays (9 bytes/term) are lazily allocated on the first non-null lookup so segments
+/// with no matching docs allocate nothing; null inputs use `no_value` (e.g. for `IS_NULL`).
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotState {
@@ -80,15 +61,12 @@ enum SlotState {
 }
 
 struct TermOrdResults {
-    /// Number of terms of the input dictionary.
     num_terms: usize,
-    /// `states[term_ord]` tells whether the result of `term_ord` is unknown, null, or a value.
-    /// Empty until the first non-null term is evaluated.
+    /// Lazily allocated (empty until first non-null lookup).
     states: Box<[SlotState]>,
-    /// `values[term_ord]` is the result of `term_ord` if its state is `SlotState::Value`.
-    /// Empty until the first non-null term is evaluated.
+    /// Encoded result per term ord when `states[ord] == SlotState::Value`.
     values: Box<[u64]>,
-    /// Cached result for docs without a value (`None` = not yet evaluated).
+    /// Cached result for null inputs (`None` = not yet evaluated).
     no_value: Option<Option<u64>>,
 }
 
@@ -109,15 +87,11 @@ impl TermOrdResults {
 
     #[cold]
     fn allocate(&mut self) {
-        // `vec!` of zeroes allocates zeroed memory, and its capacity is its length: converting it
-        // to a boxed slice does not reallocate.
         self.states = vec![SlotState::Unknown; self.num_terms].into_boxed_slice();
         self.values = vec![0; self.num_terms].into_boxed_slice();
     }
 
-    /// Returns the result for `input_value`, computing it with `eval` the first time.
-    ///
-    /// Panics if `input_value` is not a term ord of the input dictionary.
+    /// Returns the memoized result for `input_value`, computing it with `eval` on first access.
     #[inline]
     fn get_or_eval(
         &mut self,
@@ -149,14 +123,13 @@ impl TermOrdResults {
         result
     }
 
-    /// Forgets all of the results.
     fn clear(&mut self) {
         self.states.fill(SlotState::Unknown);
         self.no_value = None;
     }
 }
 
-/// Evaluates an expression of a single input on `value` and returns the encoded result.
+/// Evaluates a single-input `compiled_fn` on `value` and encodes its result.
 ///
 /// Precondition: `value` matches the single input type of `compiled_fn`.
 #[inline]
@@ -169,9 +142,9 @@ fn eval_single_value(
     let result_type: VarType = compiled_fn.result_type();
     let mut args = args.borrow::<VariableValue>();
     args.push(value);
-    // SAFETY: `args` follow the compiled inputs, with their types (precondition).
+    // SAFETY: `args` matches `compiled_fn`'s single input type (precondition).
     let result: VariableValue = unsafe { compiled_fn.call(&args) };
-    // SAFETY: `result` has the result type of the compiled function.
+    // SAFETY: `result` has `compiled_fn.result_type()`.
     unsafe { encode_result(result, result_type, term_dictionary) }
 }
 
@@ -301,8 +274,6 @@ impl ValueSource for JitExprValueSource {
         match evaluation {
             Evaluation::PerTermOrd(results) => {
                 let input = &mut inputs[0];
-                // Terms are only resolved for the uncomputed term ords of this block, in a single
-                // sorted dictionary scan without accumulating terms across blocks.
                 input.load_block_transient(docs, |term_ord| results.is_unknown(term_ord));
                 for (&doc, &input_value) in docs.iter().zip(input.first_values()) {
                     let value_opt = results.get_or_eval(input_value, || {
@@ -366,7 +337,7 @@ impl ValueSource for JitExprValueSource {
         debug_assert!(coerced_fn.inputs() == self.compiled_fn.inputs());
         self.compiled_fn = coerced_fn.context();
         self.column_type = ColumnType::F64;
-        // The memoized results are encoded for the previous result type.
+        // Memoized results are encoded for the previous result type.
         match &mut self.evaluation {
             Evaluation::PerTermOrd(results) => results.clear(),
             Evaluation::PerDoc => {}

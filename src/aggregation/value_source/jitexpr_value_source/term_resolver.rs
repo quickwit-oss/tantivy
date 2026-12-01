@@ -39,7 +39,7 @@ impl TermResolver {
         )))
     }
 
-    /// Returns the number of terms of the dictionary, or `None` if this is not a text input.
+    /// Dictionary term count, or `None` for non-text inputs.
     pub(super) fn num_terms(&self) -> Option<usize> {
         match self {
             TermResolver::None => None,
@@ -48,17 +48,15 @@ impl TermResolver {
         }
     }
 
-    /// Resolves `ords` in a single sorted dictionary scan without caching them across blocks.
-    ///
-    /// No-op for `TermResolver::Full` (the iterator is not consumed). Invalidates the last `load`
-    /// call. Afterwards, each yielded ord can be read with `transient_term`.
+    /// Resolves `ords` in one sorted scan without caching across blocks (no-op for `Full`;
+    /// invalidates `load()`). Read afterwards with `transient_term()`.
     pub(super) fn load_transient_ords(&mut self, ords: impl Iterator<Item = u64>) {
         if let TermResolver::Cached(cached_terms) = self {
             cached_terms.load_transient_ords(ords);
         }
     }
 
-    /// Returns the term of `term_ord` loaded by `load_transient_ords` (or from `Full`).
+    /// Term loaded by `load_transient_ords()` (or from `Full`).
     #[inline]
     pub(super) fn transient_term(&self, term_ord: u64) -> &str {
         match self {
@@ -68,10 +66,7 @@ impl TermResolver {
         }
     }
 
-    /// Returns the term of `term_ord` outside of the block path without inserting it into the
-    /// decoded-term cache (for callers that already memoize their own results per term ord).
-    ///
-    /// Panics if the dictionary is corrupted.
+    /// Decodes a single `term_ord` without inserting into the cache. Panics on corrupt dictionary.
     #[inline]
     pub(super) fn transient_term_for_ord(&mut self, term_ord: u64) -> &str {
         match self {
@@ -290,10 +285,7 @@ impl CachedTerms {
         self.arena.get(self.doc_term_idx[doc_pos])
     }
 
-    /// Resolves `ords` in a single sorted dictionary scan, replacing the cache contents with only
-    /// those terms so callers that memoize expression results do not accumulate decoded terms.
-    ///
-    /// Panics if the dictionary is corrupted.
+    /// Replaces cache contents with only `ords` so memoized callers do not accumulate terms.
     fn load_transient_ords(&mut self, ords: impl Iterator<Item = u64>) {
         self.missing_ords.clear();
         self.missing_ords.extend(ords);
