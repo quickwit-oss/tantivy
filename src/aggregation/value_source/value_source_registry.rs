@@ -28,6 +28,13 @@ pub trait ValueSourceProvider: Send + Sync + 'static {
     fn fast_field_names(&self) -> &[String] {
         &[]
     }
+
+    /// Returns `true` if this provider always shadows a physical fast field of the same name
+    /// (i.e. `for_segment` never falls back to the physical column by returning `Ok(None)` or a
+    /// disallowed column type).
+    fn shadows_fast_field(&self) -> bool {
+        false
+    }
 }
 
 /// Named computed sources available to an aggregation request.
@@ -55,8 +62,12 @@ impl ValueSourceRegistry {
         self.providers.contains_key(name)
     }
 
-    /// Replaces registered value source names in `field_names` with the fast fields their
-    /// providers read.
+    /// Resolves `field_names` to the physical fast fields that may be read during aggregation.
+    ///
+    /// For each registered provider, its [`ValueSourceProvider::fast_field_names`] are included.
+    /// The registered name itself is omitted only when
+    /// [`ValueSourceProvider::shadows_fast_field`] is `true`; otherwise it is retained to account
+    /// for fallback to the physical column.
     pub fn resolve_fast_field_names(&self, field_names: HashSet<String>) -> HashSet<String> {
         if self.providers.is_empty() {
             return field_names;
@@ -68,6 +79,9 @@ impl ValueSourceRegistry {
                 continue;
             };
             fast_field_names.extend(provider.fast_field_names().iter().cloned());
+            if !provider.shadows_fast_field() {
+                fast_field_names.insert(field_name);
+            }
         }
         fast_field_names
     }
@@ -98,7 +112,10 @@ mod tests {
 
     #[test]
     fn test_resolve_fast_field_names() {
-        struct FieldsProvider(Vec<String>);
+        struct FieldsProvider {
+            fields: Vec<String>,
+            shadows: bool,
+        }
 
         impl ValueSourceProvider for FieldsProvider {
             fn for_segment(
@@ -110,23 +127,29 @@ mod tests {
             }
 
             fn fast_field_names(&self) -> &[String] {
-                &self.0
+                &self.fields
+            }
+
+            fn shadows_fast_field(&self) -> bool {
+                self.shadows
             }
         }
 
         let mut registry = ValueSourceRegistry::default();
         registry.register(
             "ratio",
-            Arc::new(FieldsProvider(vec![
-                "latency".to_string(),
-                "duration".to_string(),
-            ])),
+            Arc::new(FieldsProvider {
+                fields: vec!["latency".to_string(), "duration".to_string()],
+                shadows: true,
+            }),
         );
-        registry.register("const_num", Arc::new(ConstantProvider(1)));
+        // Non-shadowing provider: `score` must be retained in case execution falls back to the
+        // physical column.
+        registry.register("score", Arc::new(ConstantProvider(1)));
 
         let field_names: HashSet<String> = [
             "ratio".to_string(),
-            "const_num".to_string(),
+            "score".to_string(),
             "service".to_string(),
         ]
         .into();
@@ -134,6 +157,7 @@ mod tests {
         let expected: HashSet<String> = [
             "latency".to_string(),
             "duration".to_string(),
+            "score".to_string(),
             "service".to_string(),
         ]
         .into();
