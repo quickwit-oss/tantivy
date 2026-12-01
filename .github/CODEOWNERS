@@ -1,4 +1,0 @@
-# Approval from one of these code owners is required to merge into main.
-# Manage maintainers through the tantivy-core team. Keep the individual
-# list for maintainers outside the quickwit-oss org.
-* @quickwit-oss/tantivy-core @stuhood @ChillFish8 @fulmicoton @PSeitz @hushy
