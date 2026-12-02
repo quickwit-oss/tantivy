@@ -245,7 +245,9 @@ impl Collector for BytesFastFieldTestCollector {
         _segment_local_id: u32,
         segment_reader: &SegmentReader,
     ) -> crate::Result<BytesFastFieldSegmentCollector> {
-        let column_opt = segment_reader.fast_fields().bytes(&self.field)?;
+        let column_opt = segment_reader
+            .fast_fields()
+            .dictionary_encoded_bytes(&self.field)?;
         Ok(BytesFastFieldSegmentCollector {
             vals: Vec::new(),
             column_opt,

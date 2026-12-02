@@ -34,7 +34,9 @@ impl SortKeyComputer for SortByBytes {
         &self,
         segment_reader: &crate::SegmentReader,
     ) -> crate::Result<Self::Child> {
-        let bytes_column_opt = segment_reader.fast_fields().bytes(&self.column_name)?;
+        let bytes_column_opt = segment_reader
+            .fast_fields()
+            .dictionary_encoded_bytes(&self.column_name)?;
         Ok(ByBytesColumnSegmentSortKeyComputer { bytes_column_opt })
     }
 }

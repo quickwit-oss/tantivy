@@ -275,12 +275,12 @@ impl IndexMerger {
         match field_type {
             Type::Str => reader
                 .fast_fields()
-                .str(&sort_by_field.field)?
+                .dictionary_encoded_str(&sort_by_field.field)?
                 .map(Into::into)
                 .ok_or_else(not_available),
             Type::Bytes => reader
                 .fast_fields()
-                .bytes(&sort_by_field.field)?
+                .dictionary_encoded_bytes(&sort_by_field.field)?
                 .ok_or_else(not_available),
             _ => unreachable!("get_str_bytes_column called with non-Str/Bytes type"),
         }
