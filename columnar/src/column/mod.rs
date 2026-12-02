@@ -9,7 +9,7 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 use common::BinarySerializable;
-pub use dictionary_encoded::{BytesColumn, StrColumn};
+pub use dictionary_encoded::{DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn};
 #[cfg(feature = "plain_codec")]
 pub(crate) use plain::PlainColumnSerializer;
 #[cfg(feature = "plain_codec")]

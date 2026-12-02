@@ -81,7 +81,7 @@ mod tests {
     use std::ops::{Range, RangeInclusive};
     use std::path::Path;
 
-    use columnar::StrColumn;
+    use columnar::DictionaryEncodedStrColumn;
     use common::{ByteCount, DateTimePrecision, HasLen, TerminatingWrite};
     use once_cell::sync::Lazy;
     use rand::prelude::SliceRandom;
@@ -523,7 +523,7 @@ mod tests {
             assert_eq!(searcher.segment_readers().len(), 1);
             let segment_reader = searcher.segment_reader(0);
             let fast_fields = segment_reader.fast_fields();
-            let str_column = fast_fields.str("text").unwrap().unwrap();
+            let str_column = fast_fields.dictionary_encoded_str("text").unwrap().unwrap();
             assert!(str_column.ords().values_for_doc(0u32).eq([1, 0]),);
             assert!(str_column.ords().values_for_doc(1u32).next().is_none());
             assert!(str_column.ords().values_for_doc(2u32).eq([0]),);
@@ -565,7 +565,7 @@ mod tests {
             assert_eq!(searcher.segment_readers().len(), 2);
             let segment_reader = searcher.segment_reader(1);
             let fast_fields = segment_reader.fast_fields();
-            let text_fast_field = fast_fields.str("text").unwrap().unwrap();
+            let text_fast_field = fast_fields.dictionary_encoded_str("text").unwrap().unwrap();
 
             assert_eq!(&get_vals_for_docs(text_fast_field.ords(), 0..2), &[0, 1]);
         }
@@ -583,7 +583,7 @@ mod tests {
         let searcher = reader.searcher();
         let segment_reader = searcher.segment_reader(0);
         let fast_fields = segment_reader.fast_fields();
-        let text_column = fast_fields.str("text").unwrap().unwrap();
+        let text_column = fast_fields.dictionary_encoded_str("text").unwrap().unwrap();
 
         assert_eq!(
             get_vals_for_docs(text_column.ords(), 0..8),
@@ -602,7 +602,11 @@ mod tests {
         writer.commit().unwrap();
         let searcher = index.reader().unwrap().searcher();
         let segment_reader = searcher.segment_reader(0);
-        let str_column = segment_reader.fast_fields().str("text").unwrap().unwrap();
+        let str_column = segment_reader
+            .fast_fields()
+            .dictionary_encoded_str("text")
+            .unwrap()
+            .unwrap();
         // The string values are not sorted here.
         let term_ords: Vec<u64> = str_column.term_ords(0u32).collect();
         assert_eq!(&term_ords, &[1, 0]);
@@ -661,7 +665,7 @@ mod tests {
             assert_eq!(searcher.segment_readers().len(), 1);
             let segment_reader = searcher.segment_reader(0);
             let fast_fields = segment_reader.fast_fields();
-            let text_col = fast_fields.str("text").unwrap().unwrap();
+            let text_col = fast_fields.dictionary_encoded_str("text").unwrap().unwrap();
 
             assert_eq!(get_vals_for_docs(text_col.ords(), 0..6), vec![1, 0, 0, 2]);
 
@@ -692,7 +696,7 @@ mod tests {
             assert_eq!(searcher.segment_readers().len(), 2);
             let segment_reader = searcher.segment_reader(1);
             let fast_fields = segment_reader.fast_fields();
-            let text_fast_field = fast_fields.str("text").unwrap().unwrap();
+            let text_fast_field = fast_fields.dictionary_encoded_str("text").unwrap().unwrap();
 
             assert_eq!(&get_vals_for_docs(text_fast_field.ords(), 0..2), &[0, 1]);
         }
@@ -708,7 +712,7 @@ mod tests {
         let searcher = reader.searcher();
         let segment_reader = searcher.segment_reader(0);
         let fast_fields = segment_reader.fast_fields();
-        let text_fast_field = fast_fields.str("text").unwrap().unwrap();
+        let text_fast_field = fast_fields.dictionary_encoded_str("text").unwrap().unwrap();
 
         assert_eq!(
             get_vals_for_docs(text_fast_field.ords(), 0..9),
@@ -1110,10 +1114,11 @@ mod tests {
         let searcher = index.reader().unwrap().searcher();
         let segment_reader = searcher.segment_reader(0u32);
         let fast_fields = segment_reader.fast_fields();
-        let column_without_opt = fast_fields.str("without.hello");
+        let column_without_opt = fast_fields.dictionary_encoded_str("without.hello");
         assert!(column_without_opt.is_err());
-        let column_with_opt: Option<StrColumn> = fast_fields.str("with.hello").unwrap();
-        let column_with: StrColumn = column_with_opt.unwrap();
+        let column_with_opt: Option<DictionaryEncodedStrColumn> =
+            fast_fields.dictionary_encoded_str("with.hello").unwrap();
+        let column_with: DictionaryEncodedStrColumn = column_with_opt.unwrap();
         assert!(column_with.term_ords(0).next().is_none());
         assert!(column_with.term_ords(1).eq([0]));
         assert!(column_with.term_ords(2).eq([2]));
@@ -1165,7 +1170,10 @@ mod tests {
         let searcher = index.reader().unwrap().searcher();
         let fast_fields = searcher.segment_reader(0u32).fast_fields();
 
-        let ff_str = fast_fields.str("json.age").unwrap().unwrap();
+        let ff_str = fast_fields
+            .dictionary_encoded_str("json.age")
+            .unwrap()
+            .unwrap();
         let mut output = String::new();
         ff_str.ord_to_str(0, &mut output).unwrap();
         assert_eq!(output, "new");
@@ -1263,7 +1271,10 @@ mod tests {
         index_writer.commit().unwrap();
         let searcher = index.reader().unwrap().searcher();
         let fast_field_reader = searcher.segment_reader(0u32).fast_fields();
-        let column = fast_field_reader.str("text").unwrap().unwrap();
+        let column = fast_field_reader
+            .dictionary_encoded_str("text")
+            .unwrap()
+            .unwrap();
         let mut out = String::new();
         column.ord_to_str(0u64, &mut out).unwrap();
         assert_eq!(&out, "test1 test2");
@@ -1304,7 +1315,10 @@ mod tests {
         let fast_fields = searcher.segment_reader(0u32).fast_fields();
         let mut results = Vec::with_capacity(2);
         for column_name in ["text", "json.key"] {
-            let column = fast_fields.str(column_name).unwrap().unwrap();
+            let column = fast_fields
+                .dictionary_encoded_str(column_name)
+                .unwrap()
+                .unwrap();
             let mut terms = Vec::with_capacity(column.num_terms());
             for term_ord in 0..column.num_terms() as u64 {
                 let mut term = String::new();
@@ -1371,7 +1385,10 @@ mod tests {
         let searcher = index.reader().unwrap().searcher();
         let fast_field_reader = searcher.segment_reader(0u32).fast_fields();
 
-        let text_fast_field = fast_field_reader.str("log_level").unwrap().unwrap();
+        let text_fast_field = fast_field_reader
+            .dictionary_encoded_str("log_level")
+            .unwrap()
+            .unwrap();
         let mut buffer = String::new();
         assert!(text_fast_field.ord_to_str(0, &mut buffer).unwrap());
         assert_eq!(buffer, "info");

@@ -11,8 +11,8 @@ use crate::columnar::{ColumnType, ColumnTypeCategory};
 use crate::dynamic_column::{DynamicColumn, DynamicColumnHandle};
 use crate::value::{Coerce, NumericalValue};
 use crate::{
-    BytesColumn, Cardinality, Column, ColumnarReader, ColumnarWriter, RowAddr, RowId,
-    ShuffleMergeOrder, StackMergeOrder,
+    Cardinality, Column, ColumnarReader, ColumnarWriter, DictionaryEncodedBytesColumn, RowAddr,
+    RowId, ShuffleMergeOrder, StackMergeOrder,
 };
 
 #[test]
@@ -557,7 +557,10 @@ fn assert_column_eq<T: Copy + PartialOrd + Debug + Send + Sync + 'static>(
     }
 }
 
-fn assert_bytes_column_eq(left: &BytesColumn, right: &BytesColumn) {
+fn assert_bytes_column_eq(
+    left: &DictionaryEncodedBytesColumn,
+    right: &DictionaryEncodedBytesColumn,
+) {
     assert_eq!(
         left.term_ord_column.get_cardinality(),
         right.term_ord_column.get_cardinality()
@@ -691,7 +694,7 @@ fn assert_column_values<
 }
 
 fn assert_bytes_column_values(
-    col: &BytesColumn,
+    col: &DictionaryEncodedBytesColumn,
     expected: &HashMap<u32, Vec<&ColumnValue>>,
     is_str: bool,
 ) {

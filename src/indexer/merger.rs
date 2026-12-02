@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use columnar::{compute_merged_term_ord_mapping, BytesColumn, Column};
+use columnar::{compute_merged_term_ord_mapping, Column, DictionaryEncodedBytesColumn};
 use common::ReadOnlyBitSet;
 use itertools::Itertools;
 
@@ -265,7 +265,7 @@ impl IndexMerger {
         reader: &SegmentReader,
         sort_by_field: &IndexSortByField,
         field_type: Type,
-    ) -> crate::Result<BytesColumn> {
+    ) -> crate::Result<DictionaryEncodedBytesColumn> {
         let not_available = || -> crate::TantivyError {
             FastFieldNotAvailableError {
                 field_name: sort_by_field.field.to_string(),
@@ -275,12 +275,12 @@ impl IndexMerger {
         match field_type {
             Type::Str => reader
                 .fast_fields()
-                .str(&sort_by_field.field)?
+                .dictionary_encoded_str(&sort_by_field.field)?
                 .map(Into::into)
                 .ok_or_else(not_available),
             Type::Bytes => reader
                 .fast_fields()
-                .bytes(&sort_by_field.field)?
+                .dictionary_encoded_bytes(&sort_by_field.field)?
                 .ok_or_else(not_available),
             _ => unreachable!("get_str_bytes_column called with non-Str/Bytes type"),
         }
@@ -288,7 +288,8 @@ impl IndexMerger {
 
     /// Builds per-segment [`StrBytesSortFieldAccessor`]s for Str/Bytes sort fields.
     ///
-    /// 1. Extracts each segment's `BytesColumn` (term dictionary + ordinal column).
+    /// 1. Extracts each segment's `DictionaryEncodedBytesColumn` (term dictionary + ordinal
+    ///    column).
     /// 2. Computes a merged dictionary across all segments via [`compute_merged_term_ord_mapping`],
     ///    producing a per-segment mapping from local term ordinal → merged global ordinal.
     /// 3. Wraps each segment's ordinal column and mapping into a `StrBytesSortFieldAccessor`.

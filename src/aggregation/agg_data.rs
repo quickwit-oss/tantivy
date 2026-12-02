@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use columnar::{Column, ColumnType, StrColumn};
+use columnar::{Column, ColumnType, DictionaryEncodedStrColumn};
 use common::BitSet;
 use rustc_hash::FxHashSet;
 use serde::Serialize;
@@ -627,7 +627,7 @@ fn build_multi_terms_nodes(
     for field_def in &req.terms {
         let field_name = &field_def.field;
         reject_registered_source(value_sources, field_name, "multi_terms")?;
-        let str_dict_column = reader.fast_fields().str(field_name)?;
+        let str_dict_column = reader.fast_fields().dictionary_encoded_str(field_name)?;
         // multi_terms resolves missing values through `ColumnIndex::has_value` per document, and
         // exposes its columns on a public struct, so it stays physical-only.
         let columns =
@@ -721,7 +721,7 @@ fn build_multi_terms_nodes(
 
 fn prepare_multi_terms_missing(
     columns: &[(Column<u64>, ColumnType)],
-    str_dict_column: Option<&StrColumn>,
+    str_dict_column: Option<&DictionaryEncodedStrColumn>,
     missing: Option<&Key>,
     field_name: &str,
 ) -> crate::Result<Option<(usize, MultiTermsMissingAccessor)>> {
@@ -1068,7 +1068,7 @@ fn build_terms_or_cardinality_nodes(
 /// When `reserve_missing_sentinel` is true, the bitset will have 1 additional slot for the missing
 /// term ordinal
 fn build_allowed_term_ids_for_str(
-    str_col: &StrColumn,
+    str_col: &DictionaryEncodedStrColumn,
     include: &Option<IncludeExcludeParam>,
     exclude: &Option<IncludeExcludeParam>,
     reserve_missing_sentinel: bool,
@@ -1099,7 +1099,7 @@ fn build_allowed_term_ids_for_str(
 
 /// Apply a callback to each matching term ordinal for the given include/exclude parameter.
 fn for_each_matching_term_ord(
-    str_col: &StrColumn,
+    str_col: &DictionaryEncodedStrColumn,
     param: &IncludeExcludeParam,
     mut cb: impl FnMut(u32),
 ) -> crate::Result<()> {

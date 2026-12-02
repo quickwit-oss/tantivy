@@ -4,7 +4,8 @@ use std::net::Ipv6Addr;
 
 use columnar::column_values::CompactSpaceU64Accessor;
 use columnar::{
-    ColumnType, MonotonicallyMappableToU128, MonotonicallyMappableToU64, NumericalValue, StrColumn,
+    ColumnType, DictionaryEncodedStrColumn, MonotonicallyMappableToU128,
+    MonotonicallyMappableToU64, NumericalValue,
 };
 use common::{BitSet, TinySet};
 use rustc_hash::FxHashMap;
@@ -1203,7 +1204,7 @@ fn into_intermediate_bucket_entry<B: BucketIdSlot>(
 /// Completes `intermediate_entry_map` with dictionary terms absent from the search results,
 /// inserting them with a zero doc count. Used to honor `min_doc_count == 0` on string columns.
 fn fill_zero_doc_count_terms(
-    str_column: &StrColumn,
+    str_column: &DictionaryEncodedStrColumn,
     term_req: &TermsAggReqData,
     intermediate_entry_map: &mut FxHashMap<IntermediateKey, IntermediateTermBucketEntry>,
 ) -> crate::Result<()> {

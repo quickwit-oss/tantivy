@@ -2,7 +2,10 @@
 
 use std::io;
 
-use columnar::{BytesColumn, Column, ColumnType, DynamicColumn, DynamicColumnHandle, StrColumn};
+use columnar::{
+    Column, ColumnType, DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn, DynamicColumn,
+    DynamicColumnHandle,
+};
 
 use crate::aggregation::value_source::ValueSource;
 use crate::aggregation::{f64_to_fastfield_u64, Key, ValueSourceRegistry};
@@ -148,14 +151,16 @@ pub(crate) fn get_all_value_sources(
 ///
 /// `num_rows` is the number of rows of the column (the `max_doc` of the segment).
 ///
-/// A `Str` shim is an empty `StrColumn`, so that it has an (empty) term dictionary, as required by
-/// `ValueSource::term_dictionary`.
+/// A `Str` shim is an empty `DictionaryEncodedStrColumn`, so that it has an (empty) term
+/// dictionary, as required by `ValueSource::term_dictionary`.
 pub(crate) fn build_empty_value_source(
     num_rows: u32,
     column_type: ColumnType,
 ) -> Box<dyn ValueSource> {
     if column_type == ColumnType::Str {
-        Box::new(StrColumn::wrap(BytesColumn::empty(num_rows)))
+        Box::new(DictionaryEncodedStrColumn::wrap(
+            DictionaryEncodedBytesColumn::empty(num_rows),
+        ))
     } else {
         Box::new((Column::build_empty_column(num_rows), column_type))
     }
@@ -163,8 +168,8 @@ pub(crate) fn build_empty_value_source(
 
 /// Opens the fast-field columns of `field_name` whose type is allowed, in columnar order.
 ///
-/// Text columns are opened as `StrColumn`, so that the source carries its dictionary. Other
-/// columns use their monotonic `u64` mapping.
+/// Text columns are opened as `DictionaryEncodedStrColumn`, so that the source carries its
+/// dictionary. Other columns use their monotonic `u64` mapping.
 ///
 /// If `first_only` is true, at most the first allowed column is returned.
 fn open_physical_column_value_sources(
