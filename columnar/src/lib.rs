@@ -31,6 +31,7 @@ mod columnar;
 mod dictionary;
 mod dynamic_column;
 mod iterable;
+mod term_cache;
 pub(crate) mod utils;
 mod value;
 
@@ -45,11 +46,12 @@ pub use column_values::{
     ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64, MonotonicallyMappableToU128,
 };
 pub use columnar::{
-    CURRENT_VERSION, ColumnType, ColumnarReader, ColumnarWriter, HasAssociatedColumnType,
-    MergeRowOrder, ShuffleMergeOrder, StackMergeOrder, StrColumnCodec, Version,
-    compute_merged_term_ord_mapping, merge_columnar,
+    CURRENT_VERSION, ColumnType, ColumnTypeAndCodec, ColumnarReader, ColumnarWriter,
+    HasAssociatedColumnType, MergeRowOrder, ShuffleMergeOrder, StackMergeOrder, StrColumnCodec,
+    Version, compute_merged_term_ord_mapping, merge_columnar, merge_columnar_with_codecs,
 };
 use sstable::VoidSSTable;
+pub use term_cache::{StrTermCache, TermCache};
 pub use value::{NumericalType, NumericalValue};
 
 pub use self::dynamic_column::{ColumnSpaceUsage, DynamicColumn, DynamicColumnHandle};

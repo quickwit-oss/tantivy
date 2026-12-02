@@ -3,6 +3,7 @@
 use std::hash::BuildHasher;
 use std::{fmt, io};
 
+use columnar::TermCache;
 use hashbrown::hash_table::Entry;
 use hashbrown::HashTable;
 use rustc_hash::FxBuildHasher;
@@ -14,15 +15,10 @@ use crate::aggregation::value_source::ValueSourceDictionary;
 /// Term ords are assigned in first-seen order. They are dense (`0..num_terms()`) and stable:
 /// interning new terms never changes the ord of a known term. They are NOT sorted with the terms.
 ///
-/// All of the terms are concatenated in a single buffer. A separate offset index gives the
-/// boundaries of each term.
+/// The terms are stored in a [`TermCache`]: the index of a term in `terms` is its term ord.
 pub(crate) struct DynamicTermDictionary {
-    /// Concatenation of all of the terms, in term ord order.
-    buffer: Vec<u8>,
-    /// `buffer[offsets[ord]..offsets[ord + 1]]` is the term of `ord`.
-    ///
-    /// Invariant: `offsets[0] == 0`, and `offsets.len() == num_terms() + 1`.
-    offsets: Vec<usize>,
+    /// All of the terms, in term ord order.
+    terms: TermCache,
     /// One item per term, hashed with `table_hash(item.hash)`.
     term_ords: HashTable<TermOrdItem>,
 }
@@ -60,8 +56,7 @@ fn table_hash(hash: u32) -> u64 {
 impl Default for DynamicTermDictionary {
     fn default() -> Self {
         DynamicTermDictionary {
-            buffer: Vec::new(),
-            offsets: vec![0],
+            terms: TermCache::default(),
             term_ords: HashTable::new(),
         }
     }
@@ -76,35 +71,22 @@ impl fmt::Debug for DynamicTermDictionary {
     }
 }
 
-/// Returns the term of `ord`.
-///
-/// Precondition: `ord < offsets.len() - 1`.
-#[inline]
-fn term_of<'a>(buffer: &'a [u8], offsets: &[usize], ord: usize) -> &'a [u8] {
-    &buffer[offsets[ord]..offsets[ord + 1]]
-}
-
 impl DynamicTermDictionary {
     /// Returns the term ord of `term`. A new term gets the next term ord.
     pub(crate) fn intern(&mut self, term: &[u8]) -> u64 {
-        let DynamicTermDictionary {
-            buffer,
-            offsets,
-            term_ords,
-        } = self;
+        let DynamicTermDictionary { terms, term_ords } = self;
         let hash: u32 = term_hash(term);
         let entry = term_ords.entry(
             table_hash(hash),
-            |item| item.hash == hash && term_of(buffer, offsets, item.ord as usize) == term,
+            |item| item.hash == hash && terms.get(item.ord as usize) == term,
             |item| table_hash(item.hash),
         );
         match entry {
             Entry::Occupied(occupied_entry) => occupied_entry.get().ord as u64,
             Entry::Vacant(vacant_entry) => {
-                let ord: u32 = u32::try_from(offsets.len() - 1)
+                let ord: u32 = u32::try_from(terms.num_terms())
                     .expect("a dynamic term dictionary holds at most u32::MAX terms");
-                buffer.extend_from_slice(term);
-                offsets.push(buffer.len());
+                terms.push(term);
                 vacant_entry.insert(TermOrdItem { ord, hash });
                 ord as u64
             }
@@ -116,11 +98,11 @@ impl DynamicTermDictionary {
         if ord >= self.num_terms() {
             return None;
         }
-        Some(term_of(&self.buffer, &self.offsets, ord as usize))
+        Some(self.terms.get(ord as usize))
     }
 
     pub(crate) fn num_terms(&self) -> u64 {
-        (self.offsets.len() - 1) as u64
+        self.terms.num_terms() as u64
     }
 }
 
@@ -163,16 +145,6 @@ mod tests {
         assert_eq!(dictionary.term(1), Some(&b"apple"[..]));
         assert_eq!(dictionary.term(2), Some(&b""[..]));
         assert_eq!(dictionary.term(3), None);
-    }
-
-    #[test]
-    fn test_offsets_layout() {
-        let mut dictionary = DynamicTermDictionary::default();
-        dictionary.intern(b"ab");
-        dictionary.intern(b"");
-        dictionary.intern(b"cde");
-        assert_eq!(&dictionary.buffer, b"abcde");
-        assert_eq!(&dictionary.offsets, &[0, 2, 2, 5]);
     }
 
     #[test]

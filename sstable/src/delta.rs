@@ -303,6 +303,11 @@ where TValueReader: value::ValueReader
     }
 
     #[inline(always)]
+    pub fn suffix_len(&self) -> usize {
+        self.suffix_range.len()
+    }
+
+    #[inline(always)]
     pub fn suffix(&self) -> &[u8] {
         self.block_reader.buffer_from_to(self.suffix_range.clone())
     }

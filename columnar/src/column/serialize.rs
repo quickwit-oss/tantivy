@@ -127,7 +127,10 @@ pub fn open_column_u128_as_compact_u64(
     })
 }
 
-pub fn open_column_bytes(data: OwnedBytes, format_version: Version) -> io::Result<BytesColumn> {
+pub fn open_dictionary_encoded_column_bytes(
+    data: OwnedBytes,
+    format_version: Version,
+) -> io::Result<BytesColumn> {
     let (body, dictionary_len_bytes) = data.rsplit(4);
     let dictionary_len = u32::from_le_bytes(dictionary_len_bytes.as_slice().try_into().unwrap());
     let (dictionary_bytes, column_bytes) = body.split(dictionary_len as usize);
@@ -140,6 +143,6 @@ pub fn open_column_bytes(data: OwnedBytes, format_version: Version) -> io::Resul
 }
 
 pub fn open_column_str(data: OwnedBytes, format_version: Version) -> io::Result<StrColumn> {
-    let bytes_column = open_column_bytes(data, format_version)?;
+    let bytes_column = open_dictionary_encoded_column_bytes(data, format_version)?;
     Ok(StrColumn::wrap(bytes_column))
 }

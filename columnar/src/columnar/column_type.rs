@@ -66,6 +66,11 @@ impl ColumnType {
 /// Codec of the values of a `Str` or `Bytes` column.
 ///
 /// The codec is part of the configuration. It is never detected from the data.
+///
+/// `Dictionary` is also the default encoding of every other column type: with `Dictionary`, the
+/// column key code is the column type code itself (see `ColumnTypeAndCodec::to_code`). For columns
+/// that are not `Str` or `Bytes`, `Dictionary` is the only valid value. APIs that take a codec next
+/// to a column type reject or panic on `Plain` for those columns.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StrColumnCodec {
@@ -91,35 +96,91 @@ impl fmt::Display for StrColumnCodec {
 /// Bit set in the column key code of plain-encoded columns.
 const PLAIN_CODEC_KEY_CODE_FLAG: u8 = 0x10;
 
-/// Returns the code stored as the last byte of the column key.
+/// A column type, with the codec of `Str` and `Bytes` columns.
 ///
-/// The code is `column_type` for numerical, bool, ip, datetime columns and dictionary encoded
-/// columns. Plain-encoded columns have the `0x10` bit set.
+/// Unlike a `(ColumnType, StrColumnCodec)` pair, it cannot hold a codec for a column type other
+/// than `Str` and `Bytes`. Build one from a pair with [`ColumnTypeAndCodec::new`].
 ///
-/// Precondition: `codec` is `Dictionary` unless `column_type` is `Str` or `Bytes`.
-pub(crate) fn column_key_code(column_type: ColumnType, codec: StrColumnCodec) -> u8 {
-    match codec {
-        StrColumnCodec::Dictionary => column_type.to_code(),
-        StrColumnCodec::Plain => {
-            assert!(
-                matches!(column_type, ColumnType::Str | ColumnType::Bytes),
-                "the plain codec is only supported for str and bytes columns"
-            );
-            PLAIN_CODEC_KEY_CODE_FLAG | column_type.to_code()
-        }
-    }
+/// It is also what the last byte of a column key encodes in a columnar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ColumnTypeAndCodec {
+    I64,
+    U64,
+    F64,
+    Bytes(StrColumnCodec),
+    Str(StrColumnCodec),
+    Bool,
+    IpAddr,
+    DateTime,
 }
 
-/// Parses the last byte of a column key. See [`column_key_code`].
-pub(crate) fn parse_column_key_code(code: u8) -> Result<(ColumnType, StrColumnCodec), InvalidData> {
-    if code & PLAIN_CODEC_KEY_CODE_FLAG == 0 {
-        return Ok((ColumnType::try_from_code(code)?, StrColumnCodec::Dictionary));
+impl ColumnTypeAndCodec {
+    /// Returns `None` if `codec` is `Plain` and `column_type` is neither `Str` nor `Bytes`.
+    pub fn new(column_type: ColumnType, codec: StrColumnCodec) -> Option<ColumnTypeAndCodec> {
+        let column_type_and_codec = match column_type {
+            ColumnType::Bytes => ColumnTypeAndCodec::Bytes(codec),
+            ColumnType::Str => ColumnTypeAndCodec::Str(codec),
+            _ if codec == StrColumnCodec::Plain => return None,
+            ColumnType::I64 => ColumnTypeAndCodec::I64,
+            ColumnType::U64 => ColumnTypeAndCodec::U64,
+            ColumnType::F64 => ColumnTypeAndCodec::F64,
+            ColumnType::Bool => ColumnTypeAndCodec::Bool,
+            ColumnType::IpAddr => ColumnTypeAndCodec::IpAddr,
+            ColumnType::DateTime => ColumnTypeAndCodec::DateTime,
+        };
+        Some(column_type_and_codec)
     }
-    let column_type = ColumnType::try_from_code(code & !PLAIN_CODEC_KEY_CODE_FLAG)?;
-    if !matches!(column_type, ColumnType::Str | ColumnType::Bytes) {
-        return Err(InvalidData);
+
+    pub fn column_type(self) -> ColumnType {
+        match self {
+            ColumnTypeAndCodec::I64 => ColumnType::I64,
+            ColumnTypeAndCodec::U64 => ColumnType::U64,
+            ColumnTypeAndCodec::F64 => ColumnType::F64,
+            ColumnTypeAndCodec::Bytes(_) => ColumnType::Bytes,
+            ColumnTypeAndCodec::Str(_) => ColumnType::Str,
+            ColumnTypeAndCodec::Bool => ColumnType::Bool,
+            ColumnTypeAndCodec::IpAddr => ColumnType::IpAddr,
+            ColumnTypeAndCodec::DateTime => ColumnType::DateTime,
+        }
     }
-    Ok((column_type, StrColumnCodec::Plain))
+
+    /// Returns the codec of `Str` and `Bytes` columns, and `None` for other column types.
+    pub fn str_codec(self) -> Option<StrColumnCodec> {
+        match self {
+            ColumnTypeAndCodec::Bytes(codec) | ColumnTypeAndCodec::Str(codec) => Some(codec),
+            _ => None,
+        }
+    }
+
+    /// Returns true for plain-encoded `Str` and `Bytes` columns.
+    pub fn is_plain(self) -> bool {
+        self.str_codec() == Some(StrColumnCodec::Plain)
+    }
+
+    /// Returns the code stored as the last byte of the column key.
+    ///
+    /// The code is the column type code, except for plain-encoded columns, which also have the
+    /// `0x10` bit set: plain `Bytes` is `0x13`, plain `Str` is `0x14`.
+    pub(crate) fn to_code(self) -> u8 {
+        let column_type_code = self.column_type().to_code();
+        if self.is_plain() {
+            PLAIN_CODEC_KEY_CODE_FLAG | column_type_code
+        } else {
+            column_type_code
+        }
+    }
+
+    /// Parses the last byte of a column key. See [`ColumnTypeAndCodec::to_code`].
+    pub(crate) fn try_from_code(code: u8) -> Result<ColumnTypeAndCodec, InvalidData> {
+        let codec = if code & PLAIN_CODEC_KEY_CODE_FLAG == 0 {
+            StrColumnCodec::Dictionary
+        } else {
+            StrColumnCodec::Plain
+        };
+        let column_type = ColumnType::try_from_code(code & !PLAIN_CODEC_KEY_CODE_FLAG)?;
+        // `None` for a plain flag on a column type other than `Str` and `Bytes`.
+        ColumnTypeAndCodec::new(column_type, codec).ok_or(InvalidData)
+    }
 }
 
 impl From<NumericalType> for ColumnType {
@@ -228,34 +289,44 @@ mod tests {
         }
     }
 
+    /// All of the `ColumnTypeAndCodec` values.
+    fn all_column_types_and_codecs() -> Vec<ColumnTypeAndCodec> {
+        let mut all: Vec<ColumnTypeAndCodec> = COLUMN_TYPES
+            .iter()
+            .map(|&column_type| {
+                ColumnTypeAndCodec::new(column_type, StrColumnCodec::Dictionary).unwrap()
+            })
+            .collect();
+        all.push(ColumnTypeAndCodec::Bytes(StrColumnCodec::Plain));
+        all.push(ColumnTypeAndCodec::Str(StrColumnCodec::Plain));
+        all
+    }
+
     #[test]
     fn test_column_key_code() {
         for column_type in COLUMN_TYPES {
-            let code = column_key_code(column_type, StrColumnCodec::Dictionary);
-            assert_eq!(code, column_type.to_code());
-            assert_eq!(
-                parse_column_key_code(code).unwrap(),
-                (column_type, StrColumnCodec::Dictionary)
-            );
+            let column_type_and_codec =
+                ColumnTypeAndCodec::new(column_type, StrColumnCodec::Dictionary).unwrap();
+            assert_eq!(column_type_and_codec.to_code(), column_type.to_code());
+            assert_eq!(column_type_and_codec.column_type(), column_type);
         }
         assert_eq!(
-            column_key_code(ColumnType::Str, StrColumnCodec::Plain),
+            ColumnTypeAndCodec::Str(StrColumnCodec::Plain).to_code(),
             0x14
         );
         assert_eq!(
-            column_key_code(ColumnType::Bytes, StrColumnCodec::Plain),
+            ColumnTypeAndCodec::Bytes(StrColumnCodec::Plain).to_code(),
             0x13
         );
-        for column_type in [ColumnType::Str, ColumnType::Bytes] {
-            let code = column_key_code(column_type, StrColumnCodec::Plain);
+        for column_type_and_codec in all_column_types_and_codecs() {
             assert_eq!(
-                parse_column_key_code(code).unwrap(),
-                (column_type, StrColumnCodec::Plain)
+                ColumnTypeAndCodec::try_from_code(column_type_and_codec.to_code()).unwrap(),
+                column_type_and_codec
             );
         }
         let mut num_valid_codes = 0;
         for code in u8::MIN..=u8::MAX {
-            if parse_column_key_code(code).is_ok() {
+            if ColumnTypeAndCodec::try_from_code(code).is_ok() {
                 num_valid_codes += 1;
             }
         }
@@ -263,9 +334,19 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
-    fn test_column_key_code_plain_numerical_panics() {
-        column_key_code(ColumnType::U64, StrColumnCodec::Plain);
+    fn test_column_type_and_codec_plain_numerical_is_none() {
+        assert_eq!(
+            ColumnTypeAndCodec::new(ColumnType::U64, StrColumnCodec::Plain),
+            None
+        );
+        assert_eq!(
+            ColumnTypeAndCodec::new(ColumnType::U64, StrColumnCodec::Dictionary),
+            Some(ColumnTypeAndCodec::U64)
+        );
+        assert_eq!(
+            ColumnTypeAndCodec::new(ColumnType::Str, StrColumnCodec::Plain),
+            Some(ColumnTypeAndCodec::Str(StrColumnCodec::Plain))
+        );
     }
 
     #[test]

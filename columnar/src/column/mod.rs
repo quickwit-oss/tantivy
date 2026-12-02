@@ -19,8 +19,8 @@ pub use plain::{PlainBlock, encode_block as encode_plain_block};
 pub use plain::{PlainBytesColumn, PlainStrColumn, PlainValueReader};
 pub(crate) use serialize::serialize_generated_tie_breaker_column;
 pub use serialize::{
-    open_column_bytes, open_column_str, open_column_u64, open_column_u128,
-    open_column_u128_as_compact_u64, serialize_column_mappable_to_u64,
+    open_column_str, open_column_u64, open_column_u128, open_column_u128_as_compact_u64,
+    open_dictionary_encoded_column_bytes, serialize_column_mappable_to_u64,
     serialize_column_mappable_to_u128,
 };
 

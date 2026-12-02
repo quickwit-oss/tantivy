@@ -301,7 +301,7 @@ impl PlainValueReader {
             .as_ref()
             .expect("load_block_for_value sets the current block");
         let block_index = &self.column.inner.block_index;
-        let slot = value_idx - block_index.value_range(*current_block_id).start;
+        let slot: RowId = value_idx - block_index.value_range(*current_block_id).start;
         current_block.append_value(slot, output);
         Ok(())
     }

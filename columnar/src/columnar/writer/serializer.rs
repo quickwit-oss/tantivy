@@ -7,14 +7,14 @@ use sstable::RangeSSTable;
 use sstable::value::RangeValueWriter;
 
 use crate::RowId;
+use crate::columnar::ColumnTypeAndCodec;
 use crate::columnar::format_version::{CURRENT_VERSION, PLAIN_CODEC_VERSION, footer_for_version};
-use crate::columnar::{ColumnType, StrColumnCodec, column_key_code};
 
 /// Serializes the columns of a columnar.
 ///
 /// Contract: columns must be serialized in the order of their keys (`column_name \0 key_code`,
-/// see `column_key_code`). The column sstable stores the byte ranges of the columns as a
-/// partition of the column data, in key order.
+/// see `ColumnTypeAndCodec::to_code`). The column sstable stores the byte ranges of the columns as
+/// a partition of the column data, in key order.
 pub struct ColumnarSerializer<W: io::Write> {
     wrt: CountingWriter<W>,
     sstable_range: sstable::Writer<Vec<u8>, RangeValueWriter>,
@@ -24,11 +24,11 @@ pub struct ColumnarSerializer<W: io::Write> {
 }
 
 /// Returns a key consisting of the concatenation of the key and the column key code.
-fn prepare_key(key: &[u8], column_type: ColumnType, codec: StrColumnCodec, buffer: &mut Vec<u8>) {
+fn prepare_key(key: &[u8], column_type_and_codec: ColumnTypeAndCodec, buffer: &mut Vec<u8>) {
     buffer.clear();
     buffer.extend_from_slice(key);
     buffer.push(JSON_END_OF_PATH);
-    buffer.push(column_key_code(column_type, codec));
+    buffer.push(column_type_and_codec.to_code());
 }
 
 impl<W: io::Write> ColumnarSerializer<W> {
@@ -43,37 +43,24 @@ impl<W: io::Write> ColumnarSerializer<W> {
         }
     }
 
-    /// Creates a ColumnSerializer for a dictionary encoded or a non-text column.
-    pub fn start_serialize_column<'a>(
-        &'a mut self,
-        column_name: &[u8],
-        column_type: ColumnType,
-    ) -> ColumnSerializer<'a, W> {
-        self.start_serialize_column_with_codec(column_name, column_type, StrColumnCodec::Dictionary)
-    }
-
     /// Creates a ColumnSerializer.
-    ///
-    /// Precondition: `codec` is `Dictionary` unless `column_type` is `Str` or `Bytes`.
-    pub fn start_serialize_column_with_codec<'a>(
+    pub(crate) fn start_serialize_column<'a>(
         &'a mut self,
         column_name: &[u8],
-        column_type: ColumnType,
-        codec: StrColumnCodec,
+        column_type_and_codec: ColumnTypeAndCodec,
     ) -> ColumnSerializer<'a, W> {
         #[cfg(not(feature = "plain_codec"))]
         assert!(
-            codec != StrColumnCodec::Plain,
+            !column_type_and_codec.is_plain(),
             "writing a plain-encoded column requires the `plain_codec` feature"
         );
         let start_offset = self.wrt.written_bytes();
         prepare_key(
             column_name,
-            column_type,
-            codec,
+            column_type_and_codec,
             &mut self.prepare_key_buffer,
         );
-        self.has_plain_column |= codec == StrColumnCodec::Plain;
+        self.has_plain_column |= column_type_and_codec.is_plain();
         ColumnSerializer {
             columnar_serializer: self,
             start_offset,

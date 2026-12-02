@@ -16,7 +16,7 @@ use stacker::{Addr, ArenaHashMap, ExpUnrolledLinkedList, MemoryArena};
 
 use crate::column_index::{SerializableColumnIndex, SerializableOptionalIndex};
 use crate::column_values::{MonotonicallyMappableToU64, MonotonicallyMappableToU128};
-use crate::columnar::column_type::{ColumnType, StrColumnCodec, column_key_code};
+use crate::columnar::column_type::{ColumnType, ColumnTypeAndCodec, StrColumnCodec};
 use crate::columnar::writer::column_operation::PlainValueSpan;
 use crate::columnar::writer::column_writers::{
     ColumnWriter, NumericalColumnWriter, StrOrBytesColumnWriter, StrOrBytesValues,
@@ -442,41 +442,50 @@ impl ColumnarWriter {
     ) -> io::Result<()> {
         let mut serializer = ColumnarSerializer::new(wrt);
 
-        let mut columns: Vec<(&[u8], ColumnType, StrColumnCodec, Addr)> = self
+        let mut columns: Vec<(&[u8], ColumnTypeAndCodec, Addr)> = self
             .numerical_field_hash_map
             .iter()
             .map(|(column_name, addr)| {
                 let numerical_column_writer: NumericalColumnWriter =
                     self.numerical_field_hash_map.read(addr);
-                let column_type = numerical_column_writer.numerical_type().into();
-                (column_name, column_type, StrColumnCodec::Dictionary, addr)
+                let column_type_and_codec = match numerical_column_writer.numerical_type() {
+                    NumericalType::I64 => ColumnTypeAndCodec::I64,
+                    NumericalType::U64 => ColumnTypeAndCodec::U64,
+                    NumericalType::F64 => ColumnTypeAndCodec::F64,
+                };
+                (column_name, column_type_and_codec, addr)
             })
             .collect();
         columns.extend(self.bytes_field_hash_map.iter().map(|(column_name, addr)| {
             let column_writer: StrOrBytesColumnWriter = self.bytes_field_hash_map.read(addr);
-            (column_name, ColumnType::Bytes, column_writer.codec(), addr)
+            let column_type_and_codec = ColumnTypeAndCodec::Bytes(column_writer.codec());
+            (column_name, column_type_and_codec, addr)
         }));
         columns.extend(self.str_field_hash_map.iter().map(|(column_name, addr)| {
             let column_writer: StrOrBytesColumnWriter = self.str_field_hash_map.read(addr);
-            (column_name, ColumnType::Str, column_writer.codec(), addr)
+            let column_type_and_codec = ColumnTypeAndCodec::Str(column_writer.codec());
+            (column_name, column_type_and_codec, addr)
         }));
-        for (hash_map, column_type) in [
-            (&self.bool_field_hash_map, ColumnType::Bool),
-            (&self.ip_addr_field_hash_map, ColumnType::IpAddr),
-            (&self.datetime_field_hash_map, ColumnType::DateTime),
+        for (hash_map, column_type_and_codec) in [
+            (&self.bool_field_hash_map, ColumnTypeAndCodec::Bool),
+            (&self.ip_addr_field_hash_map, ColumnTypeAndCodec::IpAddr),
+            (&self.datetime_field_hash_map, ColumnTypeAndCodec::DateTime),
         ] {
-            columns.extend(hash_map.iter().map(|(column_name, addr)| {
-                (column_name, column_type, StrColumnCodec::Dictionary, addr)
-            }));
+            columns.extend(
+                hash_map
+                    .iter()
+                    .map(|(column_name, addr)| (column_name, column_type_and_codec, addr)),
+            );
         }
         // The serializer requires the columns in the order of their keys. The key code of
         // plain columns does not follow the order of the column types.
-        columns.sort_unstable_by_key(|(column_name, column_type, codec, _)| {
-            (*column_name, column_key_code(*column_type, *codec))
+        columns.sort_unstable_by_key(|(column_name, column_type_and_codec, _)| {
+            (*column_name, column_type_and_codec.to_code())
         });
         let (arena, buffers, dictionaries) = (&self.arena, &mut self.buffers, &self.dictionaries);
         let mut symbol_byte_buffer: Vec<u8> = Vec::new();
-        for (column_name, column_type, codec, addr) in columns {
+        for (column_name, column_type_and_codec, addr) in columns {
+            let column_type = column_type_and_codec.column_type();
             if column_name.contains(&JSON_END_OF_PATH) {
                 // Tantivy uses b'0' as a separator for nested fields in JSON.
                 // Column names with a b'0' are not simply ignored by the columnar (and the inverted
@@ -488,7 +497,7 @@ impl ColumnarWriter {
                     let column_writer: ColumnWriter = self.bool_field_hash_map.read(addr);
                     let cardinality = column_writer.get_cardinality(num_docs);
                     let mut column_serializer =
-                        serializer.start_serialize_column(column_name, column_type);
+                        serializer.start_serialize_column(column_name, column_type_and_codec);
                     serialize_bool_column(
                         cardinality,
                         num_docs,
@@ -506,7 +515,7 @@ impl ColumnarWriter {
                     let column_writer: ColumnWriter = self.ip_addr_field_hash_map.read(addr);
                     let cardinality = column_writer.get_cardinality(num_docs);
                     let mut column_serializer =
-                        serializer.start_serialize_column(column_name, ColumnType::IpAddr);
+                        serializer.start_serialize_column(column_name, column_type_and_codec);
                     serialize_ip_addr_column(
                         cardinality,
                         num_docs,
@@ -530,11 +539,8 @@ impl ColumnarWriter {
                     let cardinality = str_or_bytes_column_writer
                         .column_writer
                         .get_cardinality(num_docs);
-                    let mut column_serializer = serializer.start_serialize_column_with_codec(
-                        column_name,
-                        column_type,
-                        codec,
-                    );
+                    let mut column_serializer =
+                        serializer.start_serialize_column(column_name, column_type_and_codec);
                     match str_or_bytes_column_writer.values {
                         StrOrBytesValues::Dictionary { dictionary_id } => {
                             serialize_bytes_or_str_column(
@@ -586,7 +592,7 @@ impl ColumnarWriter {
                 }
                 ColumnType::F64 | ColumnType::I64 | ColumnType::U64 => {
                     let mut column_serializer =
-                        serializer.start_serialize_column(column_name, column_type);
+                        serializer.start_serialize_column(column_name, column_type_and_codec);
                     if self.generated_tie_breaker_columns.contains(column_name) {
                         crate::column::serialize_generated_tie_breaker_column(
                             num_docs,
@@ -616,7 +622,7 @@ impl ColumnarWriter {
                     let column_writer: ColumnWriter = self.datetime_field_hash_map.read(addr);
                     let cardinality = column_writer.get_cardinality(num_docs);
                     let mut column_serializer =
-                        serializer.start_serialize_column(column_name, ColumnType::DateTime);
+                        serializer.start_serialize_column(column_name, column_type_and_codec);
                     serialize_numerical_column(
                         cardinality,
                         num_docs,
