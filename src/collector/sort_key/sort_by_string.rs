@@ -37,7 +37,9 @@ impl SortKeyComputer for SortByString {
         &self,
         segment_reader: &crate::SegmentReader,
     ) -> crate::Result<Self::Child> {
-        let str_column_opt = segment_reader.fast_fields().str(&self.column_name)?;
+        let str_column_opt = segment_reader
+            .fast_fields()
+            .dictionary_encoded_str(&self.column_name)?;
         Ok(ByStringColumnSegmentSortKeyComputer { str_column_opt })
     }
 }

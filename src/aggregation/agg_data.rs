@@ -627,7 +627,7 @@ fn build_multi_terms_nodes(
     for field_def in &req.terms {
         let field_name = &field_def.field;
         reject_registered_source(value_sources, field_name, "multi_terms")?;
-        let str_dict_column = reader.fast_fields().str(field_name)?;
+        let str_dict_column = reader.fast_fields().dictionary_encoded_str(field_name)?;
         // multi_terms resolves missing values through `ColumnIndex::has_value` per document, and
         // exposes its columns on a public struct, so it stays physical-only.
         let columns =

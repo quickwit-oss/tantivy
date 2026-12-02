@@ -345,7 +345,7 @@ fn open_bytes_filter_column(
             value_buffer: Vec::new(),
         }));
     }
-    let Some(bytes_column) = fast_field_readers.bytes(field)? else {
+    let Some(bytes_column) = fast_field_readers.dictionary_encoded_bytes(field)? else {
         return Ok(None);
     };
     let matching_term_ords = matching_term_ords(&bytes_column, predicate)?;

@@ -142,7 +142,9 @@ impl CompositeSourceAccessors {
                         Ok(CompositeAccessor {
                             column,
                             column_type,
-                            str_dict_column: reader.fast_fields().str(&source.field)?,
+                            str_dict_column: reader
+                                .fast_fields()
+                                .dictionary_encoded_str(&source.field)?,
                             date_histogram_interval: PrecomputedDateInterval::NotApplicable,
                         })
                     })
