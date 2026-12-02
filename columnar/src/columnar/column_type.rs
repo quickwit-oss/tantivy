@@ -98,11 +98,12 @@ const PLAIN_CODEC_KEY_CODE_FLAG: u8 = 0x10;
 
 /// A column type, with the codec of `Str` and `Bytes` columns.
 ///
-/// This is what the last byte of a column key encodes, see [`ColumnTypeAndCodec::to_code`].
 /// Unlike a `(ColumnType, StrColumnCodec)` pair, it cannot hold a codec for a column type other
-/// than `Str` and `Bytes`.
+/// than `Str` and `Bytes`. Build one from a pair with [`ColumnTypeAndCodec::new`].
+///
+/// It is also what the last byte of a column key encodes in a columnar.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum ColumnTypeAndCodec {
+pub enum ColumnTypeAndCodec {
     I64,
     U64,
     F64,
@@ -115,10 +116,7 @@ pub(crate) enum ColumnTypeAndCodec {
 
 impl ColumnTypeAndCodec {
     /// Returns `None` if `codec` is `Plain` and `column_type` is neither `Str` nor `Bytes`.
-    pub(crate) fn new(
-        column_type: ColumnType,
-        codec: StrColumnCodec,
-    ) -> Option<ColumnTypeAndCodec> {
+    pub fn new(column_type: ColumnType, codec: StrColumnCodec) -> Option<ColumnTypeAndCodec> {
         let column_type_and_codec = match column_type {
             ColumnType::Bytes => ColumnTypeAndCodec::Bytes(codec),
             ColumnType::Str => ColumnTypeAndCodec::Str(codec),
@@ -133,7 +131,7 @@ impl ColumnTypeAndCodec {
         Some(column_type_and_codec)
     }
 
-    pub(crate) fn column_type(self) -> ColumnType {
+    pub fn column_type(self) -> ColumnType {
         match self {
             ColumnTypeAndCodec::I64 => ColumnType::I64,
             ColumnTypeAndCodec::U64 => ColumnType::U64,
@@ -147,7 +145,7 @@ impl ColumnTypeAndCodec {
     }
 
     /// Returns the codec of `Str` and `Bytes` columns, and `None` for other column types.
-    pub(crate) fn str_codec(self) -> Option<StrColumnCodec> {
+    pub fn str_codec(self) -> Option<StrColumnCodec> {
         match self {
             ColumnTypeAndCodec::Bytes(codec) | ColumnTypeAndCodec::Str(codec) => Some(codec),
             _ => None,
@@ -155,7 +153,7 @@ impl ColumnTypeAndCodec {
     }
 
     /// Returns true for plain-encoded `Str` and `Bytes` columns.
-    pub(crate) fn is_plain(self) -> bool {
+    pub fn is_plain(self) -> bool {
         self.str_codec() == Some(StrColumnCodec::Plain)
     }
 

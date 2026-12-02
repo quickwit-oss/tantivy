@@ -7,7 +7,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 
 use columnar::{
-    ColumnType, ColumnarReader, MergeRowOrder, RowAddr, ShuffleMergeOrder, StackMergeOrder,
+    ColumnTypeAndCodec, ColumnarReader, MergeRowOrder, RowAddr, ShuffleMergeOrder, StackMergeOrder,
     StrColumnCodec,
 };
 use common::TerminatingWrite;
@@ -178,9 +178,7 @@ fn convert_to_merge_order(
 ///
 /// The codec is `Dictionary` for all of the fields, except text and bytes fields configured
 /// with another codec.
-fn extract_fast_field_required_columns(
-    schema: &Schema,
-) -> Vec<(String, ColumnType, StrColumnCodec)> {
+fn extract_fast_field_required_columns(schema: &Schema) -> Vec<(String, ColumnTypeAndCodec)> {
     schema
         .fields()
         .map(|(_, field_entry)| field_entry)
@@ -194,7 +192,10 @@ fn extract_fast_field_required_columns(
                 _ => None,
             };
             let codec = codec_opt.unwrap_or(StrColumnCodec::Dictionary);
-            Some((column_name, column_type, codec))
+            // Only text and bytes fields have a codec, and their column type is `Str` or `Bytes`.
+            let column_type_and_codec = ColumnTypeAndCodec::new(column_type, codec)
+                .expect("only str and bytes columns have a non-dictionary codec");
+            Some((column_name, column_type_and_codec))
         })
         .collect()
 }

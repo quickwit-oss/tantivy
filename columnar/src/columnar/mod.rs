@@ -4,8 +4,7 @@ mod merge;
 mod reader;
 mod writer;
 
-pub(crate) use column_type::ColumnTypeAndCodec;
-pub use column_type::{ColumnType, HasAssociatedColumnType, StrColumnCodec};
+pub use column_type::{ColumnType, ColumnTypeAndCodec, HasAssociatedColumnType, StrColumnCodec};
 pub use format_version::{CURRENT_VERSION, Version};
 #[cfg(test)]
 pub(crate) use merge::ColumnTypeCategory;

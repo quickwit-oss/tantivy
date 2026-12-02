@@ -114,7 +114,7 @@ impl CachedTerms {
             max_num_bytes,
             max_num_terms,
             ord_to_idx: FxHashMap::default(),
-            arena: StrTermCache::with_num_terms(0),
+            arena: StrTermCache::default(),
             missing_ords: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
             term_bytes: Vec::new(),
             doc_term_idx: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),

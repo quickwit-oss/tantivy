@@ -24,13 +24,13 @@ pub struct TermCache {
 
 impl Default for TermCache {
     fn default() -> TermCache {
-        TermCache::with_num_terms(0)
+        TermCache::with_capacity(0)
     }
 }
 
 impl TermCache {
     /// Returns an empty cache, with room for `num_terms` terms.
-    pub fn with_num_terms(num_terms: usize) -> TermCache {
+    pub fn with_capacity(num_terms: usize) -> TermCache {
         let mut offsets: Vec<usize> = Vec::with_capacity(num_terms + 1);
         offsets.push(0);
         TermCache {
@@ -47,7 +47,7 @@ impl TermCache {
         dictionary: &Dictionary<TSSTable>,
     ) -> io::Result<TermCache> {
         let num_terms = dictionary.num_terms();
-        let mut term_cache = TermCache::with_num_terms(num_terms);
+        let mut term_cache = TermCache::with_capacity(num_terms);
         // The stream returns the terms in term ordinal order, starting at 0.
         let mut term_stream = dictionary.stream()?;
         while term_stream.advance() {
@@ -57,7 +57,8 @@ impl TermCache {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "the dictionary has {} terms, {num_terms} expected",
+                    "the dictionary seem corrupted. streamed through {} terms, yet its metadata \
+                     suggested {num_terms}",
                     term_cache.num_terms()
                 ),
             ));
@@ -108,13 +109,6 @@ pub struct StrTermCache {
 }
 
 impl StrTermCache {
-    /// Returns an empty cache, with room for `num_terms` terms.
-    pub fn with_num_terms(num_terms: usize) -> StrTermCache {
-        StrTermCache {
-            term_cache: TermCache::with_num_terms(num_terms),
-        }
-    }
-
     /// Decodes all of the terms of `dictionary`, in one pass over the dictionary. The index of a
     /// term is its term ordinal.
     ///

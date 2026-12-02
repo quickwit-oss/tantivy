@@ -67,11 +67,7 @@ fn test_group_columns_with_required_column() {
     let column_map: HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
         group_columns_for_merge(
             columnars,
-            &[(
-                "numbers".to_string(),
-                ColumnType::U64,
-                StrColumnCodec::Dictionary,
-            )],
+            &[("numbers".to_string(), ColumnTypeAndCodec::U64)],
         )
         .unwrap();
     assert_eq!(column_map.len(), 1);
@@ -132,8 +128,7 @@ fn test_group_columns_required_column_with_no_existing_columns() {
         columnars,
         &[(
             "required_col".to_string(),
-            ColumnType::Str,
-            StrColumnCodec::Dictionary,
+            ColumnTypeAndCodec::Str(StrColumnCodec::Dictionary),
         )],
     )
     .unwrap();
@@ -155,11 +150,7 @@ fn test_group_columns_required_column_is_above_all_columns_have_the_same_type_ru
     let column_map: HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
         group_columns_for_merge(
             columnars,
-            &[(
-                "numbers".to_string(),
-                ColumnType::U64,
-                StrColumnCodec::Dictionary,
-            )],
+            &[("numbers".to_string(), ColumnTypeAndCodec::U64)],
         )
         .unwrap();
     assert_eq!(column_map.len(), 1);
@@ -683,7 +674,7 @@ mod plain {
 
     fn merge(
         columnars: &[&ColumnarReader],
-        required_columns: &[(String, ColumnType, StrColumnCodec)],
+        required_columns: &[(String, ColumnTypeAndCodec)],
         merge_row_order: MergeRowOrder,
     ) -> ColumnarReader {
         let mut buffer: Vec<u8> = Vec::new();
@@ -818,7 +809,10 @@ mod plain {
         let columnar1 = make_text_columnar_multiple_columns(&[("other", &[&["x"]])]);
         let columnar2 = make_text_columnar_multiple_columns(&[("other", &[&["y"]])]);
         let columnars = &[&columnar1, &columnar2];
-        let required_columns = [("texts".to_string(), ColumnType::Str, StrColumnCodec::Plain)];
+        let required_columns = [(
+            "texts".to_string(),
+            ColumnTypeAndCodec::Str(StrColumnCodec::Plain),
+        )];
         let merged = merge(columnars, &required_columns, stack(columnars));
         assert_eq!(plain_str_values(&merged, "texts"), to_strings(&[&[], &[]]));
     }
@@ -829,7 +823,10 @@ mod plain {
             make_text_columnar_multiple_columns(&[("texts", &[&["b", "a", "b"], &["c"]])]);
         let columnar2 = make_text_columnar_multiple_columns(&[("texts", &[&[], &["a"]])]);
         let columnars = &[&columnar1, &columnar2];
-        let required_columns = [("texts".to_string(), ColumnType::Str, StrColumnCodec::Plain)];
+        let required_columns = [(
+            "texts".to_string(),
+            ColumnTypeAndCodec::Str(StrColumnCodec::Plain),
+        )];
         let merged = merge(columnars, &required_columns, stack(columnars));
         // The values of a row keep their record order, duplicates included.
         assert_eq!(
@@ -867,21 +864,5 @@ mod plain {
                 (ColumnType::Bool, None),
             ]
         );
-    }
-
-    #[test]
-    fn test_merge_columnar_required_plain_numerical_returns_error() {
-        let columnar = make_text_columnar_multiple_columns(&[("texts", &[&["a"]])]);
-        let columnars = &[&columnar];
-        let required_columns = [("num".to_string(), ColumnType::U64, StrColumnCodec::Plain)];
-        let mut buffer: Vec<u8> = Vec::new();
-        let merge_error = crate::columnar::merge_columnar_with_codecs(
-            columnars,
-            &required_columns,
-            stack(columnars),
-            &mut buffer,
-        )
-        .unwrap_err();
-        assert_eq!(merge_error.kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -108,6 +108,9 @@ pub(crate) fn merge_plain_column(
     let mut value_buffer: Vec<u8> = Vec::new();
     match merge_row_order {
         MergeRowOrder::Stack(_) => {
+            // TODO optimization opportunity: we could stack blocks like this is done in the
+            // docstore to avoid compression/recompression.
+            //
             // No row is deleted or moved: the values are the values of each input, in order.
             for input in inputs.iter_mut().flatten() {
                 for value_idx in 0..input.value_reader.num_values() {

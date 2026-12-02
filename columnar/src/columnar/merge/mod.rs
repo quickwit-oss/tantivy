@@ -84,14 +84,13 @@ pub fn merge_columnar(
     merge_row_order: MergeRowOrder,
     output: &mut impl io::Write,
 ) -> io::Result<()> {
-    let required_columns_with_codecs: Vec<(String, ColumnType, StrColumnCodec)> = required_columns
+    let required_columns_with_codecs: Vec<(String, ColumnTypeAndCodec)> = required_columns
         .iter()
         .map(|(column_name, column_type)| {
-            (
-                column_name.clone(),
-                *column_type,
-                StrColumnCodec::Dictionary,
-            )
+            let column_type_and_codec =
+                ColumnTypeAndCodec::new(*column_type, StrColumnCodec::Dictionary)
+                    .expect("the dictionary codec is valid for every column type");
+            (column_name.clone(), column_type_and_codec)
         })
         .collect();
     merge_columnar_with_codecs(
@@ -107,11 +106,9 @@ pub fn merge_columnar(
 /// A merged `Str` or `Bytes` column is plain-encoded if at least one of its inputs is plain, or
 /// if it is required with the plain codec. Dictionary encoded inputs are then converted. A plain
 /// input is never converted to the dictionary codec.
-///
-/// The codec of a required column must be `Dictionary` unless its type is `Str` or `Bytes`.
 pub fn merge_columnar_with_codecs(
     columnar_readers: &[&ColumnarReader],
-    required_columns: &[(String, ColumnType, StrColumnCodec)],
+    required_columns: &[(String, ColumnTypeAndCodec)],
     merge_row_order: MergeRowOrder,
     output: &mut impl io::Write,
 ) -> io::Result<()> {
@@ -476,14 +473,9 @@ impl GroupedColumnsHandle {
     }
 
     /// Force the existence of a column, as well as its type and codec.
-    fn require_type(&mut self, required_type: ColumnType, codec: StrColumnCodec) -> io::Result<()> {
-        let Some(required_type_and_codec) = ColumnTypeAndCodec::new(required_type, codec) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the plain codec is only supported for str and bytes columns",
-            ));
-        };
+    fn require_type(&mut self, required_type_and_codec: ColumnTypeAndCodec) -> io::Result<()> {
         self.is_required_plain |= required_type_and_codec.is_plain();
+        let required_type = required_type_and_codec.column_type();
         if let Some(existing_required_type) = self.required_column_type {
             if existing_required_type == required_type {
                 // This was just a duplicate in the `required_columns`.
@@ -574,15 +566,18 @@ fn is_empty_after_merge(
 /// The groups are not ordered: see `merge_columnar_with_codecs` for the serialization order.
 fn group_columns_for_merge<'a>(
     columnar_readers: &'a [&'a ColumnarReader],
-    required_columns: &'a [(String, ColumnType, StrColumnCodec)],
+    required_columns: &'a [(String, ColumnTypeAndCodec)],
 ) -> io::Result<HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle>> {
     let mut columns: HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle> = HashMap::new();
 
-    for &(ref column_name, column_type, codec) in required_columns {
+    for &(ref column_name, column_type_and_codec) in required_columns {
         columns
-            .entry((column_name.clone(), column_type.into()))
+            .entry((
+                column_name.clone(),
+                column_type_and_codec.column_type().into(),
+            ))
             .or_insert_with(|| GroupedColumnsHandle::new(columnar_readers.len()))
-            .require_type(column_type, codec)?;
+            .require_type(column_type_and_codec)?;
     }
 
     for (columnar_id, columnar_reader) in columnar_readers.iter().enumerate() {
