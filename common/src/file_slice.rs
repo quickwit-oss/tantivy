@@ -230,6 +230,35 @@ impl FileSlice {
         }
     }
 
+    /// Returns the smallest slice covering all of `file_slices`.
+    ///
+    /// Returns `None` if `file_slices` is empty, or if the slices do not share the same
+    /// underlying file handle. Slices share a handle when they are derived (with `slice`,
+    /// `split`, ...) from the same `FileSlice`.
+    ///
+    /// Bytes in the gaps between the slices are part of the result.
+    ///
+    /// Reading the covering slice once, instead of each slice separately, is useful when
+    /// the directory caches reads: later reads of the slices can then be served from the
+    /// cache.
+    pub fn covering_slice(file_slices: &[FileSlice]) -> Option<FileSlice> {
+        let (first_slice, other_slices) = file_slices.split_first()?;
+        let mut start = first_slice.range.start;
+        let mut end = first_slice.range.end;
+        for file_slice in other_slices {
+            // `Arc::ptr_eq` ignores the vtable part of the `dyn FileHandle` pointer.
+            if !Arc::ptr_eq(&first_slice.data, &file_slice.data) {
+                return None;
+            }
+            start = start.min(file_slice.range.start);
+            end = end.max(file_slice.range.end);
+        }
+        Some(FileSlice {
+            data: first_slice.data.clone(),
+            range: start..end,
+        })
+    }
+
     /// Creates an empty FileSlice
     pub fn empty() -> FileSlice {
         const EMPTY_SLICE: &[u8] = &[];
@@ -533,5 +562,55 @@ mod tests {
     #[should_panic]
     fn test_combine_range_panics() {
         let _ = combine_ranges(3..5, 1..4);
+    }
+
+    #[test]
+    fn test_covering_slice_empty() {
+        assert!(FileSlice::covering_slice(&[]).is_none());
+    }
+
+    #[test]
+    fn test_covering_slice_single_slice() {
+        let file_slice = FileSlice::new(Arc::new(&b"abcdef"[..]));
+        let covering_slice = FileSlice::covering_slice(&[file_slice.slice(1..4)]).unwrap();
+        assert_eq!(covering_slice.read_bytes().unwrap().as_slice(), b"bcd");
+    }
+
+    #[test]
+    fn test_covering_slice_adjacent_slices() {
+        let file_slice = FileSlice::new(Arc::new(&b"abcdef"[..]));
+        let slices = [
+            file_slice.slice(1..2),
+            file_slice.slice(2..4),
+            file_slice.slice(4..5),
+        ];
+        let covering_slice = FileSlice::covering_slice(&slices).unwrap();
+        assert_eq!(covering_slice.read_bytes().unwrap().as_slice(), b"bcde");
+    }
+
+    #[test]
+    fn test_covering_slice_with_gaps_and_any_order() {
+        let file_slice = FileSlice::new(Arc::new(&b"abcdefgh"[..]));
+        let slices = [file_slice.slice(5..6), file_slice.slice(1..2)];
+        let covering_slice = FileSlice::covering_slice(&slices).unwrap();
+        assert_eq!(covering_slice.read_bytes().unwrap().as_slice(), b"bcdef");
+    }
+
+    #[test]
+    fn test_covering_slice_of_nested_slices() {
+        // Slicing a slice keeps the original handle, and offsets stay absolute.
+        let file_slice = FileSlice::new(Arc::new(&b"abcdefgh"[..]));
+        let nested_slice = file_slice.slice(2..8).slice(1..3);
+        let slices = [nested_slice, file_slice.slice(6..7)];
+        let covering_slice = FileSlice::covering_slice(&slices).unwrap();
+        assert_eq!(covering_slice.read_bytes().unwrap().as_slice(), b"defg");
+    }
+
+    #[test]
+    fn test_covering_slice_mismatched_handles() {
+        let file_slice = FileSlice::new(Arc::new(&b"abcdef"[..]));
+        let other_file_slice = FileSlice::new(Arc::new(&b"abcdef"[..]));
+        let slices = [file_slice.slice(0..2), other_file_slice.slice(2..4)];
+        assert!(FileSlice::covering_slice(&slices).is_none());
     }
 }
