@@ -315,7 +315,8 @@ impl BitSet {
     /// Reminder: the tiny set with the bucket `bucket`, represents the
     /// elements from `bucket * 64` to `(bucket+1) * 64`.
     pub fn first_non_empty_bucket(&self, bucket: u32) -> Option<u32> {
-        self.tinysets[bucket as usize..]
+        self.tinysets
+            .get(bucket as usize..)?
             .iter()
             .cloned()
             .position(|tinyset| !tinyset.is_empty())
@@ -737,5 +738,33 @@ mod tests {
         assert_eq!(bitset.len(), 0);
         bitset.insert(3);
         assert_eq!(bitset.len(), 1);
+    }
+
+    #[test]
+    fn test_first_non_empty_bucket_out_of_range() {
+        let empty = BitSet::with_max_value(0);
+        assert_eq!(empty.first_non_empty_bucket(0), None);
+        assert_eq!(empty.first_non_empty_bucket(1), None);
+        assert_eq!(empty.first_non_empty_bucket(u32::MAX), None);
+
+        let mut single_bucket = BitSet::with_max_value(64);
+        assert_eq!(single_bucket.first_non_empty_bucket(0), None);
+        assert_eq!(single_bucket.first_non_empty_bucket(1), None);
+        assert_eq!(single_bucket.first_non_empty_bucket(2), None);
+        assert_eq!(single_bucket.first_non_empty_bucket(u32::MAX), None);
+        single_bucket.insert(63);
+        assert_eq!(single_bucket.first_non_empty_bucket(0), Some(0));
+        assert_eq!(single_bucket.first_non_empty_bucket(1), None);
+        assert_eq!(single_bucket.first_non_empty_bucket(2), None);
+        assert_eq!(single_bucket.first_non_empty_bucket(u32::MAX), None);
+
+        let mut multi_bucket = BitSet::with_max_value(200);
+        multi_bucket.insert(130);
+        assert_eq!(multi_bucket.first_non_empty_bucket(0), Some(2));
+        assert_eq!(multi_bucket.first_non_empty_bucket(2), Some(2));
+        assert_eq!(multi_bucket.first_non_empty_bucket(3), None);
+        assert_eq!(multi_bucket.first_non_empty_bucket(4), None);
+        assert_eq!(multi_bucket.first_non_empty_bucket(5), None);
+        assert_eq!(multi_bucket.first_non_empty_bucket(u32::MAX), None);
     }
 }
