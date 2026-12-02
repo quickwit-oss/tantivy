@@ -62,7 +62,7 @@ impl InputValueReader {
         }
     }
 
-    /// Returns the value `value_idx`. `value_buffer` is a scratch buffer.
+    /// Returns the value at `value_idx`. `value_buffer` is a scratch buffer.
     ///
     /// Precondition: `value_idx < self.num_values()`.
     fn read_value<'a>(

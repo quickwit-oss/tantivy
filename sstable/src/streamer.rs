@@ -227,16 +227,28 @@ where
         self.into_stream_from_delta_reader(delta_reader)
     }
 
-    /// Same as `size_uncompressed`, but stops as soon as the size exceeds `limit`.
+    /// Returns the size of the terms of the stream, decoded and concatenated, capped at `limit`.
     ///
-    /// Returns `None` if the size is greater than `limit`. The blocks after that point are not
+    /// Only the terms the stream returns are counted: the bounds and the automaton are applied.
+    ///
+    /// Returns `limit` if the size is greater than `limit`. The blocks after that point are not
     /// read, so the cost of a call is bounded by `limit`.
-    pub fn size_uncompressed_up_to(&self, limit_byte_count: ByteCount) -> io::Result<ByteCount> {
-        let limit = limit_byte_count.get_bytes() as usize;
-        let mut delta_reader = self.delta_reader()?;
-        let mut len = 0;
-        while delta_reader.advance()? {
-            len += delta_reader.common_prefix_len() + delta_reader.suffix_len();
+    pub fn size_uncompressed_up_to(self, limit_byte_count: ByteCount) -> io::Result<ByteCount> {
+        let limit = limit_byte_count.get_bytes();
+        // The stream applies the bounds and the automaton. It does not need to rebuild the keys:
+        // the length of a key is known from its delta.
+        let builder_without_keys: StreamerBuilder<'a, TSSTable, A, WithoutKeys> = StreamerBuilder {
+            term_dict: self.term_dict,
+            automaton: self.automaton,
+            lower: self.lower,
+            upper: self.upper,
+            limit: self.limit,
+            _key_tracking: PhantomData,
+        };
+        let mut streamer = builder_without_keys.into_stream()?;
+        let mut len: u64 = 0;
+        while streamer.advance() {
+            len += streamer.current_key_len() as u64;
             if len > limit {
                 return Ok(limit_byte_count);
             }
@@ -298,6 +310,16 @@ where
     /// Returns the automaton for use with the next batch of blocks.
     pub fn into_automaton(self) -> A {
         self.automaton
+    }
+
+    /// Returns the length of the current key, without rebuilding it.
+    ///
+    /// Precondition: the last call to `advance` returned true. The delta reader is then
+    /// positioned on the current key, which is `common_prefix_len` bytes of the previous key
+    /// followed by the suffix.
+    #[inline]
+    fn current_key_len(&self) -> usize {
+        self.delta_reader.common_prefix_len() + self.delta_reader.suffix_len()
     }
 
     #[inline(always)]
@@ -570,6 +592,50 @@ mod tests {
         assert_eq!(
             dict.range().size_uncompressed_up_to(below_limit).unwrap(),
             below_limit
+        );
+        let no_limit = ByteCount::from(u64::MAX);
+        // "abalation" + "abalienate"
+        assert_eq!(
+            dict.range()
+                .ge("abalation")
+                .lt("abandon")
+                .size_uncompressed_up_to(no_limit)
+                .unwrap(),
+            ByteCount::from(9u64 + 10)
+        );
+        // "abalation" + "abandon"
+        let ends_with_on = tantivy_fst::Regex::new(".*on").unwrap();
+        assert_eq!(
+            dict.search(ends_with_on)
+                .size_uncompressed_up_to(no_limit)
+                .unwrap(),
+            ByteCount::from(9u64 + 7)
+        );
+        // Bounds and automaton together: "abalation".
+        let ends_with_on = tantivy_fst::Regex::new(".*on").unwrap();
+        assert_eq!(
+            dict.search(ends_with_on)
+                .lt("abandon")
+                .size_uncompressed_up_to(no_limit)
+                .unwrap(),
+            ByteCount::from(9u64)
+        );
+        // Capped at the limit.
+        assert_eq!(
+            dict.range()
+                .ge("abalation")
+                .size_uncompressed_up_to(ByteCount::from(5u64))
+                .unwrap(),
+            ByteCount::from(5u64)
+        );
+        // No term in the range.
+        assert_eq!(
+            dict.range()
+                .gt("abaisance")
+                .lt("abal")
+                .size_uncompressed_up_to(no_limit)
+                .unwrap(),
+            ByteCount::from(0u64)
         );
     }
 
