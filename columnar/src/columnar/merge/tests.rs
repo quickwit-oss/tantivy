@@ -763,23 +763,23 @@ mod plain {
         let columnar2 = make_text_columnar_single_column(
             "texts",
             StrColumnCodec::Dictionary,
-            &[&["b0"], &[], &["b2"]],
+            &[&["b0"], &[], &["b2"], &["b3", "b3bis"]],
         );
         let columnars = &[&columnar1, &columnar2];
-        // Row 1 of columnar 1 and row 0 of columnar 2 are deleted. Rows are interleaved.
-        let new_to_old_row_addrs: Vec<RowAddr> = [(1, 2), (0, 2), (1, 1), (0, 0)]
+        // Rows 1 and 3 of columnar 1 and row 0 of columnar 2 are deleted. Rows are interleaved.
+        let new_to_old_row_addrs: Vec<RowAddr> = [(1, 2), (1, 3), (0, 2), (1, 1), (0, 0)]
             .into_iter()
             .map(|(segment_ord, row_id)| RowAddr {
                 segment_ord,
                 row_id,
             })
             .collect();
-        let shuffle_merge_order = ShuffleMergeOrder::for_test(&[3, 3], new_to_old_row_addrs);
+        let shuffle_merge_order = ShuffleMergeOrder::for_test(&[4, 4], new_to_old_row_addrs);
         let merged = merge(columnars, &[], MergeRowOrder::Shuffled(shuffle_merge_order));
-        assert_eq!(merged.num_docs(), 4);
+        assert_eq!(merged.num_docs(), 5);
         assert_eq!(
             plain_str_values(&merged, "texts"),
-            to_strings(&[&["b2"], &["a2"], &[], &["a0"]])
+            to_strings(&[&["b2"], &["b3", "b3bis"], &["a2"], &[], &["a0"]])
         );
     }
 
@@ -883,4 +883,24 @@ mod plain {
             ]
         );
     }
+}
+
+#[cfg(not(feature = "plain_codec"))]
+#[test]
+fn test_merge_columnar_required_plain_without_feature_returns_error() {
+    let columnar = make_text_columnar_single_column("texts", StrColumnCodec::Dictionary, &[&["a"]]);
+    let columnars = &[&columnar];
+    let required_columns = [(
+        "texts".to_string(),
+        ColumnTypeAndCodec::Str(StrColumnCodec::Plain),
+    )];
+    let mut buffer: Vec<u8> = Vec::new();
+    let merge_error = crate::columnar::merge_columnar_with_codecs(
+        columnars,
+        &required_columns,
+        MergeRowOrder::Stack(StackMergeOrder::stack(columnars)),
+        &mut buffer,
+    )
+    .unwrap_err();
+    assert_eq!(merge_error.kind(), io::ErrorKind::InvalidInput);
 }

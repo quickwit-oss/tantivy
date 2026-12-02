@@ -112,7 +112,7 @@ pub(crate) fn merge_plain_column(
             // docstore to avoid compression/recompression.
             //
             // No row is deleted or moved: the values are the values of each input, in order.
-            for input in inputs.iter_mut().flatten() {
+            for mut input in inputs.into_iter().flatten() {
                 for value_idx in 0..input.value_reader.num_values() {
                     let value = input
                         .value_reader

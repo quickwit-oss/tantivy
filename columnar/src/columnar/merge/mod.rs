@@ -31,9 +31,7 @@ use crate::{
 /// In practise, today, only Numerical columns are coerced into one type today.
 ///
 /// See also [README.md].
-///
-/// The ordering has to match the ordering of the variants in [ColumnType].
-#[derive(Copy, Clone, Eq, PartialOrd, Ord, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub(crate) enum ColumnTypeCategory {
     Numerical,
     Bytes,
