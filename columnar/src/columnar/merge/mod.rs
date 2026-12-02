@@ -20,8 +20,8 @@ use crate::columnar::writer::CompatibleNumericalTypes;
 use crate::columnar::{ColumnTypeAndCodec, ColumnarReader, StrColumnCodec};
 use crate::dynamic_column::DynamicColumn;
 use crate::{
-    BytesColumn, Column, ColumnIndex, ColumnType, ColumnValues, DynamicColumnHandle, NumericalType,
-    NumericalValue,
+    Column, ColumnIndex, ColumnType, ColumnValues, DictionaryEncodedBytesColumn,
+    DynamicColumnHandle, NumericalType, NumericalValue,
 };
 
 /// Column types are grouped into different categories.
@@ -338,7 +338,7 @@ fn merge_column(
         ColumnTypeAndCodec::Bytes(StrColumnCodec::Dictionary)
         | ColumnTypeAndCodec::Str(StrColumnCodec::Dictionary) => {
             let mut column_indexes: Vec<ColumnIndex> = Vec::with_capacity(columns_to_merge.len());
-            let mut bytes_columns: Vec<Option<BytesColumn>> =
+            let mut bytes_columns: Vec<Option<DictionaryEncodedBytesColumn>> =
                 Vec::with_capacity(columns_to_merge.len());
             for (i, dynamic_column_opt) in columns_to_merge.into_iter().enumerate() {
                 match dynamic_column_opt {

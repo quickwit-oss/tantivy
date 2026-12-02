@@ -4,8 +4,8 @@ use std::net::Ipv6Addr;
 
 use columnar::column_values::CompactSpaceU64Accessor;
 use columnar::{
-    Column, ColumnType, Dictionary, MonotonicallyMappableToU128, MonotonicallyMappableToU64,
-    NumericalValue, StrColumn,
+    Column, ColumnType, Dictionary, DictionaryEncodedStrColumn, MonotonicallyMappableToU128,
+    MonotonicallyMappableToU64, NumericalValue,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -421,7 +421,7 @@ fn resolve_internal_value_repr(
 fn resolve_term(
     val: u64,
     column_type: &ColumnType,
-    str_dict_column: &Option<StrColumn>,
+    str_dict_column: &Option<DictionaryEncodedStrColumn>,
     column: &Column,
 ) -> crate::Result<CompositeIntermediateKey> {
     let key = if *column_type == ColumnType::Str {

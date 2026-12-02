@@ -421,7 +421,7 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
 
 #[cfg(test)]
 mod tests {
-    use columnar::{Column, ColumnarReader, ColumnarWriter, StrColumn};
+    use columnar::{Column, ColumnarReader, ColumnarWriter, DictionaryEncodedStrColumn};
     use common::JsonPathWriter;
 
     use super::{record_json_value_to_columnar_writer, FastFieldsWriter};
@@ -570,7 +570,8 @@ mod tests {
         let columns = columnar_reader.list_columns().unwrap();
         {
             assert_eq!(columns[0].0, "arr");
-            let column_arr_opt: Option<StrColumn> = columns[0].1.open().unwrap().into();
+            let column_arr_opt: Option<DictionaryEncodedStrColumn> =
+                columns[0].1.open().unwrap().into();
             assert!(column_arr_opt
                 .unwrap()
                 .term_ords(0)
@@ -602,7 +603,8 @@ mod tests {
         }
         {
             assert_eq!(columns[4].0, "text");
-            let column_text_opt: Option<StrColumn> = columns[4].1.open().unwrap().into();
+            let column_text_opt: Option<DictionaryEncodedStrColumn> =
+                columns[4].1.open().unwrap().into();
             assert!(column_text_opt.unwrap().term_ords(0).eq([0].into_iter()));
         }
     }

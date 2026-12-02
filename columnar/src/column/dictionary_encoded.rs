@@ -16,22 +16,22 @@ use crate::{ColumnIndex, RowId};
 /// the column. These ordinals are small, and sorted in the same order
 /// as the term_ord_column.
 #[derive(Clone)]
-pub struct BytesColumn {
+pub struct DictionaryEncodedBytesColumn {
     pub(crate) dictionary: Arc<Dictionary<VoidSSTable>>,
     pub(crate) term_ord_column: Column<u64>,
 }
 
-impl fmt::Debug for BytesColumn {
+impl fmt::Debug for DictionaryEncodedBytesColumn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BytesColumn")
+        f.debug_struct("DictionaryEncodedBytesColumn")
             .field("term_ord_column", &self.term_ord_column)
             .finish()
     }
 }
 
-impl BytesColumn {
-    pub fn empty(num_docs: u32) -> BytesColumn {
-        BytesColumn {
+impl DictionaryEncodedBytesColumn {
+    pub fn empty(num_docs: u32) -> DictionaryEncodedBytesColumn {
+        DictionaryEncodedBytesColumn {
             dictionary: Arc::new(Dictionary::empty()),
             term_ord_column: Column::build_empty_column(num_docs),
         }
@@ -73,27 +73,27 @@ impl BytesColumn {
 }
 
 #[derive(Clone)]
-pub struct StrColumn(BytesColumn);
+pub struct DictionaryEncodedStrColumn(DictionaryEncodedBytesColumn);
 
-impl fmt::Debug for StrColumn {
+impl fmt::Debug for DictionaryEncodedStrColumn {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{:?}", self.term_ord_column)
     }
 }
 
-impl From<StrColumn> for BytesColumn {
-    fn from(str_column: StrColumn) -> BytesColumn {
+impl From<DictionaryEncodedStrColumn> for DictionaryEncodedBytesColumn {
+    fn from(str_column: DictionaryEncodedStrColumn) -> DictionaryEncodedBytesColumn {
         str_column.0
     }
 }
 
-impl StrColumn {
+impl DictionaryEncodedStrColumn {
     pub(crate) fn into_column_index(self) -> ColumnIndex {
         self.0.into_column_index()
     }
 
-    pub fn wrap(bytes_column: BytesColumn) -> StrColumn {
-        StrColumn(bytes_column)
+    pub fn wrap(bytes_column: DictionaryEncodedBytesColumn) -> DictionaryEncodedStrColumn {
+        DictionaryEncodedStrColumn(bytes_column)
     }
 
     pub fn dictionary(&self) -> &Dictionary<VoidSSTable> {
@@ -149,8 +149,8 @@ fn into_empty_string(mut buffer: Vec<u8>) -> String {
     String::from_utf8(buffer).unwrap_or_default()
 }
 
-impl Deref for StrColumn {
-    type Target = BytesColumn;
+impl Deref for DictionaryEncodedStrColumn {
+    type Target = DictionaryEncodedBytesColumn;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -162,7 +162,7 @@ mod tests {
     use super::*;
     use crate::{ColumnarReader, ColumnarWriter, DynamicColumn};
 
-    fn invalid_utf8_str_column() -> StrColumn {
+    fn invalid_utf8_str_column() -> DictionaryEncodedStrColumn {
         let mut buffer = Vec::new();
         let mut columnar_writer = ColumnarWriter::default();
         columnar_writer.record_bytes(0, "bytes", b"\xff");
@@ -172,7 +172,7 @@ mod tests {
         let DynamicColumn::Bytes(bytes_column) = column_handles[0].open().unwrap() else {
             panic!("expected a bytes column");
         };
-        StrColumn::wrap(bytes_column)
+        DictionaryEncodedStrColumn::wrap(bytes_column)
     }
 
     #[test]

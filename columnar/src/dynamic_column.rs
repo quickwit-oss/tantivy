@@ -5,7 +5,7 @@ use common::file_slice::FileSlice;
 use common::{ByteCount, DateTime, OwnedBytes};
 use serde::{Deserialize, Serialize};
 
-use crate::column::{BytesColumn, Column, StrColumn};
+use crate::column::{Column, DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn};
 #[cfg(feature = "plain_codec")]
 use crate::column::{PlainBytesColumn, PlainStrColumn};
 use crate::column_values::{StrictlyMonotonicFn, monotonic_map_column};
@@ -20,8 +20,8 @@ pub enum DynamicColumn {
     F64(Column<f64>),
     IpAddr(Column<Ipv6Addr>),
     DateTime(Column<DateTime>),
-    Bytes(BytesColumn),
-    Str(StrColumn),
+    Bytes(DictionaryEncodedBytesColumn),
+    Str(DictionaryEncodedStrColumn),
     /// A `Bytes` column using the plain codec.
     #[cfg(feature = "plain_codec")]
     PlainBytes(PlainBytesColumn),
@@ -283,8 +283,8 @@ static_dynamic_conversions!(Column<u64>, U64);
 static_dynamic_conversions!(Column<i64>, I64);
 static_dynamic_conversions!(Column<f64>, F64);
 static_dynamic_conversions!(Column<DateTime>, DateTime);
-static_dynamic_conversions!(StrColumn, Str);
-static_dynamic_conversions!(BytesColumn, Bytes);
+static_dynamic_conversions!(DictionaryEncodedStrColumn, Str);
+static_dynamic_conversions!(DictionaryEncodedBytesColumn, Bytes);
 static_dynamic_conversions!(Column<Ipv6Addr>, IpAddr);
 #[cfg(feature = "plain_codec")]
 static_dynamic_conversions!(PlainStrColumn, PlainStr);
@@ -362,10 +362,11 @@ impl DynamicColumnHandle {
         let column_bytes = self.file_slice.read_bytes()?;
         match self.column_type() {
             ColumnType::Str | ColumnType::Bytes => {
-                let column: BytesColumn = crate::column::open_dictionary_encoded_column_bytes(
-                    column_bytes,
-                    self.format_version,
-                )?;
+                let column: DictionaryEncodedBytesColumn =
+                    crate::column::open_dictionary_encoded_column_bytes(
+                        column_bytes,
+                        self.format_version,
+                    )?;
                 Ok(Some(column.term_ord_column))
             }
             ColumnType::IpAddr => {

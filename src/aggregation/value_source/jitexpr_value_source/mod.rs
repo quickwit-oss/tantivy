@@ -290,7 +290,8 @@ fn column_type_for_result_type(result_type: VarType) -> Option<ColumnType> {
 /// with a type the aggregation does not accept, the aggregation would use the fast field with the
 /// same name instead.
 ///
-/// A `Str` source is an empty `StrColumn`, so that it has an (empty) term dictionary.
+/// A `Str` source is an empty `DictionaryEncodedStrColumn`, so that it has an (empty) term
+/// dictionary.
 fn empty_source(
     reader: &SegmentReader,
     mut column_type: ColumnType,

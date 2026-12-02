@@ -369,7 +369,9 @@ impl FetchAllStringsSearchTask {
 
         for doc_address in docs {
             let segment_reader = &self.searcher.segment_readers()[doc_address.segment_ord as usize];
-            let str_column_opt = segment_reader.fast_fields().str("str_fast");
+            let str_column_opt = segment_reader
+                .fast_fields()
+                .dictionary_encoded_str("str_fast");
 
             if let Ok(Some(str_column)) = str_column_opt {
                 let doc_id = doc_address.doc_id;

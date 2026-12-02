@@ -9,7 +9,7 @@
 use std::fmt::Debug;
 use std::marker::PhantomData;
 
-use columnar::{BytesColumn, Column, DynamicColumn, HasAssociatedColumnType};
+use columnar::{Column, DictionaryEncodedBytesColumn, DynamicColumn, HasAssociatedColumnType};
 use common::BitSet;
 
 use crate::collector::{Collector, SegmentCollector};
@@ -345,7 +345,7 @@ fn open_bytes_filter_column(
             value_buffer: Vec::new(),
         }));
     }
-    let Some(bytes_column) = fast_field_readers.bytes(field)? else {
+    let Some(bytes_column) = fast_field_readers.dictionary_encoded_bytes(field)? else {
         return Ok(None);
     };
     let matching_term_ords = matching_term_ords(&bytes_column, predicate)?;
@@ -358,7 +358,7 @@ fn open_bytes_filter_column(
 /// Streams the whole dictionary of `bytes_column`, and returns the term ordinals whose value
 /// matches `predicate`.
 fn matching_term_ords(
-    bytes_column: &BytesColumn,
+    bytes_column: &DictionaryEncodedBytesColumn,
     predicate: &impl Fn(&[u8]) -> bool,
 ) -> crate::Result<BitSet> {
     // A segment never has more distinct terms than values, and value row ids are `u32`.
