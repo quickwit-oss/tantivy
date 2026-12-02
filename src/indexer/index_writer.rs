@@ -89,6 +89,7 @@ pub struct IndexWriter<D: Document = TantivyDocument> {
     delete_queue: DeleteQueue,
 
     stamper: Stamper,
+    // The snapshot taken when this writer was opened.
     committed_opstamp: Opstamp,
 }
 
@@ -563,7 +564,7 @@ impl<D: Document> IndexWriter<D> {
     ///
     /// The opstamp at the last commit is returned.
     pub fn rollback(&mut self) -> crate::Result<Opstamp> {
-        debug!("Rolling back to opstamp {}", self.committed_opstamp);
+        debug!("Rolling back to opstamp {}", self.commit_opstamp());
         // marks the segment updater as killed. From now on, all
         // segment updates will be ignored.
         self.segment_updater.kill();
@@ -728,7 +729,7 @@ impl<D: Document> IndexWriter<D> {
     /// This is also the opstamp of the commit that is currently
     /// available for searchers.
     pub fn commit_opstamp(&self) -> Opstamp {
-        self.committed_opstamp
+        self.segment_updater.load_meta().opstamp
     }
 
     /// Adds a document.
@@ -1037,6 +1038,29 @@ mod tests {
             // index_writer leaves the scope.
         }
         let _index_writer_two: IndexWriter = index.writer_for_tests().unwrap();
+    }
+
+    #[test]
+    fn test_commit_opstamp_tracks_successful_commits() -> crate::Result<()> {
+        let mut schema = schema::Schema::builder();
+        let title = schema.add_text_field("title", TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        assert_eq!(writer.commit_opstamp(), 0);
+
+        writer.add_document(doc!(title => "first"))?;
+        let first = writer.commit()?;
+        assert_eq!(writer.commit_opstamp(), first);
+
+        writer.add_document(doc!(title => "discarded"))?;
+        assert_eq!(writer.prepare_commit()?.abort()?, first);
+        assert_eq!(writer.commit_opstamp(), first);
+
+        writer.add_document(doc!(title => "second"))?;
+        let second = writer.prepare_commit()?.commit_future().wait()?;
+        assert!(second > first);
+        assert_eq!(writer.commit_opstamp(), second);
+        Ok(())
     }
 
     #[test]
