@@ -3,7 +3,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::ops::Bound;
 
-use common::{KeyTracking, WithoutKeys};
+use common::{ByteCount, KeyTracking, WithoutKeys};
 use tantivy_fst::Automaton;
 use tantivy_fst::automaton::AlwaysMatch;
 
@@ -225,6 +225,23 @@ where
     pub fn into_stream(self) -> io::Result<Streamer<'a, TSSTable, A, K>> {
         let delta_reader = self.delta_reader()?;
         self.into_stream_from_delta_reader(delta_reader)
+    }
+
+    /// Same as `size_uncompressed`, but stops as soon as the size exceeds `limit`.
+    ///
+    /// Returns `None` if the size is greater than `limit`. The blocks after that point are not
+    /// read, so the cost of a call is bounded by `limit`.
+    pub fn size_uncompressed_up_to(&self, limit_byte_count: ByteCount) -> io::Result<ByteCount> {
+        let limit = limit_byte_count.get_bytes() as usize;
+        let mut delta_reader = self.delta_reader()?;
+        let mut len = 0;
+        while delta_reader.advance()? {
+            len += delta_reader.common_prefix_len() + delta_reader.suffix_len();
+            if len > limit {
+                return Ok(limit_byte_count);
+            }
+        }
+        Ok(ByteCount::from(len))
     }
 }
 
@@ -524,7 +541,7 @@ where
 mod tests {
     use std::io;
 
-    use common::OwnedBytes;
+    use common::{ByteCount, OwnedBytes};
 
     use crate::{Dictionary, MonotonicU64SSTable};
 
@@ -537,6 +554,23 @@ mod tests {
         let buffer = dict_builder.finish()?;
         let owned_bytes = OwnedBytes::new(buffer);
         Dictionary::from_bytes(owned_bytes)
+    }
+
+    #[test]
+    fn test_size_uncompressed_up_to() {
+        let dict = create_test_dictionary().unwrap();
+        // "abaisance" + "abalation" + "abalienate" + "abandon"
+        let expected_num_bytes: u64 = 9 + 9 + 10 + 7;
+        let exact_limit = ByteCount::from(expected_num_bytes);
+        assert_eq!(
+            dict.range().size_uncompressed_up_to(exact_limit).unwrap(),
+            exact_limit
+        );
+        let below_limit = ByteCount::from(expected_num_bytes - 1);
+        assert_eq!(
+            dict.range().size_uncompressed_up_to(below_limit).unwrap(),
+            below_limit
+        );
     }
 
     #[test]
