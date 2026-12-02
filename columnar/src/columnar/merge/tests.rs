@@ -637,3 +637,67 @@ proptest! {
 
     }
 }
+
+/// Warmup code reads all the columns of a JSON path with a single read of their covering
+/// slice. This relies on these columns being contiguous, in a merged columnar too.
+#[test]
+fn test_merge_columnar_keeps_subpath_columns_contiguous() {
+    use common::HasLen;
+    use common::file_slice::FileSlice;
+    use common::json_path_writer::JSON_PATH_SEGMENT_SEP;
+
+    fn make_json_columnar(key_ids: &[usize]) -> ColumnarReader {
+        let mut columnar_writer = ColumnarWriter::default();
+        // Columns sorting right before and after the `attributes` columns.
+        columnar_writer.record_str(0, "attribute", "before");
+        columnar_writer.record_str(0, "attributez", "after");
+        columnar_writer.record_numerical(0, "attributes", NumericalValue::U64(1));
+        for &key_id in key_ids {
+            let column_name = format!("attributes{}key{key_id}", JSON_PATH_SEGMENT_SEP as char);
+            // Two types for some keys, so a key can have several columns.
+            columnar_writer.record_str(0, &column_name, "value");
+            if key_id % 3 == 0 {
+                columnar_writer.record_numerical(0, &column_name, NumericalValue::I64(-1));
+            }
+        }
+        let mut buffer: Vec<u8> = Vec::new();
+        columnar_writer.serialize(1, None, &mut buffer).unwrap();
+        ColumnarReader::open(buffer).unwrap()
+    }
+
+    let even_key_ids: Vec<usize> = (0..40).step_by(2).collect();
+    let low_key_ids: Vec<usize> = (0..20).collect();
+    let columnar1 = make_json_columnar(&even_key_ids);
+    let columnar2 = make_json_columnar(&low_key_ids);
+    let columnars = &[&columnar1, &columnar2];
+    let mut buffer = Vec::new();
+    merge_columnar(
+        columnars,
+        &[],
+        MergeRowOrder::Stack(StackMergeOrder::stack(columnars)),
+        &mut buffer,
+    )
+    .unwrap();
+    let merged_columnar = ColumnarReader::open(buffer).unwrap();
+
+    let mut column_slices: Vec<FileSlice> = merged_columnar
+        .read_columns("attributes")
+        .unwrap()
+        .iter()
+        .map(|column_handle| column_handle.file_slice().clone())
+        .collect();
+    assert_eq!(column_slices.len(), 1);
+    let subpath_column_handles = merged_columnar.read_subpath_columns("attributes").unwrap();
+    // 30 distinct keys, 10 of which also have a numerical column.
+    assert_eq!(subpath_column_handles.len(), 40);
+    for column_handle in &subpath_column_handles {
+        column_slices.push(column_handle.file_slice().clone());
+    }
+    let total_num_bytes: usize = column_slices
+        .iter()
+        .map(|file_slice| file_slice.len())
+        .sum();
+    let covering_slice = FileSlice::covering_slice(&column_slices).unwrap();
+    // No gap between the columns.
+    assert_eq!(covering_slice.len(), total_num_bytes);
+}
