@@ -154,8 +154,7 @@ impl BytesOptions {
     /// The field also becomes a fast field.
     ///
     /// The plain codec stores the values without term ordinals. It is better suited to fields
-    /// with a high cardinality. Merging segments with plain columns is not supported yet: it
-    /// returns an error.
+    /// with a high cardinality.
     #[must_use]
     pub fn set_fast_codec(mut self, codec: StrColumnCodec) -> BytesOptions {
         self.fast = Some(codec);

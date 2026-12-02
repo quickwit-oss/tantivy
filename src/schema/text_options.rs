@@ -218,8 +218,7 @@ impl TextOptions {
     /// tokenizer and the codec can be set in any order.
     ///
     /// The plain codec stores the values without term ordinals. It is better suited to fields
-    /// with a high cardinality. Merging segments with plain columns is not supported yet: it
-    /// returns an error.
+    /// with a high cardinality.
     #[must_use]
     pub fn set_fast_codec(mut self, codec: StrColumnCodec) -> TextOptions {
         let fast_options = self.fast.get_or_insert_with(FastFieldTextOptions::default);
