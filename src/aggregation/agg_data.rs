@@ -1020,7 +1020,7 @@ fn build_terms_or_cardinality_nodes(
                     )?;
                 };
                 if accessor.as_physical_column().is_none() {
-                    validate_computed_terms_options(
+                    value_source_validation::validate_computed_terms_options(
                         field_name,
                         &req_internal,
                         column_type == ColumnType::Str,
@@ -1122,172 +1122,381 @@ fn for_each_matching_term_ord(
     Ok(())
 }
 
-pub(crate) fn validate_aggregations_for_value_source_registry(
-    aggs: &Aggregations,
-    value_sources: &ValueSourceRegistry,
-) -> crate::Result<()> {
-    if value_sources.is_empty() {
-        return Ok(());
-    }
-    for req in aggs.values() {
-        validate_aggregation_for_value_sources(req, value_sources)?;
-    }
-    Ok(())
-}
+pub(crate) mod value_source_validation {
+    use super::*;
 
-fn validate_aggregation_for_value_sources(
-    req: &Aggregation,
-    value_sources: &ValueSourceRegistry,
-) -> crate::Result<()> {
-    use AggregationVariants::*;
+    pub(crate) fn validate_aggregations_for_value_source_registry(
+        aggs: &Aggregations,
+        value_sources: &ValueSourceRegistry,
+    ) -> crate::Result<()> {
+        if value_sources.is_empty() {
+            return Ok(());
+        }
+        for req in aggs.values() {
+            validate_aggregation_for_value_sources(req, value_sources)?;
+        }
+        Ok(())
+    }
 
-    match &req.agg {
-        Range(RangeAggregation { field, .. })
-        | Histogram(HistogramAggregation { field, .. })
-        | Average(AverageAggregation { field, .. })
-        | Max(MaxAggregation { field, .. })
-        | Min(MinAggregation { field, .. })
-        | Stats(StatsAggregation { field, .. })
-        | ExtendedStats(ExtendedStatsAggregation { field, .. })
-        | Sum(SumAggregation { field, .. })
-        | Percentiles(PercentilesAggregationReq { field, .. }) => {
-            validate_provider_types(value_sources, field, get_numeric_or_date_column_types())?;
+    fn validate_aggregation_for_value_sources(
+        req: &Aggregation,
+        value_sources: &ValueSourceRegistry,
+    ) -> crate::Result<()> {
+        use AggregationVariants::*;
+
+        match &req.agg {
+            Range(RangeAggregation { field, .. })
+            | Histogram(HistogramAggregation { field, .. })
+            | Average(AverageAggregation { field, .. })
+            | Max(MaxAggregation { field, .. })
+            | Min(MinAggregation { field, .. })
+            | Stats(StatsAggregation { field, .. })
+            | ExtendedStats(ExtendedStatsAggregation { field, .. })
+            | Sum(SumAggregation { field, .. })
+            | Percentiles(PercentilesAggregationReq { field, .. }) => {
+                validate_provider_types(value_sources, field, get_numeric_or_date_column_types())?;
+            }
+            Count(CountAggregation { field, .. }) => {
+                validate_provider_types(value_sources, field, NON_BYTES_COLUMN_TYPES)?;
+            }
+            DateHistogram(date_req) => {
+                validate_provider_types(value_sources, &date_req.field, &[ColumnType::DateTime])?;
+            }
+            Terms(terms_req) => {
+                if let Some(provider) = value_sources.get(&terms_req.field) {
+                    provider.validate(Some(NON_BYTES_COLUMN_TYPES))?;
+                    validate_computed_missing(
+                        &terms_req.field,
+                        &terms_req.missing,
+                        provider.as_ref(),
+                    )?;
+                    validate_computed_terms_for_provider(
+                        &terms_req.field,
+                        terms_req,
+                        provider.as_ref(),
+                    )?;
+                }
+            }
+            Cardinality(card_req) => {
+                if let Some(provider) = value_sources.get(&card_req.field) {
+                    provider.validate(Some(NON_BYTES_COLUMN_TYPES))?;
+                    validate_computed_missing(
+                        &card_req.field,
+                        &card_req.missing,
+                        provider.as_ref(),
+                    )?;
+                }
+            }
+            TopHits(top_hits_req) => {
+                for field in top_hits_req.field_names() {
+                    reject_registered_source(value_sources, field, "top_hits")?;
+                }
+            }
+            Composite(composite_req) => {
+                for source in &composite_req.sources {
+                    reject_registered_source(value_sources, source.field(), "composite")?;
+                }
+            }
+            MultiTerms(multi_terms_req) => {
+                for field_def in &multi_terms_req.terms {
+                    reject_registered_source(value_sources, &field_def.field, "multi_terms")?;
+                }
+            }
+            Filter(_) => {}
         }
-        Count(CountAggregation { field, .. }) => {
-            validate_provider_types(value_sources, field, NON_BYTES_COLUMN_TYPES)?;
+
+        for child in req.sub_aggregation.values() {
+            validate_aggregation_for_value_sources(child, value_sources)?;
         }
-        DateHistogram(date_req) => {
-            validate_provider_types(value_sources, &date_req.field, &[ColumnType::DateTime])?;
+        Ok(())
+    }
+
+    fn validate_provider_types(
+        value_sources: &ValueSourceRegistry,
+        field: &str,
+        allowed_column_types: &[ColumnType],
+    ) -> crate::Result<()> {
+        if let Some(provider) = value_sources.get(field) {
+            provider.validate(Some(allowed_column_types))?;
         }
-        Terms(terms_req) => {
-            if let Some(provider) = value_sources.get(&terms_req.field) {
-                provider.validate(Some(NON_BYTES_COLUMN_TYPES))?;
-                validate_computed_missing(&terms_req.field, &terms_req.missing, provider.as_ref())?;
-                validate_computed_terms_for_provider(
-                    &terms_req.field,
-                    terms_req,
-                    provider.as_ref(),
-                )?;
+        Ok(())
+    }
+
+    /// Validates `missing` on a `terms` or `cardinality` aggregation backed by a computed source.
+    ///
+    /// - `Key::Str` always fails on computed sources: `missing_value_for_source` rejects it on text
+    ///   columns, and `use_special_missing_agg` rejects it via `require_physical_column` on
+    ///   non-text columns.
+    /// - Numeric `Key` values (`I64` / `U64` / `F64`) require a numeric or date column in
+    ///   `get_missing_val_as_u64_lenient` (rejecting text-only and bool-only sources).
+    fn validate_computed_missing(
+        field_name: &str,
+        missing: &Option<Key>,
+        provider: &dyn ValueSourceProvider,
+    ) -> crate::Result<()> {
+        let Some(missing) = missing.as_ref() else {
+            return Ok(());
+        };
+        match missing {
+            Key::Str(_) => Err(crate::TantivyError::InvalidArgument(format!(
+                "`missing` with a string key is not supported for the computed value source \
+                 `{field_name}`"
+            ))),
+            Key::I64(_) | Key::U64(_) | Key::F64(_) => {
+                provider.validate(Some(get_numeric_or_date_column_types()))
             }
         }
-        Cardinality(card_req) => {
-            if let Some(provider) = value_sources.get(&card_req.field) {
-                provider.validate(Some(NON_BYTES_COLUMN_TYPES))?;
-                validate_computed_missing(&card_req.field, &card_req.missing, provider.as_ref())?;
-            }
-        }
-        TopHits(top_hits_req) => {
-            for field in top_hits_req.field_names() {
-                reject_registered_source(value_sources, field, "top_hits")?;
-            }
-        }
-        Composite(composite_req) => {
-            for source in &composite_req.sources {
-                reject_registered_source(value_sources, source.field(), "composite")?;
-            }
-        }
-        MultiTerms(multi_terms_req) => {
-            for field_def in &multi_terms_req.terms {
-                reject_registered_source(value_sources, &field_def.field, "multi_terms")?;
-            }
-        }
-        Filter(_) => {}
     }
 
-    for child in req.sub_aggregation.values() {
-        validate_aggregation_for_value_sources(child, value_sources)?;
-    }
-    Ok(())
-}
-
-fn validate_provider_types(
-    value_sources: &ValueSourceRegistry,
-    field: &str,
-    allowed_column_types: &[ColumnType],
-) -> crate::Result<()> {
-    if let Some(provider) = value_sources.get(field) {
-        provider.validate(Some(allowed_column_types))?;
-    }
-    Ok(())
-}
-
-/// Validates `missing` on a `terms` or `cardinality` aggregation backed by a computed source.
-///
-/// - `Key::Str` always fails on computed sources: `missing_value_for_source` rejects it on text
-///   columns, and `use_special_missing_agg` rejects it via `require_physical_column` on non-text
-///   columns.
-/// - Numeric `Key` values (`I64` / `U64` / `F64`) require a numeric or date column in
-///   `get_missing_val_as_u64_lenient` (rejecting text-only and bool-only sources).
-fn validate_computed_missing(
-    field_name: &str,
-    missing: &Option<Key>,
-    provider: &dyn ValueSourceProvider,
-) -> crate::Result<()> {
-    let Some(missing) = missing.as_ref() else {
-        return Ok(());
-    };
-    match missing {
-        Key::Str(_) => Err(crate::TantivyError::InvalidArgument(format!(
-            "`missing` with a string key is not supported for the computed value source \
-             `{field_name}`"
-        ))),
-        Key::I64(_) | Key::U64(_) | Key::F64(_) => {
-            provider.validate(Some(get_numeric_or_date_column_types()))
+    fn validate_computed_terms_for_provider(
+        field_name: &str,
+        req: &TermsAggregation,
+        provider: &dyn ValueSourceProvider,
+    ) -> crate::Result<()> {
+        let is_definitely_str = || {
+            provider.validate(Some(&[ColumnType::Str])).is_ok()
+                && provider.validate(Some(NON_STR_COLUMN_TYPES)).is_err()
+        };
+        if req.include.is_some() || req.exclude.is_some() {
+            if is_definitely_str() {
+                return Err(crate::TantivyError::InvalidArgument(format!(
+                    "terms aggregation with `include` / `exclude` requires a physical text field, \
+                     but `{field_name}` is a computed value source"
+                )));
+            }
+            // Non-string columns are skipped when `include` / `exclude` is set, so neither `_key`
+            // ordering nor `min_doc_count: 0` is guaranteed to fail for non-string or polymorphic
+            // sources.
+            return Ok(());
         }
+        let req_internal = TermsAggregationInternal::from_req(req);
+        let is_str = req_internal.order.target == OrderTarget::Key && is_definitely_str();
+        validate_computed_terms_options(field_name, &req_internal, is_str)
     }
-}
 
-fn validate_computed_terms_for_provider(
-    field_name: &str,
-    req: &TermsAggregation,
-    provider: &dyn ValueSourceProvider,
-) -> crate::Result<()> {
-    let is_definitely_str = || {
-        provider.validate(Some(&[ColumnType::Str])).is_ok()
-            && provider.validate(Some(NON_STR_COLUMN_TYPES)).is_err()
-    };
-    if req.include.is_some() || req.exclude.is_some() {
-        if is_definitely_str() {
+    /// Validates `_key` ordering and `min_doc_count: 0` on a computed `terms` aggregation.
+    ///
+    /// Shared between segment-free upfront validation and per-segment node construction.
+    pub(super) fn validate_computed_terms_options(
+        field_name: &str,
+        req_internal: &TermsAggregationInternal,
+        is_str: bool,
+    ) -> crate::Result<()> {
+        // `_key` ordering orders the term ords. The term ords of a computed text source are
+        // assigned in first-seen order, not sorted with the terms. Numeric and bool values use
+        // the monotonic `u64` mapping, which is sorted with the values.
+        if is_str && req_internal.order.target == OrderTarget::Key {
             return Err(crate::TantivyError::InvalidArgument(format!(
-                "terms aggregation with `include` / `exclude` requires a physical text field, but \
-                 `{field_name}` is a computed value source"
+                "terms aggregation ordered by `_key` is not supported on the computed value \
+                 source `{field_name}`"
             )));
         }
-        // Non-string columns are skipped when `include` / `exclude` is set, so neither `_key`
-        // ordering nor `min_doc_count: 0` is guaranteed to fail for non-string or polymorphic
-        // sources.
-        return Ok(());
+        // `min_doc_count: 0` requires listing all of the possible values.
+        if req_internal.min_doc_count == 0 {
+            return Err(crate::TantivyError::InvalidArgument(format!(
+                "terms aggregation with `min_doc_count: 0` is not supported on the computed value \
+                 source `{field_name}`"
+            )));
+        }
+        Ok(())
     }
-    let req_internal = TermsAggregationInternal::from_req(req);
-    let is_str = req_internal.order.target == OrderTarget::Key && is_definitely_str();
-    validate_computed_terms_options(field_name, &req_internal, is_str)
-}
 
-/// Validates `_key` ordering and `min_doc_count: 0` on a computed `terms` aggregation.
-///
-/// Shared between segment-free upfront validation and per-segment node construction.
-fn validate_computed_terms_options(
-    field_name: &str,
-    req_internal: &TermsAggregationInternal,
-    is_str: bool,
-) -> crate::Result<()> {
-    // `_key` ordering orders the term ords. The term ords of a computed text source are assigned
-    // in first-seen order, not sorted with the terms. Numeric and bool values use the monotonic
-    // `u64` mapping, which is sorted with the values.
-    if is_str && req_internal.order.target == OrderTarget::Key {
-        return Err(crate::TantivyError::InvalidArgument(format!(
-            "terms aggregation ordered by `_key` is not supported on the computed value source \
-             `{field_name}`"
-        )));
+    #[cfg(test)]
+    mod tests {
+        use serde_json::json;
+
+        use super::*;
+
+        #[test]
+        fn test_validate_aggregations_for_value_sources_rejects_physical_only_aggs() {
+            use crate::aggregation::value_source::tests::ConstantProvider;
+
+            let mut registry = ValueSourceRegistry::default();
+            registry.register("computed", Arc::new(ConstantProvider(1)));
+
+            let multi_terms: Aggregations = serde_json::from_value(json!({
+                "mt": { "multi_terms": { "terms": [{ "field": "computed" }, { "field": "other" }] } }
+            }))
+            .unwrap();
+            assert!(registry.validate_aggregations(&multi_terms).is_err());
+
+            let composite: Aggregations = serde_json::from_value(json!({
+                "comp": { "composite": { "size": 10, "sources": [{ "s": { "terms": { "field": "computed" } } }] } }
+            }))
+            .unwrap();
+            assert!(registry.validate_aggregations(&composite).is_err());
+
+            let top_hits: Aggregations = serde_json::from_value(json!({
+                "th": { "top_hits": { "size": 1, "sort": [{ "computed": "desc" }] } }
+            }))
+            .unwrap();
+            assert!(registry.validate_aggregations(&top_hits).is_err());
+
+            let terms_min_zero: Aggregations = serde_json::from_value(json!({
+                "t": { "terms": { "field": "computed", "min_doc_count": 0 } }
+            }))
+            .unwrap();
+            assert!(registry.validate_aggregations(&terms_min_zero).is_err());
+
+            // Plain physical fields pass when not shadowed by the registry.
+            let physical_multi: Aggregations = serde_json::from_value(json!({
+                "mt": { "multi_terms": { "terms": [{ "field": "a" }, { "field": "b" }] } }
+            }))
+            .unwrap();
+            assert!(registry.validate_aggregations(&physical_multi).is_ok());
+        }
+
+        #[cfg(feature = "jitexpr")]
+        #[test]
+        fn test_validate_aggregations_for_jitexpr_value_sources() {
+            use crate::aggregation::JitExprValueSourceProvider;
+
+            let mut registry = ValueSourceRegistry::default();
+            let register = |reg: &mut ValueSourceRegistry, name: &str, expr: &str| {
+                let parsed = jitexpr::ast::deserialize(expr).unwrap();
+                reg.register(
+                    name,
+                    Arc::new(JitExprValueSourceProvider::new(parsed).unwrap()),
+                );
+            };
+            register(&mut registry, "num", "(MULTIPLY duration 2i64)");
+            register(&mut registry, "flag", r#"(EQ service "api")"#);
+            register(&mut registry, "upper_svc", "(UPPER service)");
+            register(&mut registry, "poly", "any_field");
+
+            // Valid: numeric expression in avg / histogram / range, string & bool in terms / count.
+            let valid: Aggregations = serde_json::from_value(json!({
+                "t_str": {
+                    "terms": { "field": "upper_svc" },
+                    "aggs": {
+                        "avg_num": { "avg": { "field": "num" } },
+                        "histo_num": { "histogram": { "field": "num", "interval": 10.0 } },
+                        "card_flag": { "cardinality": { "field": "flag" } },
+                        "cnt_flag": { "value_count": { "field": "flag" } }
+                    }
+                },
+                "t_flag": { "terms": { "field": "flag" } },
+                "t_poly_missing": { "terms": { "field": "poly", "missing": 0 } }
+            }))
+            .unwrap();
+            registry.validate_aggregations(&valid).unwrap();
+
+            // Invalid: boolean expression in numeric metric or nested sub-aggregation.
+            let invalid_avg: Aggregations = serde_json::from_value(json!({
+                "outer": {
+                    "terms": { "field": "upper_svc" },
+                    "aggs": { "bad": { "avg": { "field": "flag" } } }
+                }
+            }))
+            .unwrap();
+            assert!(registry.validate_aggregations(&invalid_avg).is_err());
+
+            let invalid_histo: Aggregations = serde_json::from_value(json!({
+                "bad": { "histogram": { "field": "flag", "interval": 10.0 } }
+            }))
+            .unwrap();
+            assert!(registry.validate_aggregations(&invalid_histo).is_err());
+
+            // Invalid: date_histogram cannot be backed by jitexpr (no DateTime type).
+            let invalid_date_histo: Aggregations = serde_json::from_value(json!({
+                "bad": { "date_histogram": { "field": "num", "fixed_interval": "1m" } }
+            }))
+            .unwrap();
+            assert!(registry.validate_aggregations(&invalid_date_histo).is_err());
+
+            // Invalid: string-only computed terms with include, missing, or _key order.
+            for bad_terms in [
+                json!({ "t": { "terms": { "field": "upper_svc", "include": "A.*" } } }),
+                json!({ "t": { "terms": { "field": "upper_svc", "missing": "none" } } }),
+                json!({ "t": { "terms": { "field": "upper_svc", "missing": 0 } } }),
+                json!({ "t": { "terms": { "field": "upper_svc", "order": { "_key": "asc" } } } }),
+                // String missing fails on ALL computed sources (via use_special_missing_agg on
+                // non-text columns).
+                json!({ "t": { "terms": { "field": "num", "missing": "NA" } } }),
+                json!({ "t": { "terms": { "field": "poly", "missing": "NA" } } }),
+                json!({ "c": { "cardinality": { "field": "num", "missing": "NA" } } }),
+                // Numeric missing fails on bool-only computed sources.
+                json!({ "t": { "terms": { "field": "flag", "missing": 0 } } }),
+                json!({ "c": { "cardinality": { "field": "flag", "missing": 0 } } }),
+            ] {
+                let aggs: Aggregations = serde_json::from_value(bad_terms).unwrap();
+                assert!(
+                    registry.validate_aggregations(&aggs).is_err(),
+                    "expected error for {aggs:?}"
+                );
+            }
+
+            // Valid: numeric-only and polymorphic computed terms with `include` +
+            // `min_doc_count: 0` skip non-string columns at execution time, so upfront validation
+            // must not reject them.
+            for ok_case in [
+                json!({ "t": { "terms": { "field": "num", "include": "A.*", "min_doc_count": 0 } } }),
+                json!({ "t": { "terms": { "field": "poly", "include": "A.*", "min_doc_count": 0 } } }),
+            ] {
+                let aggs: Aggregations = serde_json::from_value(ok_case).unwrap();
+                registry.validate_aggregations(&aggs).unwrap();
+            }
+
+            // Parity check against actual segment execution on a segment where `duration` is i64,
+            // `any_field` is i64, and `service` is Str.
+            let mut schema_builder = crate::schema::Schema::builder();
+            let duration = schema_builder.add_i64_field(
+                "duration",
+                crate::schema::NumericOptions::default().set_fast(),
+            );
+            let any_field = schema_builder.add_i64_field(
+                "any_field",
+                crate::schema::NumericOptions::default().set_fast(),
+            );
+            let service = schema_builder
+                .add_text_field("service", crate::schema::STRING | crate::schema::FAST);
+            let index = crate::Index::create_in_ram(schema_builder.build());
+            let mut writer = index.writer_for_tests().unwrap();
+            writer
+                .add_document(crate::doc!(duration => 10i64, any_field => 1i64, service => "api"))
+                .unwrap();
+            writer.commit().unwrap();
+            let reader = index.reader().unwrap();
+            let searcher = reader.searcher();
+            let seg_reader = searcher.segment_reader(0);
+            let ctx = AggContextParams {
+                value_sources: Arc::new(registry.clone()),
+                ..Default::default()
+            };
+
+            for (case, should_succeed) in [
+                (
+                    json!({ "t": { "terms": { "field": "num", "include": "A.*", "min_doc_count": 0 } } }),
+                    true,
+                ),
+                (
+                    json!({ "t": { "terms": { "field": "poly", "include": "A.*", "min_doc_count": 0 } } }),
+                    true,
+                ),
+                (
+                    json!({ "t": { "terms": { "field": "num", "missing": "NA" } } }),
+                    false,
+                ),
+                (
+                    json!({ "t": { "terms": { "field": "flag", "missing": 0 } } }),
+                    false,
+                ),
+                (json!({ "bad": { "avg": { "field": "flag" } } }), false),
+            ] {
+                let aggs: Aggregations = serde_json::from_value(case).unwrap();
+                assert_eq!(
+                    registry.validate_aggregations(&aggs).is_ok(),
+                    should_succeed,
+                    "validate_aggregations mismatch for {aggs:?}"
+                );
+                assert_eq!(
+                    build_aggregations_data_from_req(&aggs, seg_reader, 0, &ctx).is_ok(),
+                    should_succeed,
+                    "build_aggregations_data_from_req mismatch for {aggs:?}"
+                );
+            }
+        }
     }
-    // `min_doc_count: 0` requires listing all of the possible values.
-    if req_internal.min_doc_count == 0 {
-        return Err(crate::TantivyError::InvalidArgument(format!(
-            "terms aggregation with `min_doc_count: 0` is not supported on the computed value \
-             source `{field_name}`"
-        )));
-    }
-    Ok(())
 }
 
 /// Convert the aggregation tree to something serializable and easy to read.
@@ -1478,194 +1687,5 @@ mod tests {
         );
 
         Ok(())
-    }
-
-    #[test]
-    fn test_validate_aggregations_for_value_sources_rejects_physical_only_aggs() {
-        use crate::aggregation::value_source::tests::ConstantProvider;
-
-        let mut registry = ValueSourceRegistry::default();
-        registry.register("computed", Arc::new(ConstantProvider(1)));
-
-        let multi_terms: Aggregations = serde_json::from_value(json!({
-            "mt": { "multi_terms": { "terms": [{ "field": "computed" }, { "field": "other" }] } }
-        }))
-        .unwrap();
-        assert!(registry.validate_aggregations(&multi_terms).is_err());
-
-        let composite: Aggregations = serde_json::from_value(json!({
-            "comp": { "composite": { "size": 10, "sources": [{ "s": { "terms": { "field": "computed" } } }] } }
-        }))
-        .unwrap();
-        assert!(registry.validate_aggregations(&composite).is_err());
-
-        let top_hits: Aggregations = serde_json::from_value(json!({
-            "th": { "top_hits": { "size": 1, "sort": [{ "computed": "desc" }] } }
-        }))
-        .unwrap();
-        assert!(registry.validate_aggregations(&top_hits).is_err());
-
-        let terms_min_zero: Aggregations = serde_json::from_value(json!({
-            "t": { "terms": { "field": "computed", "min_doc_count": 0 } }
-        }))
-        .unwrap();
-        assert!(registry.validate_aggregations(&terms_min_zero).is_err());
-
-        // Plain physical fields pass when not shadowed by the registry.
-        let physical_multi: Aggregations = serde_json::from_value(json!({
-            "mt": { "multi_terms": { "terms": [{ "field": "a" }, { "field": "b" }] } }
-        }))
-        .unwrap();
-        assert!(registry.validate_aggregations(&physical_multi).is_ok());
-    }
-
-    #[cfg(feature = "jitexpr")]
-    #[test]
-    fn test_validate_aggregations_for_jitexpr_value_sources() {
-        use crate::aggregation::JitExprValueSourceProvider;
-
-        let mut registry = ValueSourceRegistry::default();
-        let register = |reg: &mut ValueSourceRegistry, name: &str, expr: &str| {
-            let parsed = jitexpr::ast::deserialize(expr).unwrap();
-            reg.register(
-                name,
-                Arc::new(JitExprValueSourceProvider::new(parsed).unwrap()),
-            );
-        };
-        register(&mut registry, "num", "(MULTIPLY duration 2i64)");
-        register(&mut registry, "flag", r#"(EQ service "api")"#);
-        register(&mut registry, "upper_svc", "(UPPER service)");
-        register(&mut registry, "poly", "any_field");
-
-        // Valid: numeric expression in avg / histogram / range, string & bool in terms / count.
-        let valid: Aggregations = serde_json::from_value(json!({
-            "t_str": {
-                "terms": { "field": "upper_svc" },
-                "aggs": {
-                    "avg_num": { "avg": { "field": "num" } },
-                    "histo_num": { "histogram": { "field": "num", "interval": 10.0 } },
-                    "card_flag": { "cardinality": { "field": "flag" } },
-                    "cnt_flag": { "value_count": { "field": "flag" } }
-                }
-            },
-            "t_flag": { "terms": { "field": "flag" } },
-            "t_poly_missing": { "terms": { "field": "poly", "missing": 0 } }
-        }))
-        .unwrap();
-        registry.validate_aggregations(&valid).unwrap();
-
-        // Invalid: boolean expression in numeric metric or nested sub-aggregation.
-        let invalid_avg: Aggregations = serde_json::from_value(json!({
-            "outer": {
-                "terms": { "field": "upper_svc" },
-                "aggs": { "bad": { "avg": { "field": "flag" } } }
-            }
-        }))
-        .unwrap();
-        assert!(registry.validate_aggregations(&invalid_avg).is_err());
-
-        let invalid_histo: Aggregations = serde_json::from_value(json!({
-            "bad": { "histogram": { "field": "flag", "interval": 10.0 } }
-        }))
-        .unwrap();
-        assert!(registry.validate_aggregations(&invalid_histo).is_err());
-
-        // Invalid: date_histogram cannot be backed by jitexpr (no DateTime type).
-        let invalid_date_histo: Aggregations = serde_json::from_value(json!({
-            "bad": { "date_histogram": { "field": "num", "fixed_interval": "1m" } }
-        }))
-        .unwrap();
-        assert!(registry.validate_aggregations(&invalid_date_histo).is_err());
-
-        // Invalid: string-only computed terms with include, missing, or _key order.
-        for bad_terms in [
-            json!({ "t": { "terms": { "field": "upper_svc", "include": "A.*" } } }),
-            json!({ "t": { "terms": { "field": "upper_svc", "missing": "none" } } }),
-            json!({ "t": { "terms": { "field": "upper_svc", "missing": 0 } } }),
-            json!({ "t": { "terms": { "field": "upper_svc", "order": { "_key": "asc" } } } }),
-            // String missing fails on ALL computed sources (via use_special_missing_agg on
-            // non-text columns).
-            json!({ "t": { "terms": { "field": "num", "missing": "NA" } } }),
-            json!({ "t": { "terms": { "field": "poly", "missing": "NA" } } }),
-            json!({ "c": { "cardinality": { "field": "num", "missing": "NA" } } }),
-            // Numeric missing fails on bool-only computed sources.
-            json!({ "t": { "terms": { "field": "flag", "missing": 0 } } }),
-            json!({ "c": { "cardinality": { "field": "flag", "missing": 0 } } }),
-        ] {
-            let aggs: Aggregations = serde_json::from_value(bad_terms).unwrap();
-            assert!(
-                registry.validate_aggregations(&aggs).is_err(),
-                "expected error for {aggs:?}"
-            );
-        }
-
-        // Valid: numeric-only and polymorphic computed terms with `include` + `min_doc_count: 0`
-        // skip non-string columns at execution time, so upfront validation must not reject them.
-        for ok_case in [
-            json!({ "t": { "terms": { "field": "num", "include": "A.*", "min_doc_count": 0 } } }),
-            json!({ "t": { "terms": { "field": "poly", "include": "A.*", "min_doc_count": 0 } } }),
-        ] {
-            let aggs: Aggregations = serde_json::from_value(ok_case).unwrap();
-            registry.validate_aggregations(&aggs).unwrap();
-        }
-
-        // Parity check against actual segment execution on a segment where `duration` is i64,
-        // `any_field` is i64, and `service` is Str.
-        let mut schema_builder = crate::schema::Schema::builder();
-        let duration = schema_builder.add_i64_field(
-            "duration",
-            crate::schema::NumericOptions::default().set_fast(),
-        );
-        let any_field = schema_builder.add_i64_field(
-            "any_field",
-            crate::schema::NumericOptions::default().set_fast(),
-        );
-        let service =
-            schema_builder.add_text_field("service", crate::schema::STRING | crate::schema::FAST);
-        let index = crate::Index::create_in_ram(schema_builder.build());
-        let mut writer = index.writer_for_tests().unwrap();
-        writer
-            .add_document(crate::doc!(duration => 10i64, any_field => 1i64, service => "api"))
-            .unwrap();
-        writer.commit().unwrap();
-        let reader = index.reader().unwrap();
-        let searcher = reader.searcher();
-        let seg_reader = searcher.segment_reader(0);
-        let ctx = AggContextParams {
-            value_sources: Arc::new(registry.clone()),
-            ..Default::default()
-        };
-
-        for (case, should_succeed) in [
-            (
-                json!({ "t": { "terms": { "field": "num", "include": "A.*", "min_doc_count": 0 } } }),
-                true,
-            ),
-            (
-                json!({ "t": { "terms": { "field": "poly", "include": "A.*", "min_doc_count": 0 } } }),
-                true,
-            ),
-            (
-                json!({ "t": { "terms": { "field": "num", "missing": "NA" } } }),
-                false,
-            ),
-            (
-                json!({ "t": { "terms": { "field": "flag", "missing": 0 } } }),
-                false,
-            ),
-            (json!({ "bad": { "avg": { "field": "flag" } } }), false),
-        ] {
-            let aggs: Aggregations = serde_json::from_value(case).unwrap();
-            assert_eq!(
-                registry.validate_aggregations(&aggs).is_ok(),
-                should_succeed,
-                "validate_aggregations mismatch for {aggs:?}"
-            );
-            assert_eq!(
-                build_aggregations_data_from_req(&aggs, seg_reader, 0, &ctx).is_ok(),
-                should_succeed,
-                "build_aggregations_data_from_req mismatch for {aggs:?}"
-            );
-        }
     }
 }
