@@ -94,33 +94,8 @@ impl JitExprValueSourceProvider {
         reader: &SegmentReader,
         allowed_column_types: Option<&[ColumnType]>,
     ) -> crate::Result<JitExprSegmentSource> {
-        // The checks below only depend on the expression and on the aggregation, so they fail on
-        // all of the segments alike.
-        let target_types: InferredTypeSet = target_type_set(allowed_column_types);
-        if target_types == InferredTypeSet::NONE {
-            return Err(TantivyError::InvalidArgument(format!(
-                "the jitexpr field `{}` cannot produce any of the column types accepted by the \
-                 aggregation: {allowed_column_types:?}",
-                self.expression
-            )));
-        }
-        // A string expression cannot feed a numeric aggregation as is: we parse it as f64.
-        let coerce_str_to_f64 = self.is_str_expression && !target_types.string && target_types.f64;
-        let inference_target_types = if coerce_str_to_f64 {
-            InferredTypeSet::STRING
-        } else {
-            target_types
-        };
-        let inferred_types: HashMap<&str, InferredTypeSet> =
-            infer_types_with_target(&self.expression, inference_target_types).map_err(
-                |type_error| {
-                    TantivyError::InvalidArgument(format!(
-                        "the jitexpr field `{}` cannot produce any of the types accepted by the \
-                         aggregation {target_types}: {type_error}",
-                        self.expression
-                    ))
-                },
-            )?;
+        let (inferred_types, coerce_str_to_f64) =
+            self.infer_types_for_column_types(allowed_column_types)?;
 
         let mut variable_types: HashMap<&str, VarType> =
             HashMap::with_capacity(inferred_types.len());
@@ -210,6 +185,40 @@ impl JitExprValueSourceProvider {
             inputs,
         )))
     }
+
+    /// Segment-independent type check shared by [`Self::open_segment`] and
+    /// [`ValueSourceProvider::validate`].
+    fn infer_types_for_column_types(
+        &self,
+        allowed_column_types: Option<&[ColumnType]>,
+    ) -> crate::Result<(HashMap<&str, InferredTypeSet>, bool)> {
+        let target_types: InferredTypeSet = target_type_set(allowed_column_types);
+        if target_types == InferredTypeSet::NONE {
+            return Err(TantivyError::InvalidArgument(format!(
+                "the jitexpr field `{}` cannot produce any of the column types accepted by the \
+                 aggregation: {allowed_column_types:?}",
+                self.expression
+            )));
+        }
+        // A string expression cannot feed a numeric aggregation as is: we parse it as f64.
+        let coerce_str_to_f64 = self.is_str_expression && !target_types.string && target_types.f64;
+        let inference_target_types = if coerce_str_to_f64 {
+            InferredTypeSet::STRING
+        } else {
+            target_types
+        };
+        let inferred_types =
+            infer_types_with_target(&self.expression, inference_target_types).map_err(
+                |type_error| {
+                    TantivyError::InvalidArgument(format!(
+                        "the jitexpr field `{}` cannot produce any of the types accepted by the \
+                         aggregation {target_types}: {type_error}",
+                        self.expression
+                    ))
+                },
+            )?;
+        Ok((inferred_types, coerce_str_to_f64))
+    }
 }
 
 /// The source of a jitexpr expression on a segment, returned by
@@ -239,6 +248,15 @@ impl ValueSourceProvider for JitExprValueSourceProvider {
             JitExprSegmentSource::Variable(value_source) => Box::new(value_source),
         };
         Ok(Some(source))
+    }
+
+    fn validate(&self, allowed_column_types: Option<&[ColumnType]>) -> crate::Result<()> {
+        self.infer_types_for_column_types(allowed_column_types)?;
+        Ok(())
+    }
+
+    fn is_str_only(&self) -> bool {
+        self.is_str_expression
     }
 
     fn fast_field_names(&self) -> &[String] {

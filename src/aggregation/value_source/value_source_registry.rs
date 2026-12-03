@@ -6,6 +6,7 @@ use std::sync::Arc;
 use columnar::ColumnType;
 
 use super::ValueSource;
+use crate::aggregation::agg_req::Aggregations;
 use crate::SegmentReader;
 
 /// Creates a value source for each segment.
@@ -23,6 +24,29 @@ pub trait ValueSourceProvider: Send + Sync + 'static {
         reader: &SegmentReader,
         allowed_column_types: Option<&[ColumnType]>,
     ) -> crate::Result<Option<Box<dyn ValueSource>>>;
+
+    /// Validates, without a segment, whether this provider can produce at least one of
+    /// `allowed_column_types`.
+    fn validate(&self, _allowed_column_types: Option<&[ColumnType]>) -> crate::Result<()> {
+        Ok(())
+    }
+
+    /// Returns true if this provider can only produce `ColumnType::Str` when `ColumnType::Str` is
+    /// allowed (even if it coerces strings to `f64` for numeric-only aggregations).
+    fn is_str_only(&self) -> bool {
+        self.validate(Some(&[ColumnType::Str])).is_ok()
+            && self
+                .validate(Some(&[
+                    ColumnType::I64,
+                    ColumnType::U64,
+                    ColumnType::F64,
+                    ColumnType::DateTime,
+                    ColumnType::Bool,
+                    ColumnType::IpAddr,
+                    ColumnType::Bytes,
+                ]))
+                .is_err()
+    }
 
     /// Fast fields read by this value source, if any.
     fn fast_field_names(&self) -> &[String] {
@@ -59,6 +83,16 @@ impl ValueSourceRegistry {
     #[inline]
     pub fn get(&self, name: &str) -> Option<&Arc<dyn ValueSourceProvider>> {
         self.providers.get(name)
+    }
+
+    /// Validates that `aggs` is compatible with the registered value sources without a
+    /// [`SegmentReader`].
+    ///
+    /// Runs all segment-independent checks (column-type compatibility, physical-only
+    /// aggregations, and unsupported options on computed sources). Segment-dependent checks are
+    /// still enforced during execution.
+    pub fn validate_aggregations(&self, aggs: &Aggregations) -> crate::Result<()> {
+        crate::aggregation::agg_data::value_source_validation::validate_aggregations(aggs, self)
     }
 }
 
