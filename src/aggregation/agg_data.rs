@@ -317,7 +317,9 @@ fn require_physical_column(
     })
 }
 
-const COUNT_ALLOWED_COLUMN_TYPES: &[ColumnType] = &[
+/// All fast-field column types accepted by `count`, `terms` (which rejects `Bytes`), and
+/// `cardinality`.
+const NON_BYTES_COLUMN_TYPES: &[ColumnType] = &[
     ColumnType::I64,
     ColumnType::U64,
     ColumnType::F64,
@@ -357,6 +359,32 @@ fn validate_provider_types(
     Ok(())
 }
 
+/// Validates `missing` on a `terms` or `cardinality` aggregation backed by a computed source.
+///
+/// - `Key::Str` always fails on computed sources: `missing_value_for_source` rejects it on text
+///   columns, and `use_special_missing_agg` rejects it via `require_physical_column` on non-text
+///   columns.
+/// - Numeric `Key` values (`I64` / `U64` / `F64`) require a numeric or date column in
+///   `get_missing_val_as_u64_lenient` (rejecting text-only and bool-only sources).
+fn validate_computed_missing(
+    field_name: &str,
+    missing: &Option<Key>,
+    provider: &dyn ValueSourceProvider,
+) -> crate::Result<()> {
+    let Some(missing) = missing.as_ref() else {
+        return Ok(());
+    };
+    match missing {
+        Key::Str(_) => Err(crate::TantivyError::InvalidArgument(format!(
+            "`missing` with a string key is not supported for the computed value source \
+             `{field_name}`"
+        ))),
+        Key::I64(_) | Key::U64(_) | Key::F64(_) => {
+            provider.validate_for_column_types(Some(get_numeric_or_date_column_types()))
+        }
+    }
+}
+
 /// Validates options on a `terms` aggregation backed by a computed value source.
 ///
 /// Shared between segment-free upfront validation (`is_str = is_definitely_str_source(...)`) and
@@ -367,24 +395,12 @@ fn validate_computed_terms_options(
     req_internal: &TermsAggregationInternal,
     is_str: bool,
 ) -> crate::Result<()> {
-    // `min_doc_count: 0` requires listing all of the possible values.
-    if req_internal.min_doc_count == 0 {
-        return Err(crate::TantivyError::InvalidArgument(format!(
-            "terms aggregation with `min_doc_count: 0` is not supported on the computed value \
-             source `{field_name}`"
-        )));
-    }
     if is_str {
         // Filters are resolved by searching the sstable dictionary.
         if req.include.is_some() || req.exclude.is_some() {
             return Err(crate::TantivyError::InvalidArgument(format!(
                 "terms aggregation with `include` / `exclude` requires a physical text field, but \
                  `{field_name}` is a computed value source"
-            )));
-        }
-        if req.missing.is_some() {
-            return Err(crate::TantivyError::InvalidArgument(format!(
-                "`missing` is not supported for the computed text value source `{field_name}`"
             )));
         }
         // `_key` ordering orders the term ords. The term ords of a computed text source are
@@ -397,6 +413,13 @@ fn validate_computed_terms_options(
             )));
         }
     }
+    // `min_doc_count: 0` requires listing all of the possible values.
+    if req_internal.min_doc_count == 0 {
+        return Err(crate::TantivyError::InvalidArgument(format!(
+            "terms aggregation with `min_doc_count: 0` is not supported on the computed value \
+             source `{field_name}`"
+        )));
+    }
     Ok(())
 }
 
@@ -406,9 +429,13 @@ fn validate_computed_terms_options(
 /// This runs the same segment-independent checks that aggregation execution performs per segment
 /// (type compatibility via [`ValueSourceProvider::validate_for_column_types`], physical-only
 /// aggregation restrictions such as `multi_terms` / `composite` / `top_hits`, and unsupported
-/// `terms` options on computed sources). Calling it upfront lets distributed coordinators and
-/// batching layers reject incompatible requests before dispatching to leaf segments or when zero
-/// segments match.
+/// `terms` / `cardinality` options on computed sources). Calling it upfront lets distributed
+/// coordinators and batching layers reject incompatible requests before dispatching to leaf
+/// segments or when zero segments match.
+///
+/// Note: checks that depend on segment-specific column types (such as polymorphic expressions
+/// whose type varies across segments, or wildcard `top_hits` `doc_value_fields` expanded against
+/// a segment's columnar reader) are still enforced per segment during execution.
 pub fn validate_aggregations_for_value_sources(
     aggs: &Aggregations,
     value_sources: &ValueSourceRegistry,
@@ -451,7 +478,7 @@ fn validate_aggregation_for_value_sources(
             )?;
         }
         Count(CountAggregation { field, .. }) => {
-            validate_provider_types(value_sources, field, Some(COUNT_ALLOWED_COLUMN_TYPES))?;
+            validate_provider_types(value_sources, field, Some(NON_BYTES_COLUMN_TYPES))?;
         }
         DateHistogram(date_req) => {
             validate_provider_types(
@@ -462,25 +489,29 @@ fn validate_aggregation_for_value_sources(
         }
         Terms(terms_req) => {
             if let Some(provider) = value_sources.get(&terms_req.field) {
-                provider.validate_for_column_types(None)?;
-                let req_internal = TermsAggregationInternal::from_req(terms_req);
-                validate_computed_terms_options(
-                    &terms_req.field,
-                    terms_req,
-                    &req_internal,
-                    is_definitely_str_source(provider.as_ref()),
-                )?;
+                provider.validate_for_column_types(Some(NON_BYTES_COLUMN_TYPES))?;
+                validate_computed_missing(&terms_req.field, &terms_req.missing, provider.as_ref())?;
+                let has_str_filter = terms_req.include.is_some() || terms_req.exclude.is_some();
+                let can_be_str = provider
+                    .validate_for_column_types(Some(&[ColumnType::Str]))
+                    .is_ok();
+                // Non-string columns are skipped when `include` / `exclude` is set, so
+                // `min_doc_count: 0` and `_key` checks do not apply to non-string sources.
+                if !(has_str_filter && !can_be_str) {
+                    let req_internal = TermsAggregationInternal::from_req(terms_req);
+                    validate_computed_terms_options(
+                        &terms_req.field,
+                        terms_req,
+                        &req_internal,
+                        is_definitely_str_source(provider.as_ref()),
+                    )?;
+                }
             }
         }
         Cardinality(card_req) => {
             if let Some(provider) = value_sources.get(&card_req.field) {
-                provider.validate_for_column_types(None)?;
-                if card_req.missing.is_some() && is_definitely_str_source(provider.as_ref()) {
-                    return Err(crate::TantivyError::InvalidArgument(format!(
-                        "`missing` is not supported for the computed text value source `{}`",
-                        card_req.field
-                    )));
-                }
+                provider.validate_for_column_types(Some(NON_BYTES_COLUMN_TYPES))?;
+                validate_computed_missing(&card_req.field, &card_req.missing, provider.as_ref())?;
             }
         }
         TopHits(top_hits_req) => {
@@ -609,7 +640,7 @@ fn build_nodes(
         | Sum(SumAggregation { field, missing, .. })
         | Count(CountAggregation { field, missing, .. }) => {
             let allowed_column_types = if matches!(&req.agg, Count(_)) {
-                Some(COUNT_ALLOWED_COLUMN_TYPES)
+                Some(NON_BYTES_COLUMN_TYPES)
             } else {
                 Some(get_numeric_or_date_column_types())
             };
@@ -1039,15 +1070,7 @@ fn get_term_agg_accessors(
     // were comparable numeric values, but those ordinals are segment-local, so distinct byte
     // values in different segments could collide and be undercounted. Keep `Bytes` out of its
     // accessors entirely instead.
-    let mut allowed_column_types = vec![
-        ColumnType::I64,
-        ColumnType::U64,
-        ColumnType::F64,
-        ColumnType::Str,
-        ColumnType::DateTime,
-        ColumnType::Bool,
-        ColumnType::IpAddr,
-    ];
+    let mut allowed_column_types = NON_BYTES_COLUMN_TYPES.to_vec();
     if include_bytes {
         allowed_column_types.push(ColumnType::Bytes);
     }
@@ -1180,9 +1203,6 @@ fn build_terms_or_cardinality_nodes(
                         // Skip non-string columns entirely when filtering is requested.
                         // When excluding, the behavior could be to include non-string values
                         continue;
-                    }
-                    if accessor.as_physical_column().is_none() {
-                        validate_computed_terms_options(field_name, req, &req_internal, true)?;
                     }
                     // Filters are resolved by searching the sstable dictionary.
                     let Some(str_col) = accessor.as_physical_str_column() else {
@@ -1593,10 +1613,30 @@ mod tests {
         for bad_terms in [
             json!({ "t": { "terms": { "field": "upper_svc", "include": "A.*" } } }),
             json!({ "t": { "terms": { "field": "upper_svc", "missing": "none" } } }),
+            json!({ "t": { "terms": { "field": "upper_svc", "missing": 0 } } }),
             json!({ "t": { "terms": { "field": "upper_svc", "order": { "_key": "asc" } } } }),
+            // String missing fails on ALL computed sources (via use_special_missing_agg on
+            // non-text columns).
+            json!({ "t": { "terms": { "field": "num", "missing": "NA" } } }),
+            json!({ "t": { "terms": { "field": "poly", "missing": "NA" } } }),
+            json!({ "c": { "cardinality": { "field": "num", "missing": "NA" } } }),
+            // Numeric missing fails on bool-only computed sources.
+            json!({ "t": { "terms": { "field": "flag", "missing": 0 } } }),
+            json!({ "c": { "cardinality": { "field": "flag", "missing": 0 } } }),
         ] {
             let aggs: Aggregations = serde_json::from_value(bad_terms).unwrap();
-            assert!(validate_aggregations_for_value_sources(&aggs, &registry).is_err());
+            assert!(
+                validate_aggregations_for_value_sources(&aggs, &registry).is_err(),
+                "expected error for {aggs:?}"
+            );
         }
+
+        // Valid: numeric-only computed terms with `include` + `min_doc_count: 0` is skipped on
+        // non-string columns at execution time, so upfront validation must not reject it.
+        let num_include_min_zero: Aggregations = serde_json::from_value(json!({
+            "t": { "terms": { "field": "num", "include": "A.*", "min_doc_count": 0 } }
+        }))
+        .unwrap();
+        validate_aggregations_for_value_sources(&num_include_min_zero, &registry).unwrap();
     }
 }
