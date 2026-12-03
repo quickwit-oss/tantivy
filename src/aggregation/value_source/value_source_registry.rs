@@ -6,6 +6,7 @@ use std::sync::Arc;
 use columnar::ColumnType;
 
 use super::ValueSource;
+use crate::aggregation::agg_req::Aggregations;
 use crate::SegmentReader;
 
 /// Creates a value source for each segment.
@@ -30,10 +31,7 @@ pub trait ValueSourceProvider: Send + Sync + 'static {
     /// Providers that perform segment-independent type checks in [`Self::for_segment`] should
     /// override this so callers can validate aggregation requests before executing them on
     /// segments.
-    fn validate_for_column_types(
-        &self,
-        _allowed_column_types: Option<&[ColumnType]>,
-    ) -> crate::Result<()> {
+    fn validate(&self, _allowed_column_types: Option<&[ColumnType]>) -> crate::Result<()> {
         Ok(())
     }
 
@@ -72,6 +70,21 @@ impl ValueSourceRegistry {
     #[inline]
     pub fn get(&self, name: &str) -> Option<&Arc<dyn ValueSourceProvider>> {
         self.providers.get(name)
+    }
+
+    /// Validates that `aggs` is compatible with the computed sources registered in `self`,
+    /// without requiring a [`SegmentReader`].
+    ///
+    /// Runs the segment-independent checks that aggregation execution performs per segment
+    /// (type compatibility via [`ValueSourceProvider::validate`], physical-only aggregation
+    /// restrictions such as `multi_terms` / `composite` / `top_hits`, and unsupported `terms` /
+    /// `cardinality` options on computed sources).
+    ///
+    /// Checks that depend on segment-specific column types (such as polymorphic expressions whose
+    /// type varies across segments, or wildcard `top_hits` `doc_value_fields` expanded against a
+    /// segment's columnar reader) are still enforced per segment during execution.
+    pub fn validate_aggregations(&self, aggs: &Aggregations) -> crate::Result<()> {
+        crate::aggregation::agg_data::validate_aggregations(aggs, self)
     }
 }
 

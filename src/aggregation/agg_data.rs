@@ -340,12 +340,8 @@ const NON_STR_COLUMN_TYPES: &[ColumnType] = &[
 
 /// Returns `true` when `provider` can only ever produce `ColumnType::Str`.
 fn is_definitely_str_source(provider: &dyn ValueSourceProvider) -> bool {
-    provider
-        .validate_for_column_types(Some(&[ColumnType::Str]))
-        .is_ok()
-        && provider
-            .validate_for_column_types(Some(NON_STR_COLUMN_TYPES))
-            .is_err()
+    provider.validate(Some(&[ColumnType::Str])).is_ok()
+        && provider.validate(Some(NON_STR_COLUMN_TYPES)).is_err()
 }
 
 fn validate_provider_types(
@@ -354,7 +350,7 @@ fn validate_provider_types(
     allowed_column_types: Option<&[ColumnType]>,
 ) -> crate::Result<()> {
     if let Some(provider) = value_sources.get(field) {
-        provider.validate_for_column_types(allowed_column_types)?;
+        provider.validate(allowed_column_types)?;
     }
     Ok(())
 }
@@ -380,7 +376,7 @@ fn validate_computed_missing(
              `{field_name}`"
         ))),
         Key::I64(_) | Key::U64(_) | Key::F64(_) => {
-            provider.validate_for_column_types(Some(get_numeric_or_date_column_types()))
+            provider.validate(Some(get_numeric_or_date_column_types()))
         }
     }
 }
@@ -423,20 +419,7 @@ fn validate_computed_terms_options(
     Ok(())
 }
 
-/// Validates that `aggs` is compatible with the computed sources registered in `value_sources`,
-/// without requiring a [`SegmentReader`].
-///
-/// This runs the same segment-independent checks that aggregation execution performs per segment
-/// (type compatibility via [`ValueSourceProvider::validate_for_column_types`], physical-only
-/// aggregation restrictions such as `multi_terms` / `composite` / `top_hits`, and unsupported
-/// `terms` / `cardinality` options on computed sources). Calling it upfront lets distributed
-/// coordinators and batching layers reject incompatible requests before dispatching to leaf
-/// segments or when zero segments match.
-///
-/// Note: checks that depend on segment-specific column types (such as polymorphic expressions
-/// whose type varies across segments, or wildcard `top_hits` `doc_value_fields` expanded against
-/// a segment's columnar reader) are still enforced per segment during execution.
-pub fn validate_aggregations_for_value_sources(
+pub(crate) fn validate_aggregations(
     aggs: &Aggregations,
     value_sources: &ValueSourceRegistry,
 ) -> crate::Result<()> {
@@ -489,12 +472,10 @@ fn validate_aggregation_for_value_sources(
         }
         Terms(terms_req) => {
             if let Some(provider) = value_sources.get(&terms_req.field) {
-                provider.validate_for_column_types(Some(NON_BYTES_COLUMN_TYPES))?;
+                provider.validate(Some(NON_BYTES_COLUMN_TYPES))?;
                 validate_computed_missing(&terms_req.field, &terms_req.missing, provider.as_ref())?;
                 let has_str_filter = terms_req.include.is_some() || terms_req.exclude.is_some();
-                let can_be_str = provider
-                    .validate_for_column_types(Some(&[ColumnType::Str]))
-                    .is_ok();
+                let can_be_str = provider.validate(Some(&[ColumnType::Str])).is_ok();
                 // Non-string columns are skipped when `include` / `exclude` is set, so
                 // `min_doc_count: 0` and `_key` checks do not apply to non-string sources.
                 if !(has_str_filter && !can_be_str) {
@@ -510,7 +491,7 @@ fn validate_aggregation_for_value_sources(
         }
         Cardinality(card_req) => {
             if let Some(provider) = value_sources.get(&card_req.field) {
-                provider.validate_for_column_types(Some(NON_BYTES_COLUMN_TYPES))?;
+                provider.validate(Some(NON_BYTES_COLUMN_TYPES))?;
                 validate_computed_missing(&card_req.field, &card_req.missing, provider.as_ref())?;
             }
         }
@@ -1523,32 +1504,32 @@ mod tests {
             "mt": { "multi_terms": { "terms": [{ "field": "computed" }, { "field": "other" }] } }
         }))
         .unwrap();
-        assert!(validate_aggregations_for_value_sources(&multi_terms, &registry).is_err());
+        assert!(registry.validate_aggregations(&multi_terms).is_err());
 
         let composite: Aggregations = serde_json::from_value(json!({
             "comp": { "composite": { "size": 10, "sources": [{ "s": { "terms": { "field": "computed" } } }] } }
         }))
         .unwrap();
-        assert!(validate_aggregations_for_value_sources(&composite, &registry).is_err());
+        assert!(registry.validate_aggregations(&composite).is_err());
 
         let top_hits: Aggregations = serde_json::from_value(json!({
             "th": { "top_hits": { "size": 1, "sort": [{ "computed": "desc" }] } }
         }))
         .unwrap();
-        assert!(validate_aggregations_for_value_sources(&top_hits, &registry).is_err());
+        assert!(registry.validate_aggregations(&top_hits).is_err());
 
         let terms_min_zero: Aggregations = serde_json::from_value(json!({
             "t": { "terms": { "field": "computed", "min_doc_count": 0 } }
         }))
         .unwrap();
-        assert!(validate_aggregations_for_value_sources(&terms_min_zero, &registry).is_err());
+        assert!(registry.validate_aggregations(&terms_min_zero).is_err());
 
         // Plain physical fields pass when not shadowed by the registry.
         let physical_multi: Aggregations = serde_json::from_value(json!({
             "mt": { "multi_terms": { "terms": [{ "field": "a" }, { "field": "b" }] } }
         }))
         .unwrap();
-        assert!(validate_aggregations_for_value_sources(&physical_multi, &registry).is_ok());
+        assert!(registry.validate_aggregations(&physical_multi).is_ok());
     }
 
     #[cfg(feature = "jitexpr")]
@@ -1584,7 +1565,7 @@ mod tests {
             "t_poly_missing": { "terms": { "field": "poly", "missing": 0 } }
         }))
         .unwrap();
-        validate_aggregations_for_value_sources(&valid, &registry).unwrap();
+        registry.validate_aggregations(&valid).unwrap();
 
         // Invalid: boolean expression in numeric metric or nested sub-aggregation.
         let invalid_avg: Aggregations = serde_json::from_value(json!({
@@ -1594,20 +1575,20 @@ mod tests {
             }
         }))
         .unwrap();
-        assert!(validate_aggregations_for_value_sources(&invalid_avg, &registry).is_err());
+        assert!(registry.validate_aggregations(&invalid_avg).is_err());
 
         let invalid_histo: Aggregations = serde_json::from_value(json!({
             "bad": { "histogram": { "field": "flag", "interval": 10.0 } }
         }))
         .unwrap();
-        assert!(validate_aggregations_for_value_sources(&invalid_histo, &registry).is_err());
+        assert!(registry.validate_aggregations(&invalid_histo).is_err());
 
         // Invalid: date_histogram cannot be backed by jitexpr (no DateTime type).
         let invalid_date_histo: Aggregations = serde_json::from_value(json!({
             "bad": { "date_histogram": { "field": "num", "fixed_interval": "1m" } }
         }))
         .unwrap();
-        assert!(validate_aggregations_for_value_sources(&invalid_date_histo, &registry).is_err());
+        assert!(registry.validate_aggregations(&invalid_date_histo).is_err());
 
         // Invalid: string-only computed terms with include, missing, or _key order.
         for bad_terms in [
@@ -1626,7 +1607,7 @@ mod tests {
         ] {
             let aggs: Aggregations = serde_json::from_value(bad_terms).unwrap();
             assert!(
-                validate_aggregations_for_value_sources(&aggs, &registry).is_err(),
+                registry.validate_aggregations(&aggs).is_err(),
                 "expected error for {aggs:?}"
             );
         }
@@ -1637,6 +1618,8 @@ mod tests {
             "t": { "terms": { "field": "num", "include": "A.*", "min_doc_count": 0 } }
         }))
         .unwrap();
-        validate_aggregations_for_value_sources(&num_include_min_zero, &registry).unwrap();
+        registry
+            .validate_aggregations(&num_include_min_zero)
+            .unwrap();
     }
 }

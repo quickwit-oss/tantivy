@@ -77,7 +77,7 @@ impl JitExprValueSourceProvider {
     }
 
     /// Segment-independent type check shared by [`Self::open_segment`] and
-    /// [`ValueSourceProvider::validate_for_column_types`].
+    /// [`ValueSourceProvider::validate`].
     fn infer_types_for_column_types(
         &self,
         allowed_column_types: Option<&[ColumnType]>,
@@ -217,10 +217,7 @@ impl ValueSourceProvider for JitExprValueSourceProvider {
         Ok(Some(source))
     }
 
-    fn validate_for_column_types(
-        &self,
-        allowed_column_types: Option<&[ColumnType]>,
-    ) -> crate::Result<()> {
+    fn validate(&self, allowed_column_types: Option<&[ColumnType]>) -> crate::Result<()> {
         self.infer_types_for_column_types(allowed_column_types)?;
         Ok(())
     }
