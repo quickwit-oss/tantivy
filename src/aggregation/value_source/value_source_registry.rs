@@ -6,7 +6,6 @@ use std::sync::Arc;
 use columnar::ColumnType;
 
 use super::ValueSource;
-use crate::aggregation::agg_req::Aggregations;
 use crate::SegmentReader;
 
 /// Creates a value source for each segment.
@@ -66,16 +65,6 @@ impl ValueSourceRegistry {
     #[inline]
     pub fn get(&self, name: &str) -> Option<&Arc<dyn ValueSourceProvider>> {
         self.providers.get(name)
-    }
-
-    /// Validates that `aggs` is compatible with the registered value sources without a
-    /// [`SegmentReader`].
-    ///
-    /// Runs all segment-independent checks (column-type compatibility, physical-only
-    /// aggregations, and unsupported options on computed sources). Segment-dependent checks are
-    /// still enforced during execution.
-    pub fn validate_aggregations(&self, aggs: &Aggregations) -> crate::Result<()> {
-        crate::aggregation::agg_data::value_source_validation::validate_aggregations(aggs, self)
     }
 }
 
