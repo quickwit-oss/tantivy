@@ -75,7 +75,7 @@ impl ValueSourceRegistry {
     /// aggregations, and unsupported options on computed sources). Segment-dependent checks are
     /// still enforced during execution.
     pub fn validate_aggregations(&self, aggs: &Aggregations) -> crate::Result<()> {
-        crate::aggregation::agg_data::validate_aggregations(aggs, self)
+        crate::aggregation::agg_data::validate_aggregations_for_value_source_registry(aggs, self)
     }
 }
 

@@ -1122,7 +1122,7 @@ fn for_each_matching_term_ord(
     Ok(())
 }
 
-pub(crate) fn validate_aggregations(
+pub(crate) fn validate_aggregations_for_value_source_registry(
     aggs: &Aggregations,
     value_sources: &ValueSourceRegistry,
 ) -> crate::Result<()> {
