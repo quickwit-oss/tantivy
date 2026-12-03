@@ -1116,7 +1116,12 @@ fn for_each_matching_term_ord(
 pub(crate) mod value_source_validation {
     use super::*;
 
-    pub(crate) fn validate_aggregations(
+    /// Validates that `aggs` is compatible with `value_sources` without a [`SegmentReader`].
+    ///
+    /// Runs all segment-independent checks (column-type compatibility, physical-only
+    /// aggregations, and unsupported options on computed sources). Segment-dependent checks are
+    /// still enforced during execution.
+    pub fn validate_aggregations(
         aggs: &Aggregations,
         value_sources: &ValueSourceRegistry,
     ) -> crate::Result<()> {
@@ -1484,32 +1489,32 @@ mod tests {
             "mt": { "multi_terms": { "terms": [{ "field": "computed" }, { "field": "other" }] } }
         }))
         .unwrap();
-        assert!(registry.validate_aggregations(&multi_terms).is_err());
+        assert!(value_source_validation::validate_aggregations(&multi_terms, &registry).is_err());
 
         let composite: Aggregations = serde_json::from_value(json!({
             "comp": { "composite": { "size": 10, "sources": [{ "s": { "terms": { "field": "computed" } } }] } }
         }))
         .unwrap();
-        assert!(registry.validate_aggregations(&composite).is_err());
+        assert!(value_source_validation::validate_aggregations(&composite, &registry).is_err());
 
         let top_hits: Aggregations = serde_json::from_value(json!({
             "th": { "top_hits": { "size": 1, "sort": [{ "computed": "desc" }] } }
         }))
         .unwrap();
-        assert!(registry.validate_aggregations(&top_hits).is_err());
+        assert!(value_source_validation::validate_aggregations(&top_hits, &registry).is_err());
 
         let terms_min_zero: Aggregations = serde_json::from_value(json!({
             "t": { "terms": { "field": "computed", "min_doc_count": 0 } }
         }))
         .unwrap();
-        assert!(registry.validate_aggregations(&terms_min_zero).is_err());
+        assert!(value_source_validation::validate_aggregations(&terms_min_zero, &registry).is_err());
 
         // Plain physical fields pass when not shadowed by the registry.
         let physical_multi: Aggregations = serde_json::from_value(json!({
             "mt": { "multi_terms": { "terms": [{ "field": "a" }, { "field": "b" }] } }
         }))
         .unwrap();
-        assert!(registry.validate_aggregations(&physical_multi).is_ok());
+        assert!(value_source_validation::validate_aggregations(&physical_multi, &registry).is_ok());
     }
 
     #[cfg(feature = "jitexpr")]
@@ -1545,7 +1550,7 @@ mod tests {
             "t_poly_missing": { "terms": { "field": "poly", "missing": 0 } }
         }))
         .unwrap();
-        registry.validate_aggregations(&valid).unwrap();
+        value_source_validation::validate_aggregations(&valid, &registry).unwrap();
 
         // Invalid: boolean expression in numeric metric or nested sub-aggregation.
         let invalid_avg: Aggregations = serde_json::from_value(json!({
@@ -1555,20 +1560,20 @@ mod tests {
             }
         }))
         .unwrap();
-        assert!(registry.validate_aggregations(&invalid_avg).is_err());
+        assert!(value_source_validation::validate_aggregations(&invalid_avg, &registry).is_err());
 
         let invalid_histo: Aggregations = serde_json::from_value(json!({
             "bad": { "histogram": { "field": "flag", "interval": 10.0 } }
         }))
         .unwrap();
-        assert!(registry.validate_aggregations(&invalid_histo).is_err());
+        assert!(value_source_validation::validate_aggregations(&invalid_histo, &registry).is_err());
 
         // Invalid: date_histogram cannot be backed by jitexpr (no DateTime type).
         let invalid_date_histo: Aggregations = serde_json::from_value(json!({
             "bad": { "date_histogram": { "field": "num", "fixed_interval": "1m" } }
         }))
         .unwrap();
-        assert!(registry.validate_aggregations(&invalid_date_histo).is_err());
+        assert!(value_source_validation::validate_aggregations(&invalid_date_histo, &registry).is_err());
 
         // Invalid: string-only computed terms with include, missing, or _key order.
         for bad_terms in [
@@ -1587,7 +1592,7 @@ mod tests {
         ] {
             let aggs: Aggregations = serde_json::from_value(bad_terms).unwrap();
             assert!(
-                registry.validate_aggregations(&aggs).is_err(),
+                value_source_validation::validate_aggregations(&aggs, &registry).is_err(),
                 "expected error for {aggs:?}"
             );
         }
@@ -1599,7 +1604,7 @@ mod tests {
             json!({ "t": { "terms": { "field": "poly", "include": "A.*", "min_doc_count": 0 } } }),
         ] {
             let aggs: Aggregations = serde_json::from_value(ok_case).unwrap();
-            registry.validate_aggregations(&aggs).unwrap();
+            value_source_validation::validate_aggregations(&aggs, &registry).unwrap();
         }
 
         // Parity check against actual segment execution on a segment where `duration` is i64,
@@ -1650,7 +1655,7 @@ mod tests {
         ] {
             let aggs: Aggregations = serde_json::from_value(case).unwrap();
             assert_eq!(
-                registry.validate_aggregations(&aggs).is_ok(),
+                value_source_validation::validate_aggregations(&aggs, &registry).is_ok(),
                 should_succeed,
                 "validate_aggregations mismatch for {aggs:?}"
             );
