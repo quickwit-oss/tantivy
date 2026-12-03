@@ -72,17 +72,12 @@ impl ValueSourceRegistry {
         self.providers.get(name)
     }
 
-    /// Validates that `aggs` is compatible with the computed sources registered in `self`,
-    /// without requiring a [`SegmentReader`].
+    /// Validates that `aggs` is compatible with the registered value sources without a
+    /// [`SegmentReader`].
     ///
-    /// Runs the segment-independent checks that aggregation execution performs per segment
-    /// (type compatibility via [`ValueSourceProvider::validate`], physical-only aggregation
-    /// restrictions such as `multi_terms` / `composite` / `top_hits`, and unsupported `terms` /
-    /// `cardinality` options on computed sources).
-    ///
-    /// Checks that depend on segment-specific column types (such as polymorphic expressions whose
-    /// type varies across segments, or wildcard `top_hits` `doc_value_fields` expanded against a
-    /// segment's columnar reader) are still enforced per segment during execution.
+    /// Runs all segment-independent checks (column-type compatibility, physical-only
+    /// aggregations, and unsupported options on computed sources). Segment-dependent checks are
+    /// still enforced during execution.
     pub fn validate_aggregations(&self, aggs: &Aggregations) -> crate::Result<()> {
         crate::aggregation::agg_data::validate_aggregations(aggs, self)
     }
