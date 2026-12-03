@@ -24,6 +24,19 @@ pub trait ValueSourceProvider: Send + Sync + 'static {
         allowed_column_types: Option<&[ColumnType]>,
     ) -> crate::Result<Option<Box<dyn ValueSource>>>;
 
+    /// Validates whether this provider can produce at least one of `allowed_column_types`
+    /// independently of any segment.
+    ///
+    /// Providers that perform segment-independent type checks in [`Self::for_segment`] should
+    /// override this so callers can validate aggregation requests before executing them on
+    /// segments.
+    fn validate_for_column_types(
+        &self,
+        _allowed_column_types: Option<&[ColumnType]>,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+
     /// Fast fields read by this value source, if any.
     fn fast_field_names(&self) -> &[String] {
         &[]

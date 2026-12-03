@@ -76,16 +76,12 @@ impl JitExprValueSourceProvider {
         &self.expression
     }
 
-    /// Binds the expression to the columns of the segment and compiles it.
-    ///
-    /// Same contract as `ValueSourceProvider::for_segment`, but returns the concrete source.
-    pub(crate) fn open_segment(
+    /// Segment-independent type check shared by [`Self::open_segment`] and
+    /// [`ValueSourceProvider::validate_for_column_types`].
+    fn infer_types_for_column_types(
         &self,
-        reader: &SegmentReader,
         allowed_column_types: Option<&[ColumnType]>,
-    ) -> crate::Result<JitExprSegmentSource> {
-        // The checks below only depend on the expression and on the aggregation, so they fail on
-        // all of the segments alike.
+    ) -> crate::Result<HashMap<&str, InferredTypeSet>> {
         let target_types: InferredTypeSet = target_type_set(allowed_column_types);
         if target_types == InferredTypeSet::NONE {
             return Err(TantivyError::InvalidArgument(format!(
@@ -94,14 +90,24 @@ impl JitExprValueSourceProvider {
                 self.expression
             )));
         }
-        let inferred_types: HashMap<&str, InferredTypeSet> =
-            infer_types_with_target(&self.expression, target_types).map_err(|type_error| {
-                TantivyError::InvalidArgument(format!(
-                    "the jitexpr field `{}` cannot produce any of the types accepted by the \
-                     aggregation {target_types}: {type_error}",
-                    self.expression
-                ))
-            })?;
+        infer_types_with_target(&self.expression, target_types).map_err(|type_error| {
+            TantivyError::InvalidArgument(format!(
+                "the jitexpr field `{}` cannot produce any of the types accepted by the \
+                 aggregation {target_types}: {type_error}",
+                self.expression
+            ))
+        })
+    }
+
+    /// Binds the expression to the columns of the segment and compiles it.
+    ///
+    /// Same contract as `ValueSourceProvider::for_segment`, but returns the concrete source.
+    pub(crate) fn open_segment(
+        &self,
+        reader: &SegmentReader,
+        allowed_column_types: Option<&[ColumnType]>,
+    ) -> crate::Result<JitExprSegmentSource> {
+        let inferred_types = self.infer_types_for_column_types(allowed_column_types)?;
 
         let mut variable_types: HashMap<&str, VarType> =
             HashMap::with_capacity(inferred_types.len());
@@ -209,6 +215,14 @@ impl ValueSourceProvider for JitExprValueSourceProvider {
             JitExprSegmentSource::Variable(value_source) => Box::new(value_source),
         };
         Ok(Some(source))
+    }
+
+    fn validate_for_column_types(
+        &self,
+        allowed_column_types: Option<&[ColumnType]>,
+    ) -> crate::Result<()> {
+        self.infer_types_for_column_types(allowed_column_types)?;
+        Ok(())
     }
 
     fn fast_field_names(&self) -> &[String] {

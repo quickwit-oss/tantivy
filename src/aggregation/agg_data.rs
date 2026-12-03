@@ -15,9 +15,10 @@ use crate::aggregation::bucket::{
     build_segment_filter_collector, build_segment_histogram_collector,
     build_segment_multi_terms_collector, build_segment_range_collector, CompositeAggReqData,
     CompositeAggregation, CompositeSourceAccessors, FilterAggReqData, HistogramAggReqData,
-    IncludeExcludeParam, MissingTermAggReqData, MultiTermsAggReqData, MultiTermsAggregation,
-    MultiTermsFieldAccessor, MultiTermsMissingAccessor, OrderTarget, RangeAggReqData,
-    TermMissingAgg, TermsAggReqData, TermsAggregation, TermsAggregationInternal,
+    HistogramAggregation, IncludeExcludeParam, MissingTermAggReqData, MultiTermsAggReqData,
+    MultiTermsAggregation, MultiTermsFieldAccessor, MultiTermsMissingAccessor, OrderTarget,
+    RangeAggReqData, RangeAggregation, TermMissingAgg, TermsAggReqData, TermsAggregation,
+    TermsAggregationInternal,
 };
 use crate::aggregation::metric::{
     build_segment_stats_collector, AverageAggregation, CardinalityAggReqData,
@@ -30,7 +31,7 @@ use crate::aggregation::segment_agg_result::{
 };
 use crate::aggregation::{
     f64_to_fastfield_u64, AggContextParams, ColumnBlockAccessor, Key, ValueSource,
-    ValueSourceRegistry,
+    ValueSourceProvider, ValueSourceRegistry,
 };
 use crate::{SegmentOrdinal, SegmentReader};
 
@@ -316,6 +317,160 @@ fn require_physical_column(
     })
 }
 
+const COUNT_ALLOWED_COLUMN_TYPES: &[ColumnType] = &[
+    ColumnType::I64,
+    ColumnType::U64,
+    ColumnType::F64,
+    ColumnType::Str,
+    ColumnType::DateTime,
+    ColumnType::Bool,
+    ColumnType::IpAddr,
+];
+
+const NON_STR_COLUMN_TYPES: &[ColumnType] = &[
+    ColumnType::I64,
+    ColumnType::U64,
+    ColumnType::F64,
+    ColumnType::DateTime,
+    ColumnType::Bool,
+    ColumnType::IpAddr,
+];
+
+/// Returns `true` when `provider` can only ever produce `ColumnType::Str`.
+fn is_definitely_str_source(provider: &dyn ValueSourceProvider) -> bool {
+    provider
+        .validate_for_column_types(Some(&[ColumnType::Str]))
+        .is_ok()
+        && provider
+            .validate_for_column_types(Some(NON_STR_COLUMN_TYPES))
+            .is_err()
+}
+
+/// Validates that `aggs` is compatible with the computed sources registered in `value_sources`,
+/// without requiring a [`SegmentReader`].
+///
+/// This runs the same segment-independent checks that aggregation execution performs per segment
+/// (type compatibility via [`ValueSourceProvider::validate_for_column_types`], physical-only
+/// aggregation restrictions such as `multi_terms` / `composite` / `top_hits`, and unsupported
+/// `terms` options on computed sources). Calling it upfront lets distributed coordinators and
+/// batching layers reject incompatible requests before dispatching to leaf segments or when zero
+/// segments match.
+pub fn validate_aggregations_for_value_sources(
+    aggs: &Aggregations,
+    value_sources: &ValueSourceRegistry,
+) -> crate::Result<()> {
+    if value_sources.is_empty() {
+        return Ok(());
+    }
+    for req in aggs.values() {
+        validate_aggregation_for_value_sources(req, value_sources)?;
+    }
+    Ok(())
+}
+
+fn validate_aggregation_for_value_sources(
+    req: &Aggregation,
+    value_sources: &ValueSourceRegistry,
+) -> crate::Result<()> {
+    use AggregationVariants::*;
+
+    match &req.agg {
+        Range(RangeAggregation { field, .. })
+        | Histogram(HistogramAggregation { field, .. })
+        | Average(AverageAggregation { field, .. })
+        | Max(MaxAggregation { field, .. })
+        | Min(MinAggregation { field, .. })
+        | Stats(StatsAggregation { field, .. })
+        | ExtendedStats(ExtendedStatsAggregation { field, .. })
+        | Sum(SumAggregation { field, .. }) => {
+            if let Some(provider) = value_sources.get(field) {
+                provider.validate_for_column_types(Some(get_numeric_or_date_column_types()))?;
+            }
+        }
+        Percentiles(percentiles_req) => {
+            if let Some(provider) = value_sources.get(percentiles_req.field_name()) {
+                provider.validate_for_column_types(Some(get_numeric_or_date_column_types()))?;
+            }
+        }
+        Count(CountAggregation { field, .. }) => {
+            if let Some(provider) = value_sources.get(field) {
+                provider.validate_for_column_types(Some(COUNT_ALLOWED_COLUMN_TYPES))?;
+            }
+        }
+        DateHistogram(date_req) => {
+            if let Some(provider) = value_sources.get(&date_req.field) {
+                provider.validate_for_column_types(Some(&[ColumnType::DateTime]))?;
+            }
+        }
+        Terms(terms_req) => {
+            let field_name = &terms_req.field;
+            if let Some(provider) = value_sources.get(field_name) {
+                provider.validate_for_column_types(None)?;
+                let req_internal = TermsAggregationInternal::from_req(terms_req);
+                if req_internal.min_doc_count == 0 {
+                    return Err(crate::TantivyError::InvalidArgument(format!(
+                        "terms aggregation with `min_doc_count: 0` is not supported on the \
+                         computed value source `{field_name}`"
+                    )));
+                }
+                if is_definitely_str_source(provider.as_ref()) {
+                    if terms_req.include.is_some() || terms_req.exclude.is_some() {
+                        return Err(crate::TantivyError::InvalidArgument(format!(
+                            "terms aggregation with `include` / `exclude` requires a physical \
+                             text field, but `{field_name}` is a computed value source"
+                        )));
+                    }
+                    if terms_req.missing.is_some() {
+                        return Err(crate::TantivyError::InvalidArgument(format!(
+                            "`missing` is not supported for the computed text value source \
+                             `{field_name}`"
+                        )));
+                    }
+                    if req_internal.order.target == OrderTarget::Key {
+                        return Err(crate::TantivyError::InvalidArgument(format!(
+                            "terms aggregation ordered by `_key` is not supported on the computed \
+                             value source `{field_name}`"
+                        )));
+                    }
+                }
+            }
+        }
+        Cardinality(card_req) => {
+            let field_name = &card_req.field;
+            if let Some(provider) = value_sources.get(field_name) {
+                provider.validate_for_column_types(None)?;
+                if card_req.missing.is_some() && is_definitely_str_source(provider.as_ref()) {
+                    return Err(crate::TantivyError::InvalidArgument(format!(
+                        "`missing` is not supported for the computed text value source \
+                         `{field_name}`"
+                    )));
+                }
+            }
+        }
+        TopHits(top_hits_req) => {
+            for field in top_hits_req.field_names() {
+                reject_registered_source(value_sources, field, "top_hits")?;
+            }
+        }
+        Composite(composite_req) => {
+            for source in &composite_req.sources {
+                reject_registered_source(value_sources, source.field(), "composite")?;
+            }
+        }
+        MultiTerms(multi_terms_req) => {
+            for field_def in &multi_terms_req.terms {
+                reject_registered_source(value_sources, &field_def.field, "multi_terms")?;
+            }
+        }
+        Filter(_) => {}
+    }
+
+    for child in req.sub_aggregation.values() {
+        validate_aggregation_for_value_sources(child, value_sources)?;
+    }
+    Ok(())
+}
+
 /// Returns an error if a field name maps to a registered value source.
 ///
 /// This is useful for aggregations that require a regular physical column.
@@ -418,17 +573,7 @@ fn build_nodes(
         | Sum(SumAggregation { field, missing, .. })
         | Count(CountAggregation { field, missing, .. }) => {
             let allowed_column_types = if matches!(&req.agg, Count(_)) {
-                Some(
-                    &[
-                        ColumnType::I64,
-                        ColumnType::U64,
-                        ColumnType::F64,
-                        ColumnType::Str,
-                        ColumnType::DateTime,
-                        ColumnType::Bool,
-                        ColumnType::IpAddr,
-                    ][..],
-                )
+                Some(COUNT_ALLOWED_COLUMN_TYPES)
             } else {
                 Some(get_numeric_or_date_column_types())
             };
@@ -1321,5 +1466,113 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_validate_aggregations_for_value_sources_rejects_physical_only_aggs() {
+        use crate::aggregation::value_source::tests::ConstantProvider;
+
+        let mut registry = ValueSourceRegistry::default();
+        registry.register("computed", Arc::new(ConstantProvider(1)));
+
+        let multi_terms: Aggregations = serde_json::from_value(json!({
+            "mt": { "multi_terms": { "terms": [{ "field": "computed" }, { "field": "other" }] } }
+        }))
+        .unwrap();
+        assert!(validate_aggregations_for_value_sources(&multi_terms, &registry).is_err());
+
+        let composite: Aggregations = serde_json::from_value(json!({
+            "comp": { "composite": { "size": 10, "sources": [{ "s": { "terms": { "field": "computed" } } }] } }
+        }))
+        .unwrap();
+        assert!(validate_aggregations_for_value_sources(&composite, &registry).is_err());
+
+        let top_hits: Aggregations = serde_json::from_value(json!({
+            "th": { "top_hits": { "size": 1, "sort": [{ "computed": "desc" }] } }
+        }))
+        .unwrap();
+        assert!(validate_aggregations_for_value_sources(&top_hits, &registry).is_err());
+
+        let terms_min_zero: Aggregations = serde_json::from_value(json!({
+            "t": { "terms": { "field": "computed", "min_doc_count": 0 } }
+        }))
+        .unwrap();
+        assert!(validate_aggregations_for_value_sources(&terms_min_zero, &registry).is_err());
+
+        // Plain physical fields pass when not shadowed by the registry.
+        let physical_multi: Aggregations = serde_json::from_value(json!({
+            "mt": { "multi_terms": { "terms": [{ "field": "a" }, { "field": "b" }] } }
+        }))
+        .unwrap();
+        assert!(validate_aggregations_for_value_sources(&physical_multi, &registry).is_ok());
+    }
+
+    #[cfg(feature = "jitexpr")]
+    #[test]
+    fn test_validate_aggregations_for_jitexpr_value_sources() {
+        use crate::aggregation::JitExprValueSourceProvider;
+
+        let mut registry = ValueSourceRegistry::default();
+        let register = |reg: &mut ValueSourceRegistry, name: &str, expr: &str| {
+            let parsed = jitexpr::ast::deserialize(expr).unwrap();
+            reg.register(
+                name,
+                Arc::new(JitExprValueSourceProvider::new(parsed).unwrap()),
+            );
+        };
+        register(&mut registry, "num", "(MULTIPLY duration 2i64)");
+        register(&mut registry, "flag", r#"(EQ service "api")"#);
+        register(&mut registry, "upper_svc", "(UPPER service)");
+        register(&mut registry, "poly", "any_field");
+
+        // Valid: numeric expression in avg / histogram / range, string & bool in terms / count.
+        let valid: Aggregations = serde_json::from_value(json!({
+            "t_str": {
+                "terms": { "field": "upper_svc" },
+                "aggs": {
+                    "avg_num": { "avg": { "field": "num" } },
+                    "histo_num": { "histogram": { "field": "num", "interval": 10.0 } },
+                    "card_flag": { "cardinality": { "field": "flag" } },
+                    "cnt_flag": { "value_count": { "field": "flag" } }
+                }
+            },
+            "t_flag": { "terms": { "field": "flag" } },
+            "t_poly_missing": { "terms": { "field": "poly", "missing": 0 } }
+        }))
+        .unwrap();
+        validate_aggregations_for_value_sources(&valid, &registry).unwrap();
+
+        // Invalid: boolean expression in numeric metric or nested sub-aggregation.
+        let invalid_avg: Aggregations = serde_json::from_value(json!({
+            "outer": {
+                "terms": { "field": "upper_svc" },
+                "aggs": { "bad": { "avg": { "field": "flag" } } }
+            }
+        }))
+        .unwrap();
+        assert!(validate_aggregations_for_value_sources(&invalid_avg, &registry).is_err());
+
+        let invalid_histo: Aggregations = serde_json::from_value(json!({
+            "bad": { "histogram": { "field": "flag", "interval": 10.0 } }
+        }))
+        .unwrap();
+        assert!(validate_aggregations_for_value_sources(&invalid_histo, &registry).is_err());
+
+        // Invalid: date_histogram cannot be backed by jitexpr (no DateTime type).
+        let invalid_date_histo: Aggregations = serde_json::from_value(json!({
+            "bad": { "date_histogram": { "field": "num", "fixed_interval": "1m" } }
+        }))
+        .unwrap();
+        assert!(validate_aggregations_for_value_sources(&invalid_date_histo, &registry).is_err());
+
+        // Invalid: string-only computed terms with include, missing, or _key order.
+        for bad_terms in [
+            json!({ "t": { "terms": { "field": "upper_svc", "include": "A.*" } } }),
+            json!({ "t": { "terms": { "field": "upper_svc", "missing": "none" } } }),
+            json!({ "t": { "terms": { "field": "upper_svc", "order": { "_key": "asc" } } } }),
+        ] {
+            let aggs: Aggregations = serde_json::from_value(bad_terms).unwrap();
+            assert!(validate_aggregations_for_value_sources(&aggs, &registry).is_err());
+        }
     }
 }

@@ -160,6 +160,7 @@ mod agg_tests;
 
 use core::fmt;
 
+pub use agg_data::validate_aggregations_for_value_sources;
 pub use agg_limits::AggregationLimitsGuard;
 pub use collector::{
     AggregationCollector, AggregationSegmentCollector, DistributedAggregationCollector,
