@@ -23,8 +23,9 @@ use crate::aggregation::bucket::{
 use crate::aggregation::metric::{
     build_segment_stats_collector, AverageAggregation, CardinalityAggReqData,
     CardinalityAggregationReq, CountAggregation, ExtendedStatsAggregation, MaxAggregation,
-    MetricAggReqData, MinAggregation, SegmentExtendedStatsCollector, SegmentPercentilesCollector,
-    StatsAggregation, StatsType, SumAggregation, TopHitsAggReqData, TopHitsSegmentCollector,
+    MetricAggReqData, MinAggregation, PercentilesAggregationReq, SegmentExtendedStatsCollector,
+    SegmentPercentilesCollector, StatsAggregation, StatsType, SumAggregation, TopHitsAggReqData,
+    TopHitsSegmentCollector,
 };
 use crate::aggregation::segment_agg_result::{
     GenericSegmentAggregationResultsCollector, SegmentAggregationCollector,
@@ -1148,29 +1149,15 @@ fn validate_aggregation_for_value_sources(
         | Min(MinAggregation { field, .. })
         | Stats(StatsAggregation { field, .. })
         | ExtendedStats(ExtendedStatsAggregation { field, .. })
-        | Sum(SumAggregation { field, .. }) => {
-            validate_provider_types(
-                value_sources,
-                field,
-                Some(get_numeric_or_date_column_types()),
-            )?;
-        }
-        Percentiles(req) => {
-            validate_provider_types(
-                value_sources,
-                req.field_name(),
-                Some(get_numeric_or_date_column_types()),
-            )?;
+        | Sum(SumAggregation { field, .. })
+        | Percentiles(PercentilesAggregationReq { field, .. }) => {
+            validate_provider_types(value_sources, field, get_numeric_or_date_column_types())?;
         }
         Count(CountAggregation { field, .. }) => {
-            validate_provider_types(value_sources, field, Some(NON_BYTES_COLUMN_TYPES))?;
+            validate_provider_types(value_sources, field, NON_BYTES_COLUMN_TYPES)?;
         }
         DateHistogram(date_req) => {
-            validate_provider_types(
-                value_sources,
-                &date_req.field,
-                Some(&[ColumnType::DateTime]),
-            )?;
+            validate_provider_types(value_sources, &date_req.field, &[ColumnType::DateTime])?;
         }
         Terms(terms_req) => {
             if let Some(provider) = value_sources.get(&terms_req.field) {
@@ -1216,10 +1203,10 @@ fn validate_aggregation_for_value_sources(
 fn validate_provider_types(
     value_sources: &ValueSourceRegistry,
     field: &str,
-    allowed_column_types: Option<&[ColumnType]>,
+    allowed_column_types: &[ColumnType],
 ) -> crate::Result<()> {
     if let Some(provider) = value_sources.get(field) {
-        provider.validate(allowed_column_types)?;
+        provider.validate(Some(allowed_column_types))?;
     }
     Ok(())
 }
@@ -1255,12 +1242,12 @@ fn validate_computed_terms_for_provider(
     req: &TermsAggregation,
     provider: &dyn ValueSourceProvider,
 ) -> crate::Result<()> {
-    let has_str_filter = req.include.is_some() || req.exclude.is_some();
-    let req_internal = TermsAggregationInternal::from_req(req);
-    if has_str_filter {
-        let is_definitely_str = provider.validate(Some(&[ColumnType::Str])).is_ok()
-            && provider.validate(Some(NON_STR_COLUMN_TYPES)).is_err();
-        if is_definitely_str {
+    let is_definitely_str = || {
+        provider.validate(Some(&[ColumnType::Str])).is_ok()
+            && provider.validate(Some(NON_STR_COLUMN_TYPES)).is_err()
+    };
+    if req.include.is_some() || req.exclude.is_some() {
+        if is_definitely_str() {
             return Err(crate::TantivyError::InvalidArgument(format!(
                 "terms aggregation with `include` / `exclude` requires a physical text field, but \
                  `{field_name}` is a computed value source"
@@ -1271,10 +1258,9 @@ fn validate_computed_terms_for_provider(
         // sources.
         return Ok(());
     }
-    let is_definitely_str = req_internal.order.target == OrderTarget::Key
-        && provider.validate(Some(&[ColumnType::Str])).is_ok()
-        && provider.validate(Some(NON_STR_COLUMN_TYPES)).is_err();
-    validate_computed_terms_options(field_name, &req_internal, is_definitely_str)
+    let req_internal = TermsAggregationInternal::from_req(req);
+    let is_str = req_internal.order.target == OrderTarget::Key && is_definitely_str();
+    validate_computed_terms_options(field_name, &req_internal, is_str)
 }
 
 /// Validates `_key` ordering and `min_doc_count: 0` on a computed `terms` aggregation.
