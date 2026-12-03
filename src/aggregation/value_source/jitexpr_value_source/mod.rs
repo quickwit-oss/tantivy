@@ -76,29 +76,6 @@ impl JitExprValueSourceProvider {
         &self.expression
     }
 
-    /// Segment-independent type check shared by [`Self::open_segment`] and
-    /// [`ValueSourceProvider::validate`].
-    fn infer_types_for_column_types(
-        &self,
-        allowed_column_types: Option<&[ColumnType]>,
-    ) -> crate::Result<HashMap<&str, InferredTypeSet>> {
-        let target_types: InferredTypeSet = target_type_set(allowed_column_types);
-        if target_types == InferredTypeSet::NONE {
-            return Err(TantivyError::InvalidArgument(format!(
-                "the jitexpr field `{}` cannot produce any of the column types accepted by the \
-                 aggregation: {allowed_column_types:?}",
-                self.expression
-            )));
-        }
-        infer_types_with_target(&self.expression, target_types).map_err(|type_error| {
-            TantivyError::InvalidArgument(format!(
-                "the jitexpr field `{}` cannot produce any of the types accepted by the \
-                 aggregation {target_types}: {type_error}",
-                self.expression
-            ))
-        })
-    }
-
     /// Binds the expression to the columns of the segment and compiles it.
     ///
     /// Same contract as `ValueSourceProvider::for_segment`, but returns the concrete source.
@@ -185,6 +162,29 @@ impl JitExprValueSourceProvider {
             column_type,
             inputs,
         )))
+    }
+
+    /// Segment-independent type check shared by [`Self::open_segment`] and
+    /// [`ValueSourceProvider::validate`].
+    fn infer_types_for_column_types(
+        &self,
+        allowed_column_types: Option<&[ColumnType]>,
+    ) -> crate::Result<HashMap<&str, InferredTypeSet>> {
+        let target_types: InferredTypeSet = target_type_set(allowed_column_types);
+        if target_types == InferredTypeSet::NONE {
+            return Err(TantivyError::InvalidArgument(format!(
+                "the jitexpr field `{}` cannot produce any of the column types accepted by the \
+                 aggregation: {allowed_column_types:?}",
+                self.expression
+            )));
+        }
+        infer_types_with_target(&self.expression, target_types).map_err(|type_error| {
+            TantivyError::InvalidArgument(format!(
+                "the jitexpr field `{}` cannot produce any of the types accepted by the \
+                 aggregation {target_types}: {type_error}",
+                self.expression
+            ))
+        })
     }
 }
 
