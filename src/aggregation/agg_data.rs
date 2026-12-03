@@ -346,6 +346,60 @@ fn is_definitely_str_source(provider: &dyn ValueSourceProvider) -> bool {
             .is_err()
 }
 
+fn validate_provider_types(
+    value_sources: &ValueSourceRegistry,
+    field: &str,
+    allowed_column_types: Option<&[ColumnType]>,
+) -> crate::Result<()> {
+    if let Some(provider) = value_sources.get(field) {
+        provider.validate_for_column_types(allowed_column_types)?;
+    }
+    Ok(())
+}
+
+/// Validates options on a `terms` aggregation backed by a computed value source.
+///
+/// Shared between segment-free upfront validation (`is_str = is_definitely_str_source(...)`) and
+/// per-segment node construction (`is_str = accessor.column_type() == ColumnType::Str`).
+fn validate_computed_terms_options(
+    field_name: &str,
+    req: &TermsAggregation,
+    req_internal: &TermsAggregationInternal,
+    is_str: bool,
+) -> crate::Result<()> {
+    // `min_doc_count: 0` requires listing all of the possible values.
+    if req_internal.min_doc_count == 0 {
+        return Err(crate::TantivyError::InvalidArgument(format!(
+            "terms aggregation with `min_doc_count: 0` is not supported on the computed value \
+             source `{field_name}`"
+        )));
+    }
+    if is_str {
+        // Filters are resolved by searching the sstable dictionary.
+        if req.include.is_some() || req.exclude.is_some() {
+            return Err(crate::TantivyError::InvalidArgument(format!(
+                "terms aggregation with `include` / `exclude` requires a physical text field, but \
+                 `{field_name}` is a computed value source"
+            )));
+        }
+        if req.missing.is_some() {
+            return Err(crate::TantivyError::InvalidArgument(format!(
+                "`missing` is not supported for the computed text value source `{field_name}`"
+            )));
+        }
+        // `_key` ordering orders the term ords. The term ords of a computed text source are
+        // assigned in first-seen order, not sorted with the terms. Numeric and bool values use
+        // the monotonic `u64` mapping, which is sorted with the values.
+        if req_internal.order.target == OrderTarget::Key {
+            return Err(crate::TantivyError::InvalidArgument(format!(
+                "terms aggregation ordered by `_key` is not supported on the computed value \
+                 source `{field_name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validates that `aggs` is compatible with the computed sources registered in `value_sources`,
 /// without requiring a [`SegmentReader`].
 ///
@@ -383,66 +437,48 @@ fn validate_aggregation_for_value_sources(
         | Stats(StatsAggregation { field, .. })
         | ExtendedStats(ExtendedStatsAggregation { field, .. })
         | Sum(SumAggregation { field, .. }) => {
-            if let Some(provider) = value_sources.get(field) {
-                provider.validate_for_column_types(Some(get_numeric_or_date_column_types()))?;
-            }
+            validate_provider_types(
+                value_sources,
+                field,
+                Some(get_numeric_or_date_column_types()),
+            )?;
         }
-        Percentiles(percentiles_req) => {
-            if let Some(provider) = value_sources.get(percentiles_req.field_name()) {
-                provider.validate_for_column_types(Some(get_numeric_or_date_column_types()))?;
-            }
+        Percentiles(req) => {
+            validate_provider_types(
+                value_sources,
+                req.field_name(),
+                Some(get_numeric_or_date_column_types()),
+            )?;
         }
         Count(CountAggregation { field, .. }) => {
-            if let Some(provider) = value_sources.get(field) {
-                provider.validate_for_column_types(Some(COUNT_ALLOWED_COLUMN_TYPES))?;
-            }
+            validate_provider_types(value_sources, field, Some(COUNT_ALLOWED_COLUMN_TYPES))?;
         }
         DateHistogram(date_req) => {
-            if let Some(provider) = value_sources.get(&date_req.field) {
-                provider.validate_for_column_types(Some(&[ColumnType::DateTime]))?;
-            }
+            validate_provider_types(
+                value_sources,
+                &date_req.field,
+                Some(&[ColumnType::DateTime]),
+            )?;
         }
         Terms(terms_req) => {
-            let field_name = &terms_req.field;
-            if let Some(provider) = value_sources.get(field_name) {
+            if let Some(provider) = value_sources.get(&terms_req.field) {
                 provider.validate_for_column_types(None)?;
                 let req_internal = TermsAggregationInternal::from_req(terms_req);
-                if req_internal.min_doc_count == 0 {
-                    return Err(crate::TantivyError::InvalidArgument(format!(
-                        "terms aggregation with `min_doc_count: 0` is not supported on the \
-                         computed value source `{field_name}`"
-                    )));
-                }
-                if is_definitely_str_source(provider.as_ref()) {
-                    if terms_req.include.is_some() || terms_req.exclude.is_some() {
-                        return Err(crate::TantivyError::InvalidArgument(format!(
-                            "terms aggregation with `include` / `exclude` requires a physical \
-                             text field, but `{field_name}` is a computed value source"
-                        )));
-                    }
-                    if terms_req.missing.is_some() {
-                        return Err(crate::TantivyError::InvalidArgument(format!(
-                            "`missing` is not supported for the computed text value source \
-                             `{field_name}`"
-                        )));
-                    }
-                    if req_internal.order.target == OrderTarget::Key {
-                        return Err(crate::TantivyError::InvalidArgument(format!(
-                            "terms aggregation ordered by `_key` is not supported on the computed \
-                             value source `{field_name}`"
-                        )));
-                    }
-                }
+                validate_computed_terms_options(
+                    &terms_req.field,
+                    terms_req,
+                    &req_internal,
+                    is_definitely_str_source(provider.as_ref()),
+                )?;
             }
         }
         Cardinality(card_req) => {
-            let field_name = &card_req.field;
-            if let Some(provider) = value_sources.get(field_name) {
+            if let Some(provider) = value_sources.get(&card_req.field) {
                 provider.validate_for_column_types(None)?;
                 if card_req.missing.is_some() && is_definitely_str_source(provider.as_ref()) {
                     return Err(crate::TantivyError::InvalidArgument(format!(
-                        "`missing` is not supported for the computed text value source \
-                         `{field_name}`"
+                        "`missing` is not supported for the computed text value source `{}`",
+                        card_req.field
                     )));
                 }
             }
@@ -1137,12 +1173,16 @@ fn build_terms_or_cardinality_nodes(
         let children = build_children(sub_aggs, reader, segment_ordinal, context)?;
         let node_data = match req {
             TermsOrCardinalityRequest::Terms(ref req) => {
+                let req_internal = TermsAggregationInternal::from_req(req);
                 let mut allowed_term_ids = None;
                 if req.include.is_some() || req.exclude.is_some() {
                     if column_type != ColumnType::Str {
                         // Skip non-string columns entirely when filtering is requested.
                         // When excluding, the behavior could be to include non-string values
                         continue;
+                    }
+                    if accessor.as_physical_column().is_none() {
+                        validate_computed_terms_options(field_name, req, &req_internal, true)?;
                     }
                     // Filters are resolved by searching the sstable dictionary.
                     let Some(str_col) = accessor.as_physical_str_column() else {
@@ -1158,29 +1198,13 @@ fn build_terms_or_cardinality_nodes(
                         missing.is_some(),
                     )?;
                 };
-                // Some terms aggregation options are not supported on computed value sources. We
-                // return an explicit error for them.
-                let req_internal = TermsAggregationInternal::from_req(req);
                 if accessor.as_physical_column().is_none() {
-                    // `_key` ordering orders the term ords. The term ords of a computed text
-                    // source are assigned in first-seen order, not sorted with the terms. Numeric
-                    // and bool values use the monotonic `u64` mapping, which is sorted with the
-                    // values.
-                    if accessor.column_type() == ColumnType::Str
-                        && req_internal.order.target == OrderTarget::Key
-                    {
-                        return Err(crate::TantivyError::InvalidArgument(format!(
-                            "terms aggregation ordered by `_key` is not supported on the computed \
-                             value source `{field_name}`"
-                        )));
-                    }
-                    // `min_doc_count: 0` requires listing all of the possible values.
-                    if req_internal.min_doc_count == 0 {
-                        return Err(crate::TantivyError::InvalidArgument(format!(
-                            "terms aggregation with `min_doc_count: 0` is not supported on the \
-                             computed value source `{field_name}`"
-                        )));
-                    }
+                    validate_computed_terms_options(
+                        field_name,
+                        req,
+                        &req_internal,
+                        column_type == ColumnType::Str,
+                    )?;
                 }
                 AggNodeData::Terms(TermsAggReqData {
                     accessor,
