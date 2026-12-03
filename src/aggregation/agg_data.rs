@@ -1211,8 +1211,9 @@ pub(crate) mod value_source_validation {
     /// - `Key::Str` always fails on computed sources: `missing_value_for_source` rejects it on text
     ///   columns, and `use_special_missing_agg` rejects it via `require_physical_column` on
     ///   non-text columns.
-    /// - Numeric `Key` values (`I64` / `U64` / `F64`) require a numeric or date column in
-    ///   `get_missing_val_as_u64_lenient` (rejecting text-only and bool-only sources).
+    /// - Numeric `Key` values (`I64` / `U64` / `F64`) require a numeric column (`I64` / `U64` /
+    ///   `F64`) in `get_missing_val_as_u64_lenient` (rejecting text-only, bool-only, and
+    ///   date-only sources).
     fn validate_missing(
         field_name: &str,
         missing: &Option<Key>,
@@ -1233,7 +1234,7 @@ pub(crate) mod value_source_validation {
                          value source `{field_name}`"
                     )));
                 }
-                provider.validate(Some(get_numeric_or_date_column_types()))
+                provider.validate(Some(&[ColumnType::I64, ColumnType::U64, ColumnType::F64]))
             }
         }
     }
