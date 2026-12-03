@@ -35,6 +35,27 @@ use crate::aggregation::{
 };
 use crate::{SegmentOrdinal, SegmentReader};
 
+/// All fast-field column types accepted by `count`, `terms` (which rejects `Bytes`), and
+/// `cardinality`.
+const NON_BYTES_COLUMN_TYPES: &[ColumnType] = &[
+    ColumnType::I64,
+    ColumnType::U64,
+    ColumnType::F64,
+    ColumnType::Str,
+    ColumnType::DateTime,
+    ColumnType::Bool,
+    ColumnType::IpAddr,
+];
+
+const NON_STR_COLUMN_TYPES: &[ColumnType] = &[
+    ColumnType::I64,
+    ColumnType::U64,
+    ColumnType::F64,
+    ColumnType::DateTime,
+    ColumnType::Bool,
+    ColumnType::IpAddr,
+];
+
 /// Shared state passed to the collectors during collection on a segment.
 pub struct AggregationsSegmentCtx {
     pub(crate) context: AggContextParams,
@@ -1100,27 +1121,6 @@ fn for_each_matching_term_ord(
     Ok(())
 }
 
-/// All fast-field column types accepted by `count`, `terms` (which rejects `Bytes`), and
-/// `cardinality`.
-const NON_BYTES_COLUMN_TYPES: &[ColumnType] = &[
-    ColumnType::I64,
-    ColumnType::U64,
-    ColumnType::F64,
-    ColumnType::Str,
-    ColumnType::DateTime,
-    ColumnType::Bool,
-    ColumnType::IpAddr,
-];
-
-const NON_STR_COLUMN_TYPES: &[ColumnType] = &[
-    ColumnType::I64,
-    ColumnType::U64,
-    ColumnType::F64,
-    ColumnType::DateTime,
-    ColumnType::Bool,
-    ColumnType::IpAddr,
-];
-
 pub(crate) fn validate_aggregations(
     aggs: &Aggregations,
     value_sources: &ValueSourceRegistry,
@@ -1257,24 +1257,23 @@ fn validate_computed_terms_for_provider(
 ) -> crate::Result<()> {
     let has_str_filter = req.include.is_some() || req.exclude.is_some();
     let req_internal = TermsAggregationInternal::from_req(req);
-    let checks_needed = has_str_filter
-        || req_internal.order.target == OrderTarget::Key
-        || req_internal.min_doc_count == 0;
-    if !checks_needed {
+    if has_str_filter {
+        let is_definitely_str = provider.validate(Some(&[ColumnType::Str])).is_ok()
+            && provider.validate(Some(NON_STR_COLUMN_TYPES)).is_err();
+        if is_definitely_str {
+            return Err(crate::TantivyError::InvalidArgument(format!(
+                "terms aggregation with `include` / `exclude` requires a physical text field, but \
+                 `{field_name}` is a computed value source"
+            )));
+        }
+        // Non-string columns are skipped when `include` / `exclude` is set, so neither `_key`
+        // ordering nor `min_doc_count: 0` is guaranteed to fail for non-string or polymorphic
+        // sources.
         return Ok(());
     }
-    let can_be_str = provider.validate(Some(&[ColumnType::Str])).is_ok();
-    if has_str_filter && !can_be_str {
-        // Non-string columns are skipped when `include` / `exclude` is set.
-        return Ok(());
-    }
-    let is_definitely_str = can_be_str && provider.validate(Some(NON_STR_COLUMN_TYPES)).is_err();
-    if is_definitely_str && has_str_filter {
-        return Err(crate::TantivyError::InvalidArgument(format!(
-            "terms aggregation with `include` / `exclude` requires a physical text field, but \
-             `{field_name}` is a computed value source"
-        )));
-    }
+    let is_definitely_str = req_internal.order.target == OrderTarget::Key
+        && provider.validate(Some(&[ColumnType::Str])).is_ok()
+        && provider.validate(Some(NON_STR_COLUMN_TYPES)).is_err();
     validate_computed_terms_options(field_name, &req_internal, is_definitely_str)
 }
 
@@ -1614,14 +1613,73 @@ mod tests {
             );
         }
 
-        // Valid: numeric-only computed terms with `include` + `min_doc_count: 0` is skipped on
-        // non-string columns at execution time, so upfront validation must not reject it.
-        let num_include_min_zero: Aggregations = serde_json::from_value(json!({
-            "t": { "terms": { "field": "num", "include": "A.*", "min_doc_count": 0 } }
-        }))
-        .unwrap();
-        registry
-            .validate_aggregations(&num_include_min_zero)
+        // Valid: numeric-only and polymorphic computed terms with `include` + `min_doc_count: 0`
+        // skip non-string columns at execution time, so upfront validation must not reject them.
+        for ok_case in [
+            json!({ "t": { "terms": { "field": "num", "include": "A.*", "min_doc_count": 0 } } }),
+            json!({ "t": { "terms": { "field": "poly", "include": "A.*", "min_doc_count": 0 } } }),
+        ] {
+            let aggs: Aggregations = serde_json::from_value(ok_case).unwrap();
+            registry.validate_aggregations(&aggs).unwrap();
+        }
+
+        // Parity check against actual segment execution on a segment where `duration` is i64,
+        // `any_field` is i64, and `service` is Str.
+        let mut schema_builder = crate::schema::Schema::builder();
+        let duration = schema_builder.add_i64_field(
+            "duration",
+            crate::schema::NumericOptions::default().set_fast(),
+        );
+        let any_field = schema_builder.add_i64_field(
+            "any_field",
+            crate::schema::NumericOptions::default().set_fast(),
+        );
+        let service =
+            schema_builder.add_text_field("service", crate::schema::STRING | crate::schema::FAST);
+        let index = crate::Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer
+            .add_document(crate::doc!(duration => 10i64, any_field => 1i64, service => "api"))
             .unwrap();
+        writer.commit().unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let seg_reader = searcher.segment_reader(0);
+        let ctx = AggContextParams {
+            value_sources: Arc::new(registry.clone()),
+            ..Default::default()
+        };
+
+        for (case, should_succeed) in [
+            (
+                json!({ "t": { "terms": { "field": "num", "include": "A.*", "min_doc_count": 0 } } }),
+                true,
+            ),
+            (
+                json!({ "t": { "terms": { "field": "poly", "include": "A.*", "min_doc_count": 0 } } }),
+                true,
+            ),
+            (
+                json!({ "t": { "terms": { "field": "num", "missing": "NA" } } }),
+                false,
+            ),
+            (
+                json!({ "t": { "terms": { "field": "flag", "missing": 0 } } }),
+                false,
+            ),
+            (json!({ "bad": { "avg": { "field": "flag" } } }), false),
+        ] {
+            let aggs: Aggregations = serde_json::from_value(case).unwrap();
+            assert_eq!(
+                registry.validate_aggregations(&aggs).is_ok(),
+                should_succeed,
+                "validate_aggregations mismatch for {aggs:?}"
+            );
+            assert_eq!(
+                build_aggregations_data_from_req(&aggs, seg_reader, 0, &ctx).is_ok(),
+                should_succeed,
+                "build_aggregations_data_from_req mismatch for {aggs:?}"
+            );
+        }
     }
 }
