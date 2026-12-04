@@ -777,7 +777,7 @@ fn negate(expr: UserInputAst) -> UserInputAst {
 }
 
 /// Maximum number of nested `leaf` levels in one query. Each group (`(..)`, `field:(..)`) and
-/// each `NOT` prefix adds a level, and each level recurses, so without a limit a deeply nested
+/// each `NOT` prefix adds a level, and each level recurses. Without a limit a deeply nested
 /// query overflows the stack and aborts the process. The limit keeps a query at the limit within
 /// a 2 MiB thread stack in a debug build.
 const MAX_NESTING_DEPTH: usize = 100;
@@ -811,7 +811,6 @@ impl Drop for NestingGuard {
 
 fn leaf(inp: &str) -> IResult<&str, UserInputAst> {
     let Some(_guard) = NestingGuard::enter() else {
-        // `Failure` stops `alt` from retrying other branches at every outer level.
         return Err(nom::Err::Failure(Error::new(inp, ErrorKind::TooLarge)));
     };
     alt((
