@@ -13,10 +13,11 @@ use crate::DocId;
 
 /// Maximum input dictionary size eligible for per-term-ord memoization ([`TermOrdResults`]).
 const TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 65_536;
-/// Number of memo slots per lazily allocated page (`256 * 16 B = 4 KiB` per page).
-const MEMO_PAGE_SHIFT: usize = 8;
-const MEMO_PAGE_SIZE: usize = 1 << MEMO_PAGE_SHIFT;
-const MEMO_PAGE_MASK: usize = MEMO_PAGE_SIZE - 1;
+/// Byte size of each lazily allocated [`TermOrdResults`] page.
+const MEMO_PAGE_SIZE: usize = 4_096;
+/// Number of [`MemoSlot`]s per page.
+const MEMO_PAGE_ELEMS: usize = MEMO_PAGE_SIZE / std::mem::size_of::<MemoSlot>();
+const _: () = assert!(MEMO_PAGE_ELEMS.is_power_of_two());
 
 /// The value source of a jitexpr expression on a segment.
 ///
@@ -58,7 +59,7 @@ enum Evaluation {
 /// Per-term-ord memo of encoded results for a deterministic single-text-input expression.
 ///
 /// Evaluated on first encounter of each term ord, preserving first-seen `Str` interning order.
-/// Uses lazily allocated 4 KiB pages (`MEMO_PAGE_SIZE` slots) so segments with no matching docs
+/// Uses lazily allocated 4 KiB pages (`MEMO_PAGE_ELEMS` slots) so segments with no matching docs
 /// allocate nothing and selective queries on large dictionaries only allocate touched pages; null
 /// inputs use `no_value` (e.g. for `IS_NULL`).
 #[derive(Clone, Copy, Default)]
@@ -72,7 +73,7 @@ enum MemoSlot {
 struct TermOrdResults {
     num_terms: usize,
     /// Lazily allocated directory of 4 KiB pages (empty until first non-null lookup).
-    pages: Box<[Option<Box<[MemoSlot; MEMO_PAGE_SIZE]>>]>,
+    pages: Box<[Option<Box<[MemoSlot; MEMO_PAGE_ELEMS]>>]>,
     /// Cached result for null inputs.
     no_value: MemoSlot,
 }
@@ -90,9 +91,9 @@ impl TermOrdResults {
     fn get_slot(&self, term_ord: u64) -> MemoSlot {
         let idx = term_ord as usize;
         self.pages
-            .get(idx >> MEMO_PAGE_SHIFT)
+            .get(idx / MEMO_PAGE_ELEMS)
             .and_then(|page| page.as_deref())
-            .map_or(MemoSlot::Unknown, |page| page[idx & MEMO_PAGE_MASK])
+            .map_or(MemoSlot::Unknown, |page| page[idx % MEMO_PAGE_ELEMS])
     }
 
     #[inline]
@@ -133,13 +134,13 @@ impl TermOrdResults {
         match input_value {
             Some(ord) => {
                 if self.pages.is_empty() {
-                    let num_pages = self.num_terms.div_ceil(MEMO_PAGE_SIZE);
+                    let num_pages = self.num_terms.div_ceil(MEMO_PAGE_ELEMS);
                     self.pages = (0..num_pages).map(|_| None).collect();
                 }
                 let idx = ord as usize;
-                let page = self.pages[idx >> MEMO_PAGE_SHIFT]
-                    .get_or_insert_with(|| Box::new([MemoSlot::Unknown; MEMO_PAGE_SIZE]));
-                page[idx & MEMO_PAGE_MASK] = slot;
+                let page = self.pages[idx / MEMO_PAGE_ELEMS]
+                    .get_or_insert_with(|| Box::new([MemoSlot::Unknown; MEMO_PAGE_ELEMS]));
+                page[idx % MEMO_PAGE_ELEMS] = slot;
             }
             None => self.no_value = slot,
         }
