@@ -93,44 +93,44 @@ impl InputColumn {
         self.column.first_vals(docs, &mut self.first_values);
     }
 
-    /// Loads `first_values` for `docs` and decodes only the `Str` term ords matching `is_needed`
-    /// in a single sorted scan without caching across blocks (invalidates `value()`).
+    /// Loads `first_values` for `docs` and decodes only the `Str` term ords matching
+    /// `should_decode` in one sorted scan without caching across blocks (invalidates `value()`).
     ///
     /// Panics if the dictionary of a text column is corrupted.
-    pub(super) fn load_block_uncached(
+    pub(super) fn load_block_ords(
         &mut self,
         docs: &[DocId],
-        mut is_needed: impl FnMut(u64) -> bool,
+        mut should_decode: impl FnMut(u64) -> bool,
     ) {
         self.load_first_values(docs);
-        self.term_resolver.load_ords_uncached(
+        self.term_resolver.decode_ords(
             self.first_values
                 .iter()
                 .flatten()
                 .copied()
-                .filter(|&ord| is_needed(ord)),
+                .filter(|&ord| should_decode(ord)),
         );
     }
 
-    /// `Str` value for a term ord loaded by `load_block_uncached`.
+    /// `Str` value for a term ord decoded by `load_block_ords`.
     ///
-    /// Precondition: for `Some(ord)`, `ord` was matched by `is_needed` in the last
-    /// `load_block_uncached` call.
+    /// Precondition: for `Some(ord)`, `ord` was matched by `should_decode` in the last
+    /// `load_block_ords` call.
     #[inline]
-    pub(super) fn loaded_str_value(&self, term_ord: Option<u64>) -> VariableValue<'_> {
+    pub(super) fn decoded_str_value(&self, term_ord: Option<u64>) -> VariableValue<'_> {
         match term_ord {
-            Some(ord) => VariableValue::from(self.term_resolver.loaded_term(ord)),
+            Some(ord) => VariableValue::from(self.term_resolver.decoded_term(ord)),
             None => VariableValue::none(),
         }
     }
 
-    /// `Str` value for a single term ord decoded without caching.
+    /// Decodes a single `Str` term ord without caching.
     ///
     /// Panics if the dictionary of a text column is corrupted.
     #[inline]
-    pub(super) fn str_value_uncached(&mut self, term_ord: Option<u64>) -> VariableValue<'_> {
+    pub(super) fn decode_str_value(&mut self, term_ord: Option<u64>) -> VariableValue<'_> {
         match term_ord {
-            Some(ord) => VariableValue::from(self.term_resolver.decode_term_uncached(ord)),
+            Some(ord) => VariableValue::from(self.term_resolver.decode_term(ord)),
             None => VariableValue::none(),
         }
     }
