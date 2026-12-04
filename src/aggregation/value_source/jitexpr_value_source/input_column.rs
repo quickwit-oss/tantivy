@@ -87,6 +87,8 @@ impl InputColumn {
 
     /// Loads `first_values` for `docs` and transiently resolves only the `Str` term ords matching
     /// `is_needed` in a single sorted scan (invalidates `value()`).
+    ///
+    /// Panics if the dictionary of a text column is corrupted.
     pub(super) fn load_block_transient(
         &mut self,
         docs: &[DocId],
@@ -103,6 +105,9 @@ impl InputColumn {
     }
 
     /// `Str` value for a term ord loaded by `load_block_transient`.
+    ///
+    /// Precondition: for `Some(ord)`, `ord` was matched by `is_needed` in the last
+    /// `load_block_transient` call.
     #[inline]
     pub(super) fn transient_str_value(&self, term_ord: Option<u64>) -> VariableValue<'_> {
         match term_ord {
@@ -112,6 +117,8 @@ impl InputColumn {
     }
 
     /// `Str` value for a single term ord decoded without caching.
+    ///
+    /// Panics if the dictionary of a text column is corrupted.
     #[inline]
     pub(super) fn transient_str_value_for_ord(
         &mut self,

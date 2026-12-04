@@ -199,7 +199,7 @@ pub(super) struct CachedTerms {
     arena: TermArena,
     /// Scratch buffer: the term ords of the block missing from the cache.
     missing_ords: Vec<u64>,
-    /// Scratch buffer: the bytes of a term decoded by `term_for_ord`.
+    /// Scratch buffer: the bytes of a term decoded by `term_for_ord` or `decode_single_term`.
     term_bytes: Vec<u8>,
     /// `doc_term_idx[doc_pos]` is the index in `arena` of the term of the doc at `doc_pos` in the
     /// last block. Meaningless for the docs without a value.
@@ -285,7 +285,8 @@ impl CachedTerms {
         self.arena.get(self.doc_term_idx[doc_pos])
     }
 
-    /// Replaces cache contents with only `ords` so memoized callers do not accumulate terms.
+    /// Replaces cache contents with only `ords` (or clears them when empty) so memoized callers do
+    /// not retain decoded terms across blocks.
     fn load_transient_ords(&mut self, ords: impl Iterator<Item = u64>) {
         self.missing_ords.clear();
         self.missing_ords.extend(ords);

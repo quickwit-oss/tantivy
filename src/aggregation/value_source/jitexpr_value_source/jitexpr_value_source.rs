@@ -17,8 +17,8 @@ const TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 65_536;
 /// The value source of a jitexpr expression on a segment.
 ///
 /// Each input takes the first value of the doc. A doc without a value for an input gets null for
-/// that input. The expression is evaluated once per doc, and a null result means that the doc has
-/// no value. A doc therefore has at most one value.
+/// that input. The expression is logically evaluated once per doc, and a null result means that
+/// the doc has no value. A doc therefore has at most one value.
 ///
 /// Why the first value only: using all of the values of multivalued inputs would require
 /// evaluating the cartesian product of the values of the inputs, which explodes with several
@@ -137,9 +137,11 @@ impl TermOrdResults {
 
 /// Evaluates a single-input `compiled_fn` on `value` and encodes its result.
 ///
-/// Precondition: `value` matches the single input type of `compiled_fn`.
+/// # Safety
+///
+/// `compiled_fn` must take a single input whose type matches `value`.
 #[inline]
-fn eval_single_value(
+unsafe fn eval_single_value(
     compiled_fn: &mut CompiledFnCtx,
     args: &mut VersatileBuffer<VariableValue<'static>>,
     term_dictionary: &mut DynamicTermDictionary,
@@ -148,7 +150,7 @@ fn eval_single_value(
     let result_type: VarType = compiled_fn.result_type();
     let mut args = args.borrow::<VariableValue>();
     args.push(value);
-    // SAFETY: `args` matches `compiled_fn`'s single input type (precondition).
+    // SAFETY: guaranteed by the caller.
     let result: VariableValue = unsafe { compiled_fn.call(&args) };
     // SAFETY: `result` has `compiled_fn.result_type()`.
     unsafe { encode_result(result, result_type, term_dictionary) }
@@ -209,12 +211,15 @@ impl JitExprValueSource {
                 let input = &mut inputs[0];
                 let input_value = input.first_value(doc);
                 results.get_or_eval(input_value, || {
-                    eval_single_value(
-                        compiled_fn,
-                        args,
-                        term_dictionary,
-                        input.transient_str_value_for_ord(input_value),
-                    )
+                    // SAFETY: `PerTermOrd` is only selected for a single `Str` input (see `new`).
+                    unsafe {
+                        eval_single_value(
+                            compiled_fn,
+                            args,
+                            term_dictionary,
+                            input.transient_str_value_for_ord(input_value),
+                        )
+                    }
                 })
             }
             Evaluation::PerDoc => {
@@ -283,12 +288,16 @@ impl ValueSource for JitExprValueSource {
                 input.load_block_transient(docs, |term_ord| results.is_unknown(term_ord));
                 for (&doc, &input_value) in docs.iter().zip(input.first_values()) {
                     let value_opt = results.get_or_eval(input_value, || {
-                        eval_single_value(
-                            compiled_fn,
-                            args,
-                            term_dictionary,
-                            input.transient_str_value(input_value),
-                        )
+                        // SAFETY: `PerTermOrd` is only selected for a single `Str` input
+                        // (see `new`).
+                        unsafe {
+                            eval_single_value(
+                                compiled_fn,
+                                args,
+                                term_dictionary,
+                                input.transient_str_value(input_value),
+                            )
+                        }
                     });
                     if let Some(value) = value_opt {
                         values.push(value);
