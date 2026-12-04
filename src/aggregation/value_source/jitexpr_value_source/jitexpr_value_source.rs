@@ -628,7 +628,7 @@ mod tests {
         }
     }
 
-    fn open_variable_source(index: &Index, expression: &str) -> JitExprValueSource {
+    fn open_value_source(index: &Index, expression: &str) -> JitExprValueSource {
         let provider =
             JitExprValueSourceProvider::new(jitexpr::ast::deserialize(expression).unwrap())
                 .unwrap();
@@ -646,17 +646,17 @@ mod tests {
     fn test_term_ord_results_is_limited_to_a_single_small_text_input() {
         let small = create_index(&["b", "a", "b", "c"], &[]);
         assert!(matches!(
-            open_variable_source(&small, "(UPPER label)").evaluation,
+            open_value_source(&small, "(UPPER label)").evaluation,
             Evaluation::PerTermOrd(_)
         ));
         // A numeric input.
         assert!(matches!(
-            open_variable_source(&small, "(ADD number 1u64)").evaluation,
+            open_value_source(&small, "(ADD number 1u64)").evaluation,
             Evaluation::PerDoc
         ));
         // Several inputs.
         assert!(matches!(
-            open_variable_source(&small, r#"(IF (EQ number 1u64) label "x")"#).evaluation,
+            open_value_source(&small, r#"(IF (EQ number 1u64) label "x")"#).evaluation,
             Evaluation::PerDoc
         ));
         // One term more than `TERM_ORD_RESULTS_MAX_NUM_TERMS`, in a single segment: the minimal
@@ -673,7 +673,7 @@ mod tests {
         writer.commit().unwrap();
         assert_eq!(large.searchable_segment_ids().unwrap().len(), 1);
         assert!(matches!(
-            open_variable_source(&large, "(UPPER label)").evaluation,
+            open_value_source(&large, "(UPPER label)").evaluation,
             Evaluation::PerDoc
         ));
     }
@@ -690,12 +690,12 @@ mod tests {
         ];
         let blocks: [&[DocId]; 3] = [&[0, 1, 2, 3], &[4, 5, 6], &[6, 0, 3, 1]];
         for expression in expressions {
-            let mut memoized = open_variable_source(&index, expression);
+            let mut memoized = open_value_source(&index, expression);
             assert!(
                 matches!(memoized.evaluation, Evaluation::PerTermOrd(_)),
                 "`{expression}`"
             );
-            let mut per_doc = open_variable_source(&index, expression);
+            let mut per_doc = open_value_source(&index, expression);
             per_doc.evaluation = Evaluation::PerDoc;
             for docs in blocks {
                 assert_eq!(
@@ -728,7 +728,7 @@ mod tests {
     #[test]
     fn test_term_ord_results_null_input() {
         let index = create_index(&["a", "b", "a"], &[1]);
-        let mut source = open_variable_source(&index, "(IS_NULL label)");
+        let mut source = open_value_source(&index, "(IS_NULL label)");
         assert!(matches!(source.evaluation, Evaluation::PerTermOrd(_)));
         // Doc 1 has no label. The second block only reads memoized results.
         for _ in 0..2 {
@@ -737,7 +737,7 @@ mod tests {
             assert_eq!(values, vec![0, 1, 0]);
         }
         // A null result for a null input.
-        let mut source = open_variable_source(&index, "(UPPER label)");
+        let mut source = open_value_source(&index, "(UPPER label)");
         let (cardinality, values, docids) = load_block(&mut source, &[0, 1, 2]);
         assert_eq!(cardinality, Cardinality::Optional);
         assert_eq!(values, vec![0, 0]);
@@ -747,7 +747,7 @@ mod tests {
     #[test]
     fn test_to_f64_after_memoized_block() {
         let index = create_index(&["a", "b", "a"], &[]);
-        let mut source = open_variable_source(&index, r#"(IF (EQ label "a") 1i64 2i64)"#);
+        let mut source = open_value_source(&index, r#"(IF (EQ label "a") 1i64 2i64)"#);
         assert!(matches!(source.evaluation, Evaluation::PerTermOrd(_)));
         // Memoizes the `i64` encodings.
         let (_, values, _) = load_block(&mut source, &[0, 1, 2]);
@@ -780,14 +780,14 @@ mod tests {
         writer.commit().unwrap();
         assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
 
-        let mut memoized = open_variable_source(&index, "(UPPER label)");
+        let mut memoized = open_value_source(&index, "(UPPER label)");
         assert!(matches!(memoized.evaluation, Evaluation::PerTermOrd(_)));
         assert!(memoized.inputs[0].is_cached_terms());
         // Lazily allocated: nothing allocated before the first non-null lookup.
         if let Evaluation::PerTermOrd(ref results) = memoized.evaluation {
             assert!(results.states.is_empty());
         }
-        let mut per_doc = open_variable_source(&index, "(UPPER label)");
+        let mut per_doc = open_value_source(&index, "(UPPER label)");
         per_doc.evaluation = Evaluation::PerDoc;
 
         let blocks: [&[DocId]; 3] = [
@@ -811,8 +811,8 @@ mod tests {
     fn test_term_ord_results_output_collision_and_empty_dict() {
         // Distinct input terms collapsing to the same output string preserve first-seen ord.
         let index = create_index(&["b", "a", "A", "B", "a"], &[]);
-        let mut memoized = open_variable_source(&index, "(UPPER label)");
-        let mut per_doc = open_variable_source(&index, "(UPPER label)");
+        let mut memoized = open_value_source(&index, "(UPPER label)");
+        let mut per_doc = open_value_source(&index, "(UPPER label)");
         per_doc.evaluation = Evaluation::PerDoc;
         assert_eq!(
             load_block(&mut memoized, &[0, 1, 2, 3, 4]),
@@ -822,7 +822,7 @@ mod tests {
 
         // Empty text column (`num_terms == 0`): lazy slices stay empty and null slot works.
         let empty_index = create_index(&["x", "y"], &[0, 1]);
-        let mut source = open_variable_source(&empty_index, "(IS_NULL label)");
+        let mut source = open_value_source(&empty_index, "(IS_NULL label)");
         assert!(matches!(source.evaluation, Evaluation::PerTermOrd(_)));
         let (cardinality, values, _) = load_block(&mut source, &[0, 1]);
         assert_eq!(cardinality, Cardinality::Full);
