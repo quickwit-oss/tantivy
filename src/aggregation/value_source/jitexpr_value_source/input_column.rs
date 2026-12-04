@@ -61,6 +61,14 @@ impl InputColumn {
         self.var_type
     }
 
+    /// Loads the first value of each doc of `docs`.
+    ///
+    /// Panics if the dictionary of a text column is corrupted.
+    pub(super) fn load_block(&mut self, docs: &[DocId]) {
+        self.load_first_values(docs);
+        self.term_resolver.load(&self.first_values);
+    }
+
     /// Dictionary term count for `Str` inputs, or `None` for other types.
     pub(super) fn num_terms(&self) -> Option<usize> {
         self.term_resolver.num_terms()
@@ -128,14 +136,6 @@ impl InputColumn {
             Some(ord) => VariableValue::from(self.term_resolver.transient_term_for_ord(ord)),
             None => VariableValue::none(),
         }
-    }
-
-    /// Loads the first value of each doc of `docs`.
-    ///
-    /// Panics if the dictionary of a text column is corrupted.
-    pub(super) fn load_block(&mut self, docs: &[DocId]) {
-        self.load_first_values(docs);
-        self.term_resolver.load(&self.first_values);
     }
 
     /// Returns the value of `docs[doc_pos]`, for the `docs` of the last `load_block` call.

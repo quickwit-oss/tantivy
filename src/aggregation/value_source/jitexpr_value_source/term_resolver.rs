@@ -235,6 +235,10 @@ impl CachedTerms {
 
     /// Sorts, deduplicates, and decodes `self.missing_ords` into `self.arena` and
     /// `self.ord_to_idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dictionary is corrupted (I/O error, missing ord, or invalid UTF-8).
     fn decode_missing_ords(&mut self) {
         if self.missing_ords.is_empty() {
             return;
@@ -328,6 +332,11 @@ impl CachedTerms {
     }
 }
 
+/// Decodes `term_ord` from `term_dictionary` into `term_bytes`.
+///
+/// # Panics
+///
+/// Panics if the dictionary is corrupted (I/O error, missing ord, or invalid UTF-8).
 fn decode_term_into<'a>(
     term_dictionary: &Dictionary,
     term_ord: u64,
