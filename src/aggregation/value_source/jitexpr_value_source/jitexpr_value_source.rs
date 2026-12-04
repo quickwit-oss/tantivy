@@ -804,6 +804,14 @@ mod tests {
                 "on {docs:?}"
             );
         }
+        // Also exercise `eval_single_doc` on `TermResolver::Cached` (unmemoized, memoized, null).
+        for doc in [500, 1400, 1500, 500] {
+            assert_eq!(
+                memoized.eval_single_doc(doc),
+                per_doc.eval_single_doc(doc),
+                "eval_single_doc on doc {doc}"
+            );
+        }
         let num_out = per_doc.term_dictionary.num_terms();
         let all_ords: Vec<u64> = (0..num_out).collect();
         assert_eq!(terms(&memoized, &all_ords), terms(&per_doc, &all_ords));
