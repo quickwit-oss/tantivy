@@ -50,45 +50,39 @@ enum Evaluation {
 /// Per-term-ord memo of encoded results for a deterministic single-text-input expression.
 ///
 /// Evaluated on first encounter of each term ord, preserving first-seen `Str` interning order.
-/// Backing arrays (9 bytes/term) are lazily allocated on the first non-null lookup so segments
-/// with no matching docs allocate nothing; null inputs use `no_value` (e.g. for `IS_NULL`).
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SlotState {
-    Unknown = 0,
-    Null = 1,
-    Value = 2,
+/// `slots` (16 bytes/term) is lazily allocated on the first non-null lookup so segments with no
+/// matching docs allocate nothing; null inputs use `no_value` (e.g. for `IS_NULL`).
+#[derive(Clone, Copy, Default)]
+enum MemoSlot {
+    #[default]
+    Unknown,
+    Null,
+    Value(u64),
 }
 
 struct TermOrdResults {
     num_terms: usize,
     /// Lazily allocated (empty until first non-null lookup).
-    states: Box<[SlotState]>,
-    /// Encoded result per term ord when `states[ord] == SlotState::Value`.
-    values: Box<[u64]>,
-    /// Cached result for null inputs (`None` = not yet evaluated).
-    no_value: Option<Option<u64>>,
+    slots: Vec<MemoSlot>,
+    /// Cached result for null inputs.
+    no_value: MemoSlot,
 }
 
 impl TermOrdResults {
     fn new(num_terms: usize) -> TermOrdResults {
         TermOrdResults {
             num_terms,
-            states: Box::default(),
-            values: Box::default(),
-            no_value: None,
+            slots: Vec::new(),
+            no_value: MemoSlot::Unknown,
         }
     }
 
     #[inline]
     fn is_unknown(&self, term_ord: u64) -> bool {
-        self.states.is_empty() || self.states[term_ord as usize] == SlotState::Unknown
-    }
-
-    #[cold]
-    fn allocate(&mut self) {
-        self.states = vec![SlotState::Unknown; self.num_terms].into_boxed_slice();
-        self.values = vec![0; self.num_terms].into_boxed_slice();
+        matches!(
+            self.slots.get(term_ord as usize),
+            None | Some(MemoSlot::Unknown)
+        )
     }
 
     /// Returns the memoized result for `input_value`, computing it with `eval` on first access.
@@ -98,40 +92,48 @@ impl TermOrdResults {
         input_value: Option<u64>,
         eval: impl FnOnce() -> Option<u64>,
     ) -> Option<u64> {
-        let Some(term_ord) = input_value else {
-            return *self.no_value.get_or_insert_with(eval);
+        let slot = match input_value {
+            Some(ord) => self
+                .slots
+                .get(ord as usize)
+                .copied()
+                .unwrap_or(MemoSlot::Unknown),
+            None => self.no_value,
         };
-        let idx = term_ord as usize;
-        if let Some(&state) = self.states.get(idx) {
-            match state {
-                SlotState::Value => return Some(self.values[idx]),
-                SlotState::Null => return None,
-                SlotState::Unknown => {}
-            }
+        match slot {
+            MemoSlot::Value(value) => Some(value),
+            MemoSlot::Null => None,
+            MemoSlot::Unknown => self.eval_and_store(input_value, eval),
         }
-        self.eval_and_store(idx, eval)
     }
 
     #[cold]
     #[inline(never)]
-    fn eval_and_store(&mut self, idx: usize, eval: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    fn eval_and_store(
+        &mut self,
+        input_value: Option<u64>,
+        eval: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
         let result = eval();
-        if self.states.is_empty() {
-            self.allocate();
-        }
-        match result {
-            Some(result_value) => {
-                self.states[idx] = SlotState::Value;
-                self.values[idx] = result_value;
+        let slot = match result {
+            Some(value) => MemoSlot::Value(value),
+            None => MemoSlot::Null,
+        };
+        match input_value {
+            Some(ord) => {
+                if self.slots.is_empty() {
+                    self.slots.resize(self.num_terms, MemoSlot::Unknown);
+                }
+                self.slots[ord as usize] = slot;
             }
-            None => self.states[idx] = SlotState::Null,
+            None => self.no_value = slot,
         }
         result
     }
 
     fn clear(&mut self) {
-        self.states.fill(SlotState::Unknown);
-        self.no_value = None;
+        self.slots.fill(MemoSlot::Unknown);
+        self.no_value = MemoSlot::Unknown;
     }
 }
 
@@ -794,7 +796,7 @@ mod tests {
         assert!(memoized.inputs[0].is_cached_terms());
         // Lazily allocated: nothing allocated before the first non-null lookup.
         if let Evaluation::PerTermOrd(ref results) = memoized.evaluation {
-            assert!(results.states.is_empty());
+            assert!(results.slots.is_empty());
         }
         let mut per_doc = open_value_source(&index, "(UPPER label)");
         per_doc.evaluation = Evaluation::PerDoc;
@@ -837,7 +839,7 @@ mod tests {
         assert_eq!(cardinality, Cardinality::Full);
         assert_eq!(values, vec![1, 1]);
         if let Evaluation::PerTermOrd(ref results) = source.evaluation {
-            assert!(results.states.is_empty());
+            assert!(results.slots.is_empty());
         }
     }
 
