@@ -65,11 +65,74 @@ impl InputColumn {
     ///
     /// Panics if the dictionary of a text column is corrupted.
     pub(super) fn load_block(&mut self, docs: &[DocId]) {
+        self.load_first_values(docs);
+        self.term_resolver.load(&self.first_values);
+    }
+
+    /// Dictionary term count for `Str` inputs, or `None` for other types.
+    pub(super) fn num_terms(&self) -> Option<usize> {
+        self.term_resolver.num_terms()
+    }
+
+    /// Returns the first `u64` value (or term ord) of `doc` without decoding terms.
+    #[inline]
+    pub(super) fn first_value(&self, doc: DocId) -> Option<u64> {
+        self.column.first(doc)
+    }
+
+    /// Raw first values loaded by the last `load_block*` call.
+    #[inline]
+    pub(super) fn first_values(&self) -> &[Option<u64>] {
+        &self.first_values
+    }
+
+    fn load_first_values(&mut self, docs: &[DocId]) {
         // `first_vals` does not write the entries of the docs without a value: we reset them.
         self.first_values.clear();
         self.first_values.resize(docs.len(), None);
         self.column.first_vals(docs, &mut self.first_values);
-        self.term_resolver.load(&self.first_values);
+    }
+
+    /// Loads `first_values` for `docs` and decodes only the `Str` term ords matching
+    /// `should_decode` in one sorted scan without caching across blocks (invalidates `value()`).
+    ///
+    /// Panics if the dictionary of a text column is corrupted.
+    pub(super) fn load_block_ords(
+        &mut self,
+        docs: &[DocId],
+        mut should_decode: impl FnMut(u64) -> bool,
+    ) {
+        self.load_first_values(docs);
+        self.term_resolver.decode_ords(
+            self.first_values
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&ord| should_decode(ord)),
+        );
+    }
+
+    /// `Str` value for a term ord decoded by `load_block_ords`.
+    ///
+    /// Precondition: for `Some(ord)`, `ord` was matched by `should_decode` in the last
+    /// `load_block_ords` call.
+    #[inline]
+    pub(super) fn get_decoded_str(&self, term_ord: Option<u64>) -> VariableValue<'_> {
+        match term_ord {
+            Some(ord) => VariableValue::from(self.term_resolver.get_decoded_term(ord)),
+            None => VariableValue::none(),
+        }
+    }
+
+    /// Decodes a single `Str` term ord without caching.
+    ///
+    /// Panics if the dictionary of a text column is corrupted.
+    #[inline]
+    pub(super) fn decode_single_str(&mut self, term_ord: Option<u64>) -> VariableValue<'_> {
+        match term_ord {
+            Some(ord) => VariableValue::from(self.term_resolver.decode_single_term(ord)),
+            None => VariableValue::none(),
+        }
     }
 
     /// Returns the value of `docs[doc_pos]`, for the `docs` of the last `load_block` call.
@@ -112,5 +175,10 @@ impl InputColumn {
     /// Returns the index of the column: which docs have a value.
     pub(super) fn column_index(&self) -> &ColumnIndex {
         &self.column.index
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cached_terms(&self) -> bool {
+        self.term_resolver.is_cached()
     }
 }
