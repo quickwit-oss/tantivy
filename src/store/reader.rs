@@ -379,33 +379,8 @@ fn block_read_index(block: &[u8], doc_pos: u32) -> crate::Result<Range<usize>> {
 
 #[cfg(feature = "quickwit")]
 impl StoreReader {
-    /// Advanced API.
-    ///
-    /// In most cases use [`get_async`](Self::get_async)
-    ///
-    /// Loads and decompresses a block asynchronously.
-    async fn read_block_async(
-        &self,
-        checkpoint: &Checkpoint,
-        executor: &Executor,
-    ) -> io::Result<Block> {
-        let cache_key = checkpoint.byte_range.start;
-        if let Some(block) = self.cache.get_from_cache(checkpoint.byte_range.start) {
-            return Ok(block);
-        }
-
-        let decompressed_block = self
-            .read_block_without_cache_async(checkpoint, executor)
-            .await?;
-
-        self.cache
-            .put_into_cache(cache_key, decompressed_block.clone());
-
-        Ok(decompressed_block)
-    }
-
     /// Loads and decompresses a block asynchronously, without going through the block cache.
-    async fn read_block_without_cache_async(
+    async fn read_block_async(
         &self,
         checkpoint: &Checkpoint,
         executor: &Executor,
@@ -415,7 +390,6 @@ impl StoreReader {
             .slice(checkpoint.byte_range.clone())
             .read_bytes_async()
             .await?;
-
         let decompressor = self.decompressor;
         if decompressor == Decompressor::None {
             // No need to offload a no-op to the blocking pool.
@@ -425,27 +399,6 @@ impl StoreReader {
             .spawn_blocking(move || decompressor.decompress_block(compressed_block))
             .await
             .expect("decompression panicked")
-    }
-
-    /// Reads raw bytes of a given document asynchronously.
-    pub async fn get_document_bytes_async(
-        &self,
-        doc_id: DocId,
-        executor: &Executor,
-    ) -> crate::Result<OwnedBytes> {
-        let checkpoint = self.block_checkpoint(doc_id)?;
-        let block = self.read_block_async(&checkpoint, executor).await?;
-        Self::get_document_bytes_from_block(block, doc_id, &checkpoint)
-    }
-
-    /// Fetches a document asynchronously. Async version of [`get`](Self::get).
-    pub async fn get_async<D: DocumentDeserialize>(
-        &self,
-        doc_id: DocId,
-        executor: &Executor,
-    ) -> crate::Result<D> {
-        let doc_bytes = self.get_document_bytes_async(doc_id, executor).await?;
-        self.deserialize_document(doc_bytes)
     }
 
     fn deserialize_document<D: DocumentDeserialize>(
@@ -491,9 +444,7 @@ impl StoreReader {
                 checkpoint.doc_range
             )));
         }
-        let block = self
-            .read_block_without_cache_async(&checkpoint, executor)
-            .await?;
+        let block = self.read_block_async(&checkpoint, executor).await?;
         let mut docs = Vec::with_capacity(doc_ids.len());
         for &doc_id in doc_ids {
             let doc_bytes =
