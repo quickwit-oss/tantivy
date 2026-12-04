@@ -93,17 +93,17 @@ impl InputColumn {
         self.column.first_vals(docs, &mut self.first_values);
     }
 
-    /// Loads `first_values` for `docs` and transiently resolves only the `Str` term ords matching
-    /// `is_needed` in a single sorted scan (invalidates `value()`).
+    /// Loads `first_values` for `docs` and decodes only the `Str` term ords matching `is_needed`
+    /// in a single sorted scan without caching across blocks (invalidates `value()`).
     ///
     /// Panics if the dictionary of a text column is corrupted.
-    pub(super) fn load_block_transient(
+    pub(super) fn load_block_uncached(
         &mut self,
         docs: &[DocId],
         mut is_needed: impl FnMut(u64) -> bool,
     ) {
         self.load_first_values(docs);
-        self.term_resolver.load_transient_ords(
+        self.term_resolver.load_ords_uncached(
             self.first_values
                 .iter()
                 .flatten()
@@ -112,14 +112,14 @@ impl InputColumn {
         );
     }
 
-    /// `Str` value for a term ord loaded by `load_block_transient`.
+    /// `Str` value for a term ord loaded by `load_block_uncached`.
     ///
     /// Precondition: for `Some(ord)`, `ord` was matched by `is_needed` in the last
-    /// `load_block_transient` call.
+    /// `load_block_uncached` call.
     #[inline]
-    pub(super) fn transient_str_value(&self, term_ord: Option<u64>) -> VariableValue<'_> {
+    pub(super) fn loaded_str_value(&self, term_ord: Option<u64>) -> VariableValue<'_> {
         match term_ord {
-            Some(ord) => VariableValue::from(self.term_resolver.transient_term(ord)),
+            Some(ord) => VariableValue::from(self.term_resolver.loaded_term(ord)),
             None => VariableValue::none(),
         }
     }
@@ -128,12 +128,9 @@ impl InputColumn {
     ///
     /// Panics if the dictionary of a text column is corrupted.
     #[inline]
-    pub(super) fn transient_str_value_for_ord(
-        &mut self,
-        term_ord: Option<u64>,
-    ) -> VariableValue<'_> {
+    pub(super) fn str_value_uncached(&mut self, term_ord: Option<u64>) -> VariableValue<'_> {
         match term_ord {
-            Some(ord) => VariableValue::from(self.term_resolver.transient_term_for_ord(ord)),
+            Some(ord) => VariableValue::from(self.term_resolver.decode_term_uncached(ord)),
             None => VariableValue::none(),
         }
     }

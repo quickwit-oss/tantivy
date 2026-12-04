@@ -49,26 +49,26 @@ impl TermResolver {
     }
 
     /// Resolves `ords` in one sorted scan without caching across blocks (no-op for `Full`;
-    /// invalidates `load()`). Read afterwards with `transient_term()`.
-    pub(super) fn load_transient_ords(&mut self, ords: impl Iterator<Item = u64>) {
+    /// invalidates `load()`). Read afterwards with `loaded_term()`.
+    pub(super) fn load_ords_uncached(&mut self, ords: impl Iterator<Item = u64>) {
         if let TermResolver::Cached(cached_terms) = self {
-            cached_terms.load_transient_ords(ords);
+            cached_terms.load_ords_uncached(ords);
         }
     }
 
-    /// Term loaded by `load_transient_ords()` (or from `Full`).
+    /// Term loaded by `load_ords_uncached()` (or from `Full`).
     #[inline]
-    pub(super) fn transient_term(&self, term_ord: u64) -> &str {
+    pub(super) fn loaded_term(&self, term_ord: u64) -> &str {
         match self {
             TermResolver::None => unreachable!("only text inputs have terms"),
             TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
-            TermResolver::Cached(cached_terms) => cached_terms.transient_term(term_ord),
+            TermResolver::Cached(cached_terms) => cached_terms.loaded_term(term_ord),
         }
     }
 
     /// Decodes a single `term_ord` without inserting into the cache. Panics on corrupt dictionary.
     #[inline]
-    pub(super) fn transient_term_for_ord(&mut self, term_ord: u64) -> &str {
+    pub(super) fn decode_term_uncached(&mut self, term_ord: u64) -> &str {
         match self {
             TermResolver::None => unreachable!("only text inputs have terms"),
             TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
@@ -291,7 +291,7 @@ impl CachedTerms {
 
     /// Replaces cache contents with only `ords` (or clears them when empty) so memoized callers do
     /// not retain decoded terms across blocks.
-    fn load_transient_ords(&mut self, ords: impl Iterator<Item = u64>) {
+    fn load_ords_uncached(&mut self, ords: impl Iterator<Item = u64>) {
         self.missing_ords.clear();
         self.missing_ords.extend(ords);
         if !self.ord_to_idx.is_empty() {
@@ -302,7 +302,7 @@ impl CachedTerms {
     }
 
     #[inline]
-    fn transient_term(&self, term_ord: u64) -> &str {
+    fn loaded_term(&self, term_ord: u64) -> &str {
         self.arena.get(self.ord_to_idx[&term_ord])
     }
 
