@@ -379,67 +379,79 @@ fn block_read_index(block: &[u8], doc_pos: u32) -> crate::Result<Range<usize>> {
 
 #[cfg(feature = "quickwit")]
 impl StoreReader {
-    /// Advanced API.
-    ///
-    /// In most cases use [`get_async`](Self::get_async)
-    ///
-    /// Loads and decompresses a block asynchronously.
+    /// Loads and decompresses a block asynchronously, without going through the block cache.
     async fn read_block_async(
         &self,
         checkpoint: &Checkpoint,
         executor: &Executor,
     ) -> io::Result<Block> {
-        let cache_key = checkpoint.byte_range.start;
-        if let Some(block) = self.cache.get_from_cache(checkpoint.byte_range.start) {
-            return Ok(block);
-        }
-
         let compressed_block = self
             .data
             .slice(checkpoint.byte_range.clone())
             .read_bytes_async()
             .await?;
-
         let decompressor = self.decompressor;
-        let decompressed_block = if decompressor == Decompressor::None {
+        if decompressor == Decompressor::None {
             // No need to offload a no-op to the blocking pool.
-            decompressor.decompress_block(compressed_block)?
-        } else {
-            executor
-                .spawn_blocking(move || decompressor.decompress_block(compressed_block))
-                .await
-                .expect("decompression panicked")?
-        };
-
-        self.cache
-            .put_into_cache(cache_key, decompressed_block.clone());
-
-        Ok(decompressed_block)
+            return decompressor.decompress_block(compressed_block);
+        }
+        executor
+            .spawn_blocking(move || decompressor.decompress_block(compressed_block))
+            .await
+            .expect("decompression panicked")
     }
 
-    /// Reads raw bytes of a given document asynchronously.
-    pub async fn get_document_bytes_async(
+    fn deserialize_document<D: DocumentDeserialize>(
         &self,
-        doc_id: DocId,
-        executor: &Executor,
-    ) -> crate::Result<OwnedBytes> {
-        let checkpoint = self.block_checkpoint(doc_id)?;
-        let block = self.read_block_async(&checkpoint, executor).await?;
-        Self::get_document_bytes_from_block(block, doc_id, &checkpoint)
-    }
-
-    /// Fetches a document asynchronously. Async version of [`get`](Self::get).
-    pub async fn get_async<D: DocumentDeserialize>(
-        &self,
-        doc_id: DocId,
-        executor: &Executor,
+        mut doc_bytes: OwnedBytes,
     ) -> crate::Result<D> {
-        let mut doc_bytes = self.get_document_bytes_async(doc_id, executor).await?;
-
         let deserializer =
             BinaryDocumentDeserializer::from_reader(&mut doc_bytes, self.doc_store_version)
                 .map_err(crate::TantivyError::from)?;
         D::deserialize(deserializer).map_err(crate::TantivyError::from)
+    }
+
+    /// Returns the doc ids stored in the same doc store block as `doc_id`.
+    ///
+    /// This does no I/O: the block index is in memory. Documents of the same block can be fetched
+    /// together with [`get_docs_in_block_async`](Self::get_docs_in_block_async).
+    pub fn block_doc_range(&self, doc_id: DocId) -> crate::Result<Range<DocId>> {
+        Ok(self.block_checkpoint(doc_id)?.doc_range)
+    }
+
+    /// Reads the block that holds `doc_ids` and deserializes them, in the given order.
+    ///
+    /// All the documents must be in the same block (see
+    /// [`block_doc_range`](Self::block_doc_range)), otherwise an error is returned without reading
+    /// anything. The block is read and decompressed once, without going through the block cache,
+    /// and dropped when this returns.
+    pub async fn get_docs_in_block_async<D: DocumentDeserialize>(
+        &self,
+        doc_ids: &[DocId],
+        executor: &Executor,
+    ) -> crate::Result<Vec<(DocId, D)>> {
+        let Some(&first_doc_id) = doc_ids.first() else {
+            return Ok(Vec::new());
+        };
+        let checkpoint = self.block_checkpoint(first_doc_id)?;
+        if let Some(doc_id) = doc_ids
+            .iter()
+            .find(|doc_id| !checkpoint.doc_range.contains(doc_id))
+        {
+            return Err(crate::TantivyError::InvalidArgument(format!(
+                "doc {doc_id} is not in the doc store block of doc {first_doc_id}, which holds \
+                 docs {:?}",
+                checkpoint.doc_range
+            )));
+        }
+        let block = self.read_block_async(&checkpoint, executor).await?;
+        let mut docs = Vec::with_capacity(doc_ids.len());
+        for &doc_id in doc_ids {
+            let doc_bytes =
+                Self::get_document_bytes_from_block(block.clone(), doc_id, &checkpoint)?;
+            docs.push((doc_id, self.deserialize_document(doc_bytes)?));
+        }
+        Ok(docs)
     }
 }
 
@@ -463,6 +475,158 @@ mod tests {
     #[test]
     fn test_doc_store_version_ord() {
         assert!(DocStoreVersion::V1 < DocStoreVersion::V2);
+    }
+
+    #[cfg(feature = "quickwit")]
+    mod block_async_reads {
+        use std::future::Future;
+        use std::ops::Range;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use common::{HasLen, OwnedBytes};
+
+        use super::*;
+        use crate::directory::FileHandle;
+        use crate::Executor;
+
+        /// A file whose async reads are counted.
+        #[derive(Debug)]
+        struct CountingFile {
+            inner: FileSlice,
+            num_async_reads: Arc<AtomicUsize>,
+        }
+
+        impl HasLen for CountingFile {
+            fn len(&self) -> usize {
+                self.inner.len()
+            }
+        }
+
+        impl FileHandle for CountingFile {
+            fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+                self.inner.read_bytes_slice(range)
+            }
+
+            fn read_bytes_async<'life0, 'async_trait>(
+                &'life0 self,
+                byte_range: Range<usize>,
+            ) -> Pin<Box<dyn Future<Output = io::Result<OwnedBytes>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.num_async_reads.fetch_add(1, Ordering::SeqCst);
+                    self.inner.slice(byte_range).read_bytes()
+                })
+            }
+        }
+
+        /// Opens a store of 500 docs over several blocks, counting the async reads of its file.
+        fn counting_store() -> (StoreReader, Field, Arc<AtomicUsize>) {
+            let directory = RamDirectory::create();
+            let path = Path::new("store");
+            let writer = directory.open_write(path).unwrap();
+            let schema =
+                write_lorem_ipsum_store(writer, 500, Compressor::default(), BLOCK_SIZE, true);
+            let title = schema.get_field("title").unwrap();
+            let num_async_reads = Arc::new(AtomicUsize::new(0));
+            let counting_file = CountingFile {
+                inner: directory.open_read(path).unwrap(),
+                num_async_reads: num_async_reads.clone(),
+            };
+            let store = StoreReader::open(
+                FileSlice::new(Arc::new(counting_file)),
+                DOCSTORE_CACHE_CAPACITY,
+            )
+            .unwrap();
+            (store, title, num_async_reads)
+        }
+
+        fn block_doc_ranges(store: &StoreReader) -> Vec<Range<DocId>> {
+            store
+                .block_checkpoints()
+                .map(|checkpoint| checkpoint.doc_range)
+                .collect()
+        }
+
+        fn get_docs_in_block(
+            store: &StoreReader,
+            doc_ids: &[DocId],
+        ) -> crate::Result<Vec<(DocId, TantivyDocument)>> {
+            futures::executor::block_on(
+                store.get_docs_in_block_async(doc_ids, &Executor::single_thread()),
+            )
+        }
+
+        fn assert_docs(title: Field, doc_ids: &[DocId], docs: &[(DocId, TantivyDocument)]) {
+            assert_eq!(docs.len(), doc_ids.len());
+            for (&doc_id, (fetched_doc_id, doc)) in doc_ids.iter().zip(docs) {
+                assert_eq!(doc_id, *fetched_doc_id);
+                assert_eq!(
+                    get_text_field(doc, &title),
+                    Some(format!("Doc {doc_id}").as_str())
+                );
+            }
+        }
+
+        #[test]
+        fn test_block_doc_range() {
+            let (store, _title, num_async_reads) = counting_store();
+            let blocks = block_doc_ranges(&store);
+            assert!(blocks.len() >= 3);
+            for block in &blocks {
+                assert_eq!(store.block_doc_range(block.start).unwrap(), *block);
+                assert_eq!(store.block_doc_range(block.end - 1).unwrap(), *block);
+            }
+            let num_docs = blocks.last().unwrap().end;
+            assert!(store.block_doc_range(num_docs).is_err());
+            assert_eq!(num_async_reads.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn test_get_docs_in_block_reads_the_block_once() {
+            let (store, title, num_async_reads) = counting_store();
+            let block = block_doc_ranges(&store)[1].clone();
+            // Any order, duplicates included: the documents come back as asked.
+            let doc_ids = [block.end - 1, block.start, block.start + 1, block.start];
+            let docs = get_docs_in_block(&store, &doc_ids).unwrap();
+            assert_docs(title, &doc_ids, &docs);
+            assert_eq!(num_async_reads.load(Ordering::SeqCst), 1);
+            // The block cache is bypassed.
+            assert_eq!(store.cache.len(), 0);
+            assert_eq!(store.cache_stats().cache_misses, 0);
+
+            // Every document of the block, still a single read.
+            let doc_ids: Vec<DocId> = block.collect();
+            let docs = get_docs_in_block(&store, &doc_ids).unwrap();
+            assert_docs(title, &doc_ids, &docs);
+            assert_eq!(num_async_reads.load(Ordering::SeqCst), 2);
+        }
+
+        #[test]
+        fn test_get_docs_in_block_empty() {
+            let (store, _title, num_async_reads) = counting_store();
+            assert!(get_docs_in_block(&store, &[]).unwrap().is_empty());
+            assert_eq!(num_async_reads.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn test_get_docs_in_block_rejects_docs_of_other_blocks() {
+            let (store, _title, num_async_reads) = counting_store();
+            let blocks = block_doc_ranges(&store);
+            let num_docs = blocks.last().unwrap().end;
+            for doc_ids in [
+                vec![blocks[0].start, blocks[1].start],
+                vec![blocks[1].start, blocks[0].end - 1],
+                vec![num_docs],
+            ] {
+                assert!(get_docs_in_block(&store, &doc_ids).is_err());
+            }
+            assert_eq!(num_async_reads.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]
