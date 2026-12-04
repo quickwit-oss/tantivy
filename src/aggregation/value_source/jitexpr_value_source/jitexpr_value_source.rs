@@ -13,6 +13,10 @@ use crate::DocId;
 
 /// Maximum input dictionary size eligible for per-term-ord memoization ([`TermOrdResults`]).
 const TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 65_536;
+/// Number of memo slots per lazily allocated page (`256 * 16 B = 4 KiB` per page).
+const MEMO_PAGE_SHIFT: usize = 8;
+const MEMO_PAGE_SIZE: usize = 1 << MEMO_PAGE_SHIFT;
+const MEMO_PAGE_MASK: usize = MEMO_PAGE_SIZE - 1;
 
 /// The value source of a jitexpr expression on a segment.
 ///
@@ -54,8 +58,9 @@ enum Evaluation {
 /// Per-term-ord memo of encoded results for a deterministic single-text-input expression.
 ///
 /// Evaluated on first encounter of each term ord, preserving first-seen `Str` interning order.
-/// `slots` (16 bytes/term) is lazily allocated on the first non-null lookup so segments with no
-/// matching docs allocate nothing; null inputs use `no_value` (e.g. for `IS_NULL`).
+/// Uses lazily allocated 4 KiB pages (`MEMO_PAGE_SIZE` slots) so segments with no matching docs
+/// allocate nothing and selective queries on large dictionaries only allocate touched pages; null
+/// inputs use `no_value` (e.g. for `IS_NULL`).
 #[derive(Clone, Copy, Default)]
 enum MemoSlot {
     #[default]
@@ -66,8 +71,8 @@ enum MemoSlot {
 
 struct TermOrdResults {
     num_terms: usize,
-    /// Lazily allocated (empty until first non-null lookup).
-    slots: Box<[MemoSlot]>,
+    /// Lazily allocated directory of 4 KiB pages (empty until first non-null lookup).
+    pages: Box<[Option<Box<[MemoSlot; MEMO_PAGE_SIZE]>>]>,
     /// Cached result for null inputs.
     no_value: MemoSlot,
 }
@@ -76,17 +81,23 @@ impl TermOrdResults {
     fn new(num_terms: usize) -> TermOrdResults {
         TermOrdResults {
             num_terms,
-            slots: Box::default(),
+            pages: Box::default(),
             no_value: MemoSlot::Unknown,
         }
     }
 
     #[inline]
+    fn get_slot(&self, term_ord: u64) -> MemoSlot {
+        let idx = term_ord as usize;
+        self.pages
+            .get(idx >> MEMO_PAGE_SHIFT)
+            .and_then(|page| page.as_deref())
+            .map_or(MemoSlot::Unknown, |page| page[idx & MEMO_PAGE_MASK])
+    }
+
+    #[inline]
     fn is_unknown(&self, term_ord: u64) -> bool {
-        matches!(
-            self.slots.get(term_ord as usize),
-            None | Some(MemoSlot::Unknown)
-        )
+        matches!(self.get_slot(term_ord), MemoSlot::Unknown)
     }
 
     /// Returns the memoized result for `input_value`, computing it with `eval` on first access.
@@ -97,11 +108,7 @@ impl TermOrdResults {
         eval: impl FnOnce() -> Option<u64>,
     ) -> Option<u64> {
         let slot = match input_value {
-            Some(ord) => self
-                .slots
-                .get(ord as usize)
-                .copied()
-                .unwrap_or(MemoSlot::Unknown),
+            Some(ord) => self.get_slot(ord),
             None => self.no_value,
         };
         match slot {
@@ -125,10 +132,14 @@ impl TermOrdResults {
         };
         match input_value {
             Some(ord) => {
-                if self.slots.is_empty() {
-                    self.slots = vec![MemoSlot::Unknown; self.num_terms].into_boxed_slice();
+                if self.pages.is_empty() {
+                    let num_pages = self.num_terms.div_ceil(MEMO_PAGE_SIZE);
+                    self.pages = (0..num_pages).map(|_| None).collect();
                 }
-                self.slots[ord as usize] = slot;
+                let idx = ord as usize;
+                let page = self.pages[idx >> MEMO_PAGE_SHIFT]
+                    .get_or_insert_with(|| Box::new([MemoSlot::Unknown; MEMO_PAGE_SIZE]));
+                page[idx & MEMO_PAGE_MASK] = slot;
             }
             None => self.no_value = slot,
         }
@@ -136,7 +147,9 @@ impl TermOrdResults {
     }
 
     fn clear(&mut self) {
-        self.slots.fill(MemoSlot::Unknown);
+        for page in self.pages.iter_mut().flatten() {
+            page.fill(MemoSlot::Unknown);
+        }
         self.no_value = MemoSlot::Unknown;
     }
 }
@@ -787,7 +800,7 @@ mod tests {
         assert!(memoized.inputs[0].is_cached_terms());
         // Lazily allocated: nothing allocated before the first non-null lookup.
         if let Evaluation::PerTermOrd(ref results) = memoized.evaluation {
-            assert!(results.slots.is_empty());
+            assert!(results.pages.is_empty());
         }
         let mut per_doc = open_value_source(&index, "(UPPER label)");
         per_doc.evaluation = Evaluation::PerDoc;
@@ -815,6 +828,12 @@ mod tests {
         let num_out = per_doc.term_dictionary.num_terms();
         let all_ords: Vec<u64> = (0..num_out).collect();
         assert_eq!(terms(&memoized, &all_ords), terms(&per_doc, &all_ords));
+        // Only touched 256-slot pages (0, 1, 3, 5 out of 6) should be allocated.
+        if let Evaluation::PerTermOrd(ref results) = memoized.evaluation {
+            let allocated = results.pages.iter().filter(|p| p.is_some()).count();
+            assert_eq!(allocated, 4);
+            assert_eq!(results.pages.len(), 6);
+        }
     }
 
     #[test]
@@ -838,7 +857,7 @@ mod tests {
         assert_eq!(cardinality, Cardinality::Full);
         assert_eq!(values, vec![1, 1]);
         if let Evaluation::PerTermOrd(ref results) = source.evaluation {
-            assert!(results.slots.is_empty());
+            assert!(results.pages.is_empty());
         }
     }
 
