@@ -578,7 +578,8 @@ mod tests {
             let directory = RamDirectory::create();
             let path = Path::new("store");
             let writer = directory.open_write(path).unwrap();
-            let schema = write_lorem_ipsum_store(writer, 500, Compressor::Lz4, BLOCK_SIZE, true);
+            let schema =
+                write_lorem_ipsum_store(writer, 500, Compressor::default(), BLOCK_SIZE, true);
             let title = schema.get_field("title").unwrap();
             let num_async_reads = Arc::new(AtomicUsize::new(0));
             let counting_file = CountingFile {
