@@ -289,11 +289,10 @@ impl CachedTerms {
     fn load_transient_ords(&mut self, ords: impl Iterator<Item = u64>) {
         self.missing_ords.clear();
         self.missing_ords.extend(ords);
-        if self.missing_ords.is_empty() {
-            return;
+        if !self.ord_to_idx.is_empty() {
+            self.ord_to_idx.clear();
+            self.arena.clear();
         }
-        self.ord_to_idx.clear();
-        self.arena.clear();
         self.decode_missing_ords();
     }
 
@@ -304,13 +303,7 @@ impl CachedTerms {
 
     /// Decodes a single term into `self.term_bytes` without inserting it into the cache.
     fn decode_single_term(&mut self, term_ord: u64) -> &str {
-        self.term_bytes.clear();
-        let found = self
-            .term_dictionary
-            .ord_to_term(term_ord, &mut self.term_bytes)
-            .expect("fast-field string dictionary is corrupted");
-        assert!(found, "fast-field string dictionary is corrupted");
-        std::str::from_utf8(&self.term_bytes).expect("fast-field string dictionary is corrupted")
+        decode_term_into(&self.term_dictionary, term_ord, &mut self.term_bytes)
     }
 
     /// Returns the term of `term_ord`, decoding it if it is not in the cache.
@@ -323,14 +316,8 @@ impl CachedTerms {
         let idx: usize = match self.ord_to_idx.get(&term_ord) {
             Some(&idx) => idx,
             None => {
-                self.term_bytes.clear();
-                let found = self
-                    .term_dictionary
-                    .ord_to_term(term_ord, &mut self.term_bytes)
-                    .expect("fast-field string dictionary is corrupted");
-                assert!(found, "fast-field string dictionary is corrupted");
-                let term_str = std::str::from_utf8(&self.term_bytes)
-                    .expect("fast-field string dictionary is corrupted");
+                let term_str =
+                    decode_term_into(&self.term_dictionary, term_ord, &mut self.term_bytes);
                 let idx = self.arena.push(term_str);
                 self.ord_to_idx.insert(term_ord, idx);
                 idx
@@ -338,6 +325,19 @@ impl CachedTerms {
         };
         self.arena.get(idx)
     }
+}
+
+fn decode_term_into<'a>(
+    term_dictionary: &Dictionary,
+    term_ord: u64,
+    term_bytes: &'a mut Vec<u8>,
+) -> &'a str {
+    term_bytes.clear();
+    let found = term_dictionary
+        .ord_to_term(term_ord, term_bytes)
+        .expect("fast-field string dictionary is corrupted");
+    assert!(found, "fast-field string dictionary is corrupted");
+    std::str::from_utf8(term_bytes).expect("fast-field string dictionary is corrupted")
 }
 
 #[cfg(test)]

@@ -102,13 +102,19 @@ impl TermOrdResults {
             return *self.no_value.get_or_insert_with(eval);
         };
         let idx = term_ord as usize;
-        if !self.states.is_empty() {
-            match self.states[idx] {
+        if let Some(&state) = self.states.get(idx) {
+            match state {
                 SlotState::Value => return Some(self.values[idx]),
                 SlotState::Null => return None,
                 SlotState::Unknown => {}
             }
         }
+        self.eval_and_store(idx, eval)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eval_and_store(&mut self, idx: usize, eval: impl FnOnce() -> Option<u64>) -> Option<u64> {
         let result = eval();
         if self.states.is_empty() {
             self.allocate();

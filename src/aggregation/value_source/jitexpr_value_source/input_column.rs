@@ -78,6 +78,13 @@ impl InputColumn {
         &self.first_values
     }
 
+    fn load_first_values(&mut self, docs: &[DocId]) {
+        // `first_vals` does not write the entries of the docs without a value: we reset them.
+        self.first_values.clear();
+        self.first_values.resize(docs.len(), None);
+        self.column.first_vals(docs, &mut self.first_values);
+    }
+
     /// Loads `first_values` for `docs` and transiently resolves only the `Str` term ords matching
     /// `is_needed` in a single sorted scan (invalidates `value()`).
     pub(super) fn load_block_transient(
@@ -85,9 +92,7 @@ impl InputColumn {
         docs: &[DocId],
         mut is_needed: impl FnMut(u64) -> bool,
     ) {
-        self.first_values.clear();
-        self.first_values.resize(docs.len(), None);
-        self.column.first_vals(docs, &mut self.first_values);
+        self.load_first_values(docs);
         self.term_resolver.load_transient_ords(
             self.first_values
                 .iter()
@@ -106,7 +111,7 @@ impl InputColumn {
         }
     }
 
-    /// `Str` value for a single term ord decoded without caching (invalidates `value()`).
+    /// `Str` value for a single term ord decoded without caching.
     #[inline]
     pub(super) fn transient_str_value_for_ord(
         &mut self,
@@ -122,10 +127,7 @@ impl InputColumn {
     ///
     /// Panics if the dictionary of a text column is corrupted.
     pub(super) fn load_block(&mut self, docs: &[DocId]) {
-        // `first_vals` does not write the entries of the docs without a value: we reset them.
-        self.first_values.clear();
-        self.first_values.resize(docs.len(), None);
-        self.column.first_vals(docs, &mut self.first_values);
+        self.load_first_values(docs);
         self.term_resolver.load(&self.first_values);
     }
 
