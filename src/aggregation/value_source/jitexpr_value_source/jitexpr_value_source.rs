@@ -217,7 +217,7 @@ impl JitExprValueSource {
                 let input = &mut inputs[0];
                 let term_ord = input.first_value(doc);
                 results.get_or_eval(term_ord, || {
-                    let value = input.decode_str_value(term_ord);
+                    let value = input.decode_single_str(term_ord);
                     // SAFETY: `PerTermOrd` is only selected for a single `Str` input (see `new`).
                     unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
                 })
@@ -288,7 +288,7 @@ impl ValueSource for JitExprValueSource {
                 input.load_block_ords(docs, |ord| results.is_unknown(ord));
                 for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
                     let value_opt = results.get_or_eval(term_ord, || {
-                        let value = input.decoded_str_value(term_ord);
+                        let value = input.get_decoded_str(term_ord);
                         // SAFETY: `PerTermOrd` is only selected for a single `Str` input.
                         unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
                     });

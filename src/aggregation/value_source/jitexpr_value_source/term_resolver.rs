@@ -49,7 +49,7 @@ impl TermResolver {
     }
 
     /// Decodes `ords` in one sorted scan without caching across blocks (no-op for `Full`;
-    /// invalidates `load()`). Read afterwards with `decoded_term()`.
+    /// invalidates `load()`). Read afterwards with `get_decoded_term()`.
     pub(super) fn decode_ords(&mut self, ords: impl Iterator<Item = u64>) {
         if let TermResolver::Cached(cached_terms) = self {
             cached_terms.decode_ords(ords);
@@ -58,21 +58,21 @@ impl TermResolver {
 
     /// Term decoded by `decode_ords()` (or from `Full`).
     #[inline]
-    pub(super) fn decoded_term(&self, term_ord: u64) -> &str {
+    pub(super) fn get_decoded_term(&self, term_ord: u64) -> &str {
         match self {
             TermResolver::None => unreachable!("only text inputs have terms"),
             TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
-            TermResolver::Cached(cached_terms) => cached_terms.decoded_term(term_ord),
+            TermResolver::Cached(cached_terms) => cached_terms.get_decoded_term(term_ord),
         }
     }
 
     /// Decodes a single `term_ord` without inserting into the cache. Panics on corrupt dictionary.
     #[inline]
-    pub(super) fn decode_term(&mut self, term_ord: u64) -> &str {
+    pub(super) fn decode_single_term(&mut self, term_ord: u64) -> &str {
         match self {
             TermResolver::None => unreachable!("only text inputs have terms"),
             TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
-            TermResolver::Cached(cached_terms) => cached_terms.decode_term(term_ord),
+            TermResolver::Cached(cached_terms) => cached_terms.decode_single_term(term_ord),
         }
     }
 
@@ -199,7 +199,7 @@ pub(super) struct CachedTerms {
     arena: TermArena,
     /// Scratch buffer: the term ords of the block missing from the cache.
     missing_ords: Vec<u64>,
-    /// Scratch buffer: the bytes of a term decoded by `term_for_ord` or `decode_term`.
+    /// Scratch buffer: the bytes of a term decoded by `term_for_ord` or `decode_single_term`.
     term_bytes: Vec<u8>,
     /// `doc_term_idx[doc_pos]` is the index in `arena` of the term of the doc at `doc_pos` in the
     /// last block. Meaningless for the docs without a value.
@@ -302,12 +302,12 @@ impl CachedTerms {
     }
 
     #[inline]
-    fn decoded_term(&self, term_ord: u64) -> &str {
+    fn get_decoded_term(&self, term_ord: u64) -> &str {
         self.arena.get(self.ord_to_idx[&term_ord])
     }
 
     /// Decodes a single term into `self.term_bytes` without inserting it into the cache.
-    fn decode_term(&mut self, term_ord: u64) -> &str {
+    fn decode_single_term(&mut self, term_ord: u64) -> &str {
         decode_term_into(&self.term_dictionary, term_ord, &mut self.term_bytes)
     }
 

@@ -117,9 +117,9 @@ impl InputColumn {
     /// Precondition: for `Some(ord)`, `ord` was matched by `should_decode` in the last
     /// `load_block_ords` call.
     #[inline]
-    pub(super) fn decoded_str_value(&self, term_ord: Option<u64>) -> VariableValue<'_> {
+    pub(super) fn get_decoded_str(&self, term_ord: Option<u64>) -> VariableValue<'_> {
         match term_ord {
-            Some(ord) => VariableValue::from(self.term_resolver.decoded_term(ord)),
+            Some(ord) => VariableValue::from(self.term_resolver.get_decoded_term(ord)),
             None => VariableValue::none(),
         }
     }
@@ -128,9 +128,9 @@ impl InputColumn {
     ///
     /// Panics if the dictionary of a text column is corrupted.
     #[inline]
-    pub(super) fn decode_str_value(&mut self, term_ord: Option<u64>) -> VariableValue<'_> {
+    pub(super) fn decode_single_str(&mut self, term_ord: Option<u64>) -> VariableValue<'_> {
         match term_ord {
-            Some(ord) => VariableValue::from(self.term_resolver.decode_term(ord)),
+            Some(ord) => VariableValue::from(self.term_resolver.decode_single_term(ord)),
             None => VariableValue::none(),
         }
     }
