@@ -213,15 +213,9 @@ impl JitExprValueSource {
                 let input = &mut inputs[0];
                 let input_value = input.first_value(doc);
                 results.get_or_eval(input_value, || {
+                    let value = input.transient_str_value_for_ord(input_value);
                     // SAFETY: `PerTermOrd` is only selected for a single `Str` input (see `new`).
-                    unsafe {
-                        eval_single_value(
-                            compiled_fn,
-                            args,
-                            term_dictionary,
-                            input.transient_str_value_for_ord(input_value),
-                        )
-                    }
+                    unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
                 })
             }
             Evaluation::PerDoc => {
@@ -290,16 +284,9 @@ impl ValueSource for JitExprValueSource {
                 input.load_block_transient(docs, |term_ord| results.is_unknown(term_ord));
                 for (&doc, &input_value) in docs.iter().zip(input.first_values()) {
                     let value_opt = results.get_or_eval(input_value, || {
-                        // SAFETY: `PerTermOrd` is only selected for a single `Str` input
-                        // (see `new`).
-                        unsafe {
-                            eval_single_value(
-                                compiled_fn,
-                                args,
-                                term_dictionary,
-                                input.transient_str_value(input_value),
-                            )
-                        }
+                        let value = input.transient_str_value(input_value);
+                        // SAFETY: `PerTermOrd` is only selected for a single `Str` input.
+                        unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
                     });
                     if let Some(value) = value_opt {
                         values.push(value);
