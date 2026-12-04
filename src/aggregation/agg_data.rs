@@ -1221,8 +1221,8 @@ pub(crate) mod value_source_validation {
     ///   columns, and `use_special_missing_agg` rejects it via `require_physical_column` on
     ///   non-text columns.
     /// - Numeric `Key` values (`I64` / `U64` / `F64`) require a numeric column (`I64` / `U64` /
-    ///   `F64`) in `get_missing_val_as_u64_lenient` (rejecting text-only, bool-only, and
-    ///   date-only sources).
+    ///   `F64`) in `get_missing_val_as_u64_lenient` (rejecting text-only, bool-only, and date-only
+    ///   sources).
     fn validate_missing(
         field_name: &str,
         missing: &Option<Key>,
@@ -1515,7 +1515,9 @@ mod tests {
             "t": { "terms": { "field": "computed", "min_doc_count": 0 } }
         }))
         .unwrap();
-        assert!(value_source_validation::validate_aggregations(&terms_min_zero, &registry).is_err());
+        assert!(
+            value_source_validation::validate_aggregations(&terms_min_zero, &registry).is_err()
+        );
 
         // Plain physical fields pass when not shadowed by the registry.
         let physical_multi: Aggregations = serde_json::from_value(json!({
@@ -1581,7 +1583,9 @@ mod tests {
             "bad": { "date_histogram": { "field": "num", "fixed_interval": "1m" } }
         }))
         .unwrap();
-        assert!(value_source_validation::validate_aggregations(&invalid_date_histo, &registry).is_err());
+        assert!(
+            value_source_validation::validate_aggregations(&invalid_date_histo, &registry).is_err()
+        );
 
         // Invalid: string-only computed terms with include, missing, or _key order.
         for bad_terms in [
