@@ -120,8 +120,6 @@ impl TermOrdResults {
         }
     }
 
-    #[cold]
-    #[inline(never)]
     fn eval_and_store(
         &mut self,
         input_value: Option<u64>,
