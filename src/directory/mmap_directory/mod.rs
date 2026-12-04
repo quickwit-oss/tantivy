@@ -303,9 +303,8 @@ impl MmapDirectory {
     }
 }
 
-/// We rely on fs4 for file locking. On Windows & MacOS this
-/// uses BSD locks (`flock`). The lock is released explicitly when
-/// this guard is dropped, as forked children can share the underlying
+/// We rely on fs4 for file locking. The lock is released explicitly
+/// when this guard is dropped, as forked children can share the underlying
 /// open file description until they exec.
 struct ReleaseLockFile {
     _file: File,
@@ -315,7 +314,7 @@ struct ReleaseLockFile {
 impl Drop for ReleaseLockFile {
     fn drop(&mut self) {
         debug!("Releasing lock {:?}", self.path);
-        if let Err(err) = self._file.unlock() {
+        if let Err(err) = fs4::fs_std::FileExt::unlock(&self._file) {
             warn!("Failed to unlock {:?}: {err:?}", self.path);
         }
     }
