@@ -63,7 +63,7 @@ enum MemoSlot {
 struct TermOrdResults {
     num_terms: usize,
     /// Lazily allocated (empty until first non-null lookup).
-    slots: Vec<MemoSlot>,
+    slots: Box<[MemoSlot]>,
     /// Cached result for null inputs.
     no_value: MemoSlot,
 }
@@ -72,7 +72,7 @@ impl TermOrdResults {
     fn new(num_terms: usize) -> TermOrdResults {
         TermOrdResults {
             num_terms,
-            slots: Vec::new(),
+            slots: Box::default(),
             no_value: MemoSlot::Unknown,
         }
     }
@@ -122,7 +122,7 @@ impl TermOrdResults {
         match input_value {
             Some(ord) => {
                 if self.slots.is_empty() {
-                    self.slots.resize(self.num_terms, MemoSlot::Unknown);
+                    self.slots = vec![MemoSlot::Unknown; self.num_terms].into_boxed_slice();
                 }
                 self.slots[ord as usize] = slot;
             }
