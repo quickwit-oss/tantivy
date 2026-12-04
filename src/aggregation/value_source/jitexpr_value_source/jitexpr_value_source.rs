@@ -17,6 +17,7 @@ const TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 65_536;
 const MEMO_PAGE_SIZE: usize = 4_096;
 /// Number of [`MemoSlot`]s per page.
 const MEMO_PAGE_ELEMS: usize = MEMO_PAGE_SIZE / std::mem::size_of::<MemoSlot>();
+// Keep `/` and `%` compiling to bit-shift and mask.
 const _: () = assert!(MEMO_PAGE_ELEMS.is_power_of_two());
 
 /// The value source of a jitexpr expression on a segment.
