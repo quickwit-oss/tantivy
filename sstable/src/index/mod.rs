@@ -239,6 +239,7 @@ impl SSTableIndexBuilder {
     pub(crate) fn shorten_last_block_key_given_next_key(&mut self, next_key: &[u8]) {
         if let Some(last_block) = self.blocks.last_mut() {
             find_shorter_str_in_between(&mut last_block.last_key_or_greater, next_key);
+            last_block.last_key_or_greater.shrink_to_fit();
         }
     }
 
@@ -303,6 +304,20 @@ mod tests {
         test_find_shorter_str_in_between_aux(&[0, 0, 0], &[1]);
         test_find_shorter_str_in_between_aux(&[0, 0, 0], &[0, 0, 1]);
         test_find_shorter_str_in_between_aux(&[0, 0, 255, 255, 255, 0u8], &[0, 1]);
+    }
+
+    #[test]
+    fn test_shorten_last_block_key_releases_unused_capacity() {
+        let large_key = vec![0; 64 * 1024];
+        let original_capacity = large_key.capacity();
+        let mut index_builder = super::SSTableIndexBuilder::default();
+        index_builder.add_block(&large_key, 0..0, 0);
+
+        index_builder.shorten_last_block_key_given_next_key(&[1]);
+
+        let shortened_key = &index_builder.blocks.last().unwrap().last_key_or_greater;
+        assert_eq!(shortened_key.len(), 2);
+        assert!(shortened_key.capacity() < original_capacity);
     }
 
     use proptest::prelude::*;
