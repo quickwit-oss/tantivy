@@ -1,6 +1,6 @@
 use std::io;
 
-use common::VInt;
+use common::{TinySet, VInt};
 
 use crate::directory::OwnedBytes;
 use crate::fieldnorm::FieldNormReader;
@@ -339,11 +339,47 @@ impl BlockSegmentPostings {
         self.block_loaded
     }
 
-    pub(crate) fn load_block(&mut self) {
-        if self.block_is_loaded() {
-            return;
+    #[inline]
+    fn advance_block(&mut self) {
+        self.skip_reader.advance();
+        self.block_max_score_cache = None;
+        self.block_loaded = false;
+    }
+
+    /// Advances past the current block, inserts all subsequent full blocks ending
+    /// before `horizon` into `bitset` without decoding term frequencies, and loads
+    /// the first block reaching `horizon`.
+    #[inline]
+    pub(crate) fn advance_and_fill_bitset_blocks<const N: usize>(
+        &mut self,
+        min_doc: DocId,
+        horizon: DocId,
+        bitset: &mut [TinySet; N],
+    ) {
+        loop {
+            self.advance_block();
+            if self.skip_reader.last_doc_in_block() >= horizon {
+                break;
+            }
+            self.decode_block(false);
+            // `last_doc_in_block() < horizon <= TERMINATED` guarantees a full bitpacked block.
+            let docs: &[DocId; COMPRESSION_BLOCK_SIZE] = self
+                .doc_decoder
+                .output_array()
+                .try_into()
+                .expect("blocks ending before TERMINATED are full bitpacked blocks");
+            insert_block_into_bitset(docs, min_doc, bitset);
         }
+        self.load_block();
+    }
+
+    fn decode_block(&mut self, read_freqs: bool) {
         let offset = self.skip_reader.byte_offset();
+        let freq_decoder_opt = if read_freqs {
+            Some(&mut self.freq_decoder)
+        } else {
+            None
+        };
         match self.skip_reader.block_info() {
             BlockInfo::BitPacked {
                 doc_num_bits,
@@ -353,11 +389,7 @@ impl BlockSegmentPostings {
             } => {
                 decode_bitpacked_block(
                     &mut self.doc_decoder,
-                    if let FreqReadingOption::ReadFreq = self.freq_reading_option {
-                        Some(&mut self.freq_decoder)
-                    } else {
-                        None
-                    },
+                    freq_decoder_opt,
                     &self.data.as_slice()[offset..],
                     self.skip_reader.last_doc_in_previous_block,
                     doc_num_bits,
@@ -366,34 +398,34 @@ impl BlockSegmentPostings {
                 );
             }
             BlockInfo::VInt { num_docs } => {
-                let data = {
-                    if num_docs == 0 {
-                        &[]
-                    } else {
-                        &self.data.as_slice()[offset..]
-                    }
+                let data = if num_docs == 0 {
+                    &[]
+                } else {
+                    &self.data.as_slice()[offset..]
                 };
                 decode_vint_block(
                     &mut self.doc_decoder,
-                    if let FreqReadingOption::ReadFreq = self.freq_reading_option {
-                        Some(&mut self.freq_decoder)
-                    } else {
-                        None
-                    },
+                    freq_decoder_opt,
                     data,
                     self.skip_reader.last_doc_in_previous_block,
                     num_docs as usize,
                 );
             }
         }
+    }
+
+    pub(crate) fn load_block(&mut self) {
+        if self.block_is_loaded() {
+            return;
+        }
+        let read_freqs = matches!(self.freq_reading_option, FreqReadingOption::ReadFreq);
+        self.decode_block(read_freqs);
         self.block_loaded = true;
     }
 
     /// Advance to the next block.
     pub fn advance(&mut self) {
-        self.skip_reader.advance();
-        self.block_loaded = false;
-        self.block_max_score_cache = None;
+        self.advance_block();
         self.load_block();
     }
 
@@ -413,6 +445,55 @@ impl BlockSegmentPostings {
 
     pub(crate) fn skip_reader(&self) -> &SkipReader {
         &self.skip_reader
+    }
+}
+
+/// Sets the bit for `doc` (offset from `min_doc`) in `bitset`.
+///
+/// `% N` is redundant for valid doc IDs (`doc < min_doc + N * 64`) and exists
+/// solely so LLVM can drop bounds checks on `bitset[...]`.
+#[inline(always)]
+pub(crate) fn insert_doc_into_bitset<const N: usize>(
+    doc: DocId,
+    min_doc: DocId,
+    bitset: &mut [TinySet; N],
+) {
+    let delta = doc - min_doc;
+    bitset[((delta / 64) as usize) % N].insert_mut(delta % 64);
+}
+
+/// Inserts all doc IDs of a full posting block into `bitset`.
+///
+/// Caller must ensure every doc lies in `[min_doc, min_doc + N * 64)`.
+#[inline]
+fn insert_block_into_bitset<const N: usize>(
+    docs: &[DocId; COMPRESSION_BLOCK_SIZE],
+    min_doc: DocId,
+    bitset: &mut [TinySet; N],
+) {
+    debug_assert!(docs[0] >= min_doc);
+    debug_assert!(docs[COMPRESSION_BLOCK_SIZE - 1] - min_doc < (N * 64) as DocId);
+    // Dense fast path: accumulate bits per bucket in a register to avoid L1
+    // store-to-load forwarding stalls without mispredicts on sparser blocks.
+    if docs[COMPRESSION_BLOCK_SIZE - 1] - docs[0] < 512 {
+        let mut bucket = (((docs[0] - min_doc) / 64) as usize) % N;
+        let mut bits = TinySet::EMPTY;
+        for &doc in docs {
+            let delta = doc - min_doc;
+            // %N to remove bounds checks
+            let next_bucket = ((delta / 64) as usize) % N;
+            if next_bucket != bucket {
+                bitset[bucket] = bitset[bucket].union(bits);
+                bucket = next_bucket;
+                bits = TinySet::EMPTY;
+            }
+            bits.insert_mut(delta % 64);
+        }
+        bitset[bucket] = bitset[bucket].union(bits);
+        return;
+    }
+    for &doc in docs {
+        insert_doc_into_bitset(doc, min_doc, bitset);
     }
 }
 

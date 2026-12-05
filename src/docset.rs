@@ -19,9 +19,6 @@ pub const COLLECT_BLOCK_BUFFER_LEN: usize = 64;
 /// Number of `TinySet` (64-bit) buckets in a block used by [`DocSet::fill_bitset_block`].
 pub const BLOCK_NUM_TINYBITSETS: usize = 16;
 
-/// Number of doc IDs covered by one block: `BLOCK_NUM_TINYBITSETS * 64 = 1024`.
-pub const BLOCK_WINDOW: u32 = BLOCK_NUM_TINYBITSETS as u32 * 64;
-
 /// Represents an iterable set of sorted doc ids.
 pub trait DocSet: Send {
     /// Goes to the next element.
@@ -168,29 +165,22 @@ pub trait DocSet: Send {
         self.size_hint() as u64
     }
 
-    /// Fills a bitmask representing which documents in `[min_doc, min_doc + BLOCK_WINDOW)` are
+    /// Fills a bitset representing which documents in `[min_doc, min_doc + bitset.len() * 64)` are
     /// present in this docset.
     ///
-    /// The window is divided into `BLOCK_NUM_TINYBITSETS` buckets of 64 docs each.
-    /// Returns the next doc `>= min_doc + BLOCK_WINDOW`, or `TERMINATED` if exhausted.
-    fn fill_bitset_block(
-        &mut self,
-        min_doc: DocId,
-        mask: &mut [TinySet; BLOCK_NUM_TINYBITSETS],
-    ) -> DocId {
-        self.seek(min_doc);
-        let horizon = min_doc + BLOCK_WINDOW;
-        loop {
-            let doc = self.doc();
-            if doc >= horizon {
-                return doc;
-            }
-            let delta = doc - min_doc;
-            mask[(delta / 64) as usize].insert_mut(delta % 64);
-            if self.advance() == TERMINATED {
-                return TERMINATED;
-            }
+    /// Returns the first document at or beyond the window, or `TERMINATED` if exhausted.
+    fn fill_bitset_block(&mut self, min_doc: DocId, bitset: &mut [TinySet]) -> DocId {
+        let horizon = (min_doc + bitset.len() as DocId * 64).min(TERMINATED);
+        let mut doc = self.doc();
+        if doc < min_doc {
+            doc = self.seek(min_doc);
         }
+        while doc < horizon {
+            let delta = doc - min_doc;
+            bitset[(delta / 64) as usize].insert_mut(delta % 64);
+            doc = self.advance();
+        }
+        doc
     }
 
     /// Returns the number documents matching.
@@ -256,12 +246,8 @@ impl DocSet for &mut dyn DocSet {
         (**self).fill_buffer(buffer)
     }
 
-    fn fill_bitset_block(
-        &mut self,
-        min_doc: DocId,
-        mask: &mut [TinySet; BLOCK_NUM_TINYBITSETS],
-    ) -> DocId {
-        (**self).fill_bitset_block(min_doc, mask)
+    fn fill_bitset_block(&mut self, min_doc: DocId, bitset: &mut [TinySet]) -> DocId {
+        (**self).fill_bitset_block(min_doc, bitset)
     }
 
     fn doc(&self) -> u32 {
@@ -306,13 +292,9 @@ impl<TDocSet: DocSet + ?Sized> DocSet for Box<TDocSet> {
         unboxed.fill_buffer(buffer)
     }
 
-    fn fill_bitset_block(
-        &mut self,
-        min_doc: DocId,
-        mask: &mut [TinySet; BLOCK_NUM_TINYBITSETS],
-    ) -> DocId {
+    fn fill_bitset_block(&mut self, min_doc: DocId, bitset: &mut [TinySet]) -> DocId {
         let unboxed: &mut TDocSet = self.borrow_mut();
-        unboxed.fill_bitset_block(min_doc, mask)
+        unboxed.fill_bitset_block(min_doc, bitset)
     }
 
     fn doc(&self) -> DocId {
