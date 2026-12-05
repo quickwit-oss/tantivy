@@ -1,10 +1,11 @@
-use common::HasLen;
 #[cfg(test)]
 use common::OwnedBytes;
+use common::{HasLen, TinySet};
 
 use crate::docset::DocSet;
 use crate::fastfield::AliveBitSet;
 use crate::positions::PositionReader;
+use crate::postings::block_segment_postings::insert_doc_into_bitset;
 use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::postings::{BlockSegmentPostings, Postings};
 use crate::{DocId, TERMINATED};
@@ -199,6 +200,88 @@ impl DocSet for SegmentPostings {
     fn size_hint(&self) -> u32 {
         self.len() as u32
     }
+
+    #[inline(always)]
+    fn fill_bitset_block(&mut self, min_doc: DocId, bitset: &mut [TinySet]) -> DocId {
+        let horizon = (min_doc + bitset.len() as DocId * 64).min(TERMINATED);
+        let mut doc = self.doc();
+        if doc < min_doc {
+            doc = self.seek(min_doc);
+        }
+        if doc >= horizon {
+            return doc;
+        }
+        if let Ok(bitset) = <&mut [TinySet; 64]>::try_from(&mut *bitset) {
+            return self.fill_bitset_array(min_doc, horizon, bitset);
+        }
+        if let Ok(bitset) = <&mut [TinySet; 16]>::try_from(&mut *bitset) {
+            return self.fill_bitset_array(min_doc, horizon, bitset);
+        }
+        while doc < horizon {
+            let delta = doc - min_doc;
+            bitset[(delta / 64) as usize].insert_mut(delta % 64);
+            doc = self.advance();
+        }
+        doc
+    }
+}
+
+/// Inserts docs starting at `start` that are `< horizon` into `bitset`.
+/// Returns `Some((idx, doc))` for the first doc `>= horizon`, or `None` if all docs were `<
+/// horizon`.
+#[inline(always)]
+fn insert_docs_below_horizon<const N: usize>(
+    docs: &[DocId],
+    start: usize,
+    min_doc: DocId,
+    horizon: DocId,
+    bitset: &mut [TinySet; N],
+) -> Option<(usize, DocId)> {
+    for (idx, &doc) in docs.iter().enumerate().skip(start) {
+        if doc >= horizon {
+            return Some((idx, doc));
+        }
+        insert_doc_into_bitset(doc, min_doc, bitset);
+    }
+    None
+}
+
+impl SegmentPostings {
+    #[inline(always)]
+    fn fill_bitset_array<const N: usize>(
+        &mut self,
+        min_doc: DocId,
+        horizon: DocId,
+        bitset: &mut [TinySet; N],
+    ) -> DocId {
+        let docs = self.block_cursor.docs();
+        if let Some((idx, doc)) =
+            insert_docs_below_horizon(docs, self.cur, min_doc, horizon, bitset)
+        {
+            self.cur = idx;
+            return doc;
+        }
+        self.advance_and_fill_bitset_array(min_doc, horizon, bitset)
+    }
+
+    #[inline(never)]
+    fn advance_and_fill_bitset_array<const N: usize>(
+        &mut self,
+        min_doc: DocId,
+        horizon: DocId,
+        bitset: &mut [TinySet; N],
+    ) -> DocId {
+        self.block_cursor
+            .advance_and_fill_bitset_blocks(min_doc, horizon, bitset);
+
+        let docs = self.block_cursor.docs();
+        if let Some((idx, doc)) = insert_docs_below_horizon(docs, 0, min_doc, horizon, bitset) {
+            self.cur = idx;
+            return doc;
+        }
+        self.cur = docs.len();
+        TERMINATED
+    }
 }
 
 impl HasLen for SegmentPostings {
@@ -257,7 +340,7 @@ impl Postings for SegmentPostings {
 #[cfg(test)]
 mod tests {
 
-    use common::HasLen;
+    use common::{HasLen, TinySet};
 
     use super::SegmentPostings;
     use crate::docset::{DocSet, TERMINATED};
@@ -294,5 +377,84 @@ mod tests {
         let all_deleted =
             AliveBitSet::for_test_from_deleted_docs(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 12);
         assert_eq!(docs.doc_freq_given_deletes(&all_deleted), 0);
+    }
+
+    #[test]
+    fn test_fill_bitset_block_with_different_window_sizes() {
+        for (num_docs, stride) in [(1, 3), (128, 3), (256, 3), (300, 3), (300, 20)] {
+            let expected: Vec<u32> = (0..num_docs).map(|i| i * stride + 1).collect();
+
+            for num_buckets in [1, 16, 64] {
+                let mut postings = SegmentPostings::create_from_docs(&expected);
+                let mut actual = Vec::new();
+                let mut min_doc = postings.doc();
+                while min_doc != TERMINATED {
+                    let mut mask = vec![TinySet::EMPTY; num_buckets];
+                    let next_doc = postings.fill_bitset_block(min_doc, &mut mask);
+                    for (bucket, bits) in mask.into_iter().enumerate() {
+                        actual.extend(
+                            bits.into_iter()
+                                .map(|bit| min_doc + bucket as u32 * 64 + bit),
+                        );
+                    }
+                    min_doc = next_doc;
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_fill_bitset_block_preserves_existing_bits_and_resumes_with_freqs() {
+        let doc_freqs: Vec<(u32, u32)> = (0..600).map(|i| (i * 2 + 5, (i % 7) + 1)).collect();
+        let mut postings = SegmentPostings::create_from_docs_and_tfs(&doc_freqs, None);
+
+        // Seek past initial docs and span multiple complete 128-doc blocks.
+        let min_doc = 10;
+        let horizon = min_doc + 16 * 64;
+        let mut mask = vec![TinySet::EMPTY; 16];
+        mask[0].insert_mut(0);
+        let next_doc = postings.fill_bitset_block(min_doc, &mut mask);
+
+        let expected_next = doc_freqs
+            .iter()
+            .copied()
+            .find(|&(doc, _)| doc >= horizon)
+            .unwrap();
+        assert_eq!(next_doc, expected_next.0);
+        assert_eq!(postings.doc(), expected_next.0);
+        assert_eq!(postings.term_freq(), expected_next.1);
+
+        let mut actual = Vec::new();
+        for (bucket, bits) in mask.into_iter().enumerate() {
+            actual.extend(
+                bits.into_iter()
+                    .map(|bit| min_doc + bucket as u32 * 64 + bit),
+            );
+        }
+        let mut expected: Vec<u32> = doc_freqs
+            .iter()
+            .map(|&(doc, _)| doc)
+            .filter(|&doc| (min_doc..horizon).contains(&doc))
+            .collect();
+        expected.insert(0, min_doc);
+        assert_eq!(actual, expected);
+
+        // Empty window leaves cursor unchanged.
+        let mut empty_mask = [];
+        assert_eq!(
+            postings.fill_bitset_block(next_doc, &mut empty_mask),
+            next_doc
+        );
+        assert_eq!(postings.doc(), expected_next.0);
+        assert_eq!(postings.term_freq(), expected_next.1);
+    }
+
+    #[test]
+    fn test_fill_bitset_block_empty_postings() {
+        let mut postings = SegmentPostings::empty();
+        let mut mask = [TinySet::EMPTY; 4];
+        assert_eq!(postings.fill_bitset_block(0, &mut mask), TERMINATED);
+        assert!(mask.iter().all(|bits| bits.is_empty()));
     }
 }

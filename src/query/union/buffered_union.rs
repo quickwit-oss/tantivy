@@ -66,6 +66,21 @@ fn refill<TScorer: Scorer, TScoreCombiner: ScoreCombiner>(
     scorers.retain(|scorer| scorer.doc() != TERMINATED);
 }
 
+#[inline(never)]
+fn refill_bitsets<TScorer: Scorer>(
+    scorers: &mut Vec<TScorer>,
+    bitsets: &mut [TinySet; HORIZON_NUM_TINYBITSETS],
+    min_doc: DocId,
+) {
+    let horizon = (min_doc + HORIZON).min(TERMINATED);
+    for scorer in scorers.iter_mut() {
+        if scorer.doc() < horizon {
+            scorer.fill_bitset_block(min_doc, bitsets);
+        }
+    }
+    scorers.retain(|scorer| scorer.doc() != TERMINATED);
+}
+
 impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> BufferedUnionScorer<TScorer, TScoreCombiner> {
     /// num_docs is the number of documents in the segment.
     pub(crate) fn build(
@@ -103,12 +118,16 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> BufferedUnionScorer<TScorer
             self.window_start_doc = min_doc;
             self.bucket_idx = 0;
             self.doc = min_doc;
-            refill(
-                &mut self.docsets,
-                &mut self.bitsets,
-                &mut self.scores,
-                min_doc,
-            );
+            if TScoreCombiner::REQUIRES_SCORING {
+                refill(
+                    &mut self.docsets,
+                    &mut self.bitsets,
+                    &mut self.scores,
+                    min_doc,
+                );
+            } else {
+                refill_bitsets(&mut self.docsets, &mut self.bitsets, min_doc);
+            }
             true
         } else {
             false
@@ -274,7 +293,8 @@ where
         for bitset in self.bitsets.iter_mut() {
             bitset.clear();
         }
-        while self.refill() {
+        while let Some(min_doc) = self.docsets.iter().map(DocSet::doc).min() {
+            refill_bitsets(&mut self.docsets, &mut self.bitsets, min_doc);
             count += self.bitsets.iter().map(|bitset| bitset.len()).sum::<u32>();
             for bitset in self.bitsets.iter_mut() {
                 bitset.clear();
