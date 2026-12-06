@@ -2,6 +2,11 @@ mod bitpacked;
 mod blockwise_linear;
 mod line;
 mod linear;
+mod min_max;
+#[cfg(test)]
+mod parity_tests;
+#[cfg(test)]
+pub(crate) mod scalar_reference;
 mod stats_collector;
 
 use std::io;
@@ -18,7 +23,7 @@ pub use crate::column_values::u64_based::blockwise_linear::BlockwiseLinearCodec;
 pub use crate::column_values::u64_based::linear::LinearCodec;
 pub use crate::column_values::u64_based::stats_collector::StatsCollector;
 use crate::column_values::{ColumnStats, monotonic_map_column};
-use crate::iterable::Iterable;
+use crate::iterable::{ITERABLE_BLOCK_LEN, Iterable};
 use crate::{ColumnValues, MonotonicallyMappableToU64};
 
 /// A `ColumnCodecEstimator` is in charge of gathering all
@@ -50,6 +55,72 @@ pub trait ColumnCodecEstimator<T = u64>: 'static {
         vals: &mut dyn Iterator<Item = T>,
         wrt: &mut dyn io::Write,
     ) -> io::Result<()>;
+
+    /// Records a block of values; same as calling `collect` on each of them, in order.
+    fn collect_block(&mut self, values: &[u64]) {
+        for &value in values {
+            self.collect(value);
+        }
+    }
+
+    /// Serializes the column, reading the values block by block.
+    ///
+    /// Must write exactly the bytes `serialize` writes for the same values.
+    fn serialize_blocks(
+        &self,
+        stats: &ColumnStats,
+        vals: &dyn Iterable<T>,
+        wrt: &mut dyn io::Write,
+    ) -> io::Result<()> {
+        self.serialize(stats, &mut *vals.boxed_iter(), wrt)
+    }
+}
+
+/// Feeds the values of `vals` to `sink` in blocks of at most `ITERABLE_BLOCK_LEN` values.
+///
+/// This is how the codecs implement their iterator-based `serialize` on top of the block-wise
+/// encoders, so both entry points share one encoder.
+pub(crate) fn for_each_block_of_iter(
+    vals: &mut dyn Iterator<Item = u64>,
+    sink: &mut dyn FnMut(&[u64]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut buffer = [0u64; ITERABLE_BLOCK_LEN];
+    loop {
+        let mut len = 0;
+        for (slot, val) in buffer.iter_mut().zip(&mut *vals) {
+            *slot = val;
+            len += 1;
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        sink(&buffer[..len])?;
+        if len < ITERABLE_BLOCK_LEN {
+            return Ok(());
+        }
+    }
+}
+
+/// Views an `Iterable<T>` as the `Iterable<u64>` of its `to_u64` mapped values.
+struct MappedToU64<'a, T>(&'a dyn Iterable<T>);
+
+impl<T: MonotonicallyMappableToU64> Iterable<u64> for MappedToU64<'_, T> {
+    fn boxed_iter(&self) -> Box<dyn Iterator<Item = u64> + '_> {
+        Box::new(self.0.boxed_iter().map(MonotonicallyMappableToU64::to_u64))
+    }
+
+    fn try_for_each_block(&self, sink: &mut dyn FnMut(&[u64]) -> io::Result<()>) -> io::Result<()> {
+        let mut buffer = [0u64; ITERABLE_BLOCK_LEN];
+        self.0.try_for_each_block(&mut |block: &[T]| {
+            for chunk in block.chunks(ITERABLE_BLOCK_LEN) {
+                for (slot, val) in buffer.iter_mut().zip(chunk) {
+                    *slot = val.to_u64();
+                }
+                sink(&buffer[..chunk.len()])?;
+            }
+            Ok(())
+        })
+    }
 }
 
 /// A column codec describes a column serialization format.
@@ -148,24 +219,33 @@ impl CodecType {
 }
 
 /// Serializes a given column of u64-mapped values.
+///
+/// Two passes over `vals`, each block by block (see [`Iterable::try_for_each_block`]): the
+/// first gathers the column statistics and feeds every candidate codec's estimator, the
+/// second encodes the values with the codec with the smallest estimate.
 pub fn serialize_u64_based_column_values<T: MonotonicallyMappableToU64>(
     vals: &dyn Iterable<T>,
     codec_types: &[CodecType],
     wrt: &mut dyn Write,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    if scalar_reference::use_scalar_reference() {
+        return scalar_reference::serialize_u64_based_column_values_scalar(vals, codec_types, wrt);
+    }
+    let vals = MappedToU64(vals);
     let mut stats_collector = StatsCollector::default();
     let mut estimators: Vec<(CodecType, Box<dyn ColumnCodecEstimator>)> =
         Vec::with_capacity(codec_types.len());
     for &codec_type in codec_types {
         estimators.push((codec_type, codec_type.estimator()));
     }
-    for val in vals.boxed_iter() {
-        let val_u64 = val.to_u64();
-        stats_collector.collect(val_u64);
+    vals.try_for_each_block(&mut |block: &[u64]| {
+        stats_collector.collect_block(block);
         for (_, estimator) in &mut estimators {
-            estimator.collect(val_u64);
+            estimator.collect_block(block);
         }
-    }
+        Ok(())
+    })?;
     for (_, estimator) in &mut estimators {
         estimator.finalize();
     }
@@ -181,11 +261,7 @@ pub fn serialize_u64_based_column_values<T: MonotonicallyMappableToU64>(
             io::Error::new(io::ErrorKind::InvalidData, "No available applicable codec.")
         })?;
     best_codec.to_code().serialize(wrt)?;
-    best_codec_estimator.serialize(
-        &stats,
-        &mut vals.boxed_iter().map(MonotonicallyMappableToU64::to_u64),
-        wrt,
-    )?;
+    best_codec_estimator.serialize_blocks(&stats, &vals, wrt)?;
     Ok(())
 }
 

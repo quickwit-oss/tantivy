@@ -81,6 +81,38 @@ impl StatsCollector {
         self.increment_gcd_opt = Some((gcd, new_divider));
     }
 
+    /// Same as calling [`StatsCollector::collect`] on each value of `values`, in order.
+    ///
+    /// The min/max is computed with the vectorized kernel, and the gcd is only updated while
+    /// it is above 1: once it reaches 1 (the common case for arbitrary data) no value can
+    /// change it any more, so the rest of the column costs no gcd work at all.
+    pub fn collect_block(&mut self, values: &[u64]) {
+        let Some((block_min, block_max)) = super::min_max::min_max_u64(values) else {
+            return;
+        };
+        self.min_max_opt = Some(if let Some((min, max)) = self.min_max_opt {
+            (min.min(block_min), max.max(block_max))
+        } else {
+            (block_min, block_max)
+        });
+        // Same overflow behavior as `collect`'s `+= 1`; a column has at most u32::MAX rows.
+        self.num_rows += values.len() as RowId;
+        for &value in values {
+            if self.gcd_is_one() {
+                break;
+            }
+            self.update_increment_gcd(value);
+        }
+    }
+
+    #[inline]
+    fn gcd_is_one(&self) -> bool {
+        matches!(self.increment_gcd_opt, Some((gcd, _)) if gcd.get() == 1)
+    }
+
+    /// Records one value. The serializer uses `collect_block`; this per-value form is the
+    /// reference it is tested against (and the scalar oracle of the byte-parity tests).
+    #[cfg(test)]
     pub fn collect(&mut self, value: u64) {
         self.min_max_opt = Some(if let Some((min, max)) = self.min_max_opt {
             (min.min(value), max.max(value))
