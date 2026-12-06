@@ -349,7 +349,7 @@ impl BlockSegmentPostings {
     /// Advances past the current block, inserts all subsequent full blocks ending
     /// before `horizon` into `bitset` without decoding term frequencies, and loads
     /// the first block reaching `horizon`.
-    #[inline]
+    #[inline(never)]
     pub(crate) fn advance_and_fill_bitset_blocks<const N: usize>(
         &mut self,
         min_doc: DocId,
@@ -450,8 +450,7 @@ impl BlockSegmentPostings {
 
 /// Sets the bit for `doc` (offset from `min_doc`) in `bitset`.
 ///
-/// `% N` is redundant for valid doc IDs (`doc < min_doc + N * 64`) and exists
-/// solely so LLVM can drop bounds checks on `bitset[...]`.
+/// `% N` exists solely so LLVM can drop bounds checks on `bitset[...]`.
 #[inline(always)]
 pub(crate) fn insert_doc_into_bitset<const N: usize>(
     doc: DocId,
@@ -464,7 +463,7 @@ pub(crate) fn insert_doc_into_bitset<const N: usize>(
 
 /// Inserts all doc IDs of a full posting block into `bitset`.
 ///
-/// Caller must ensure every doc lies in `[min_doc, min_doc + N * 64)`.
+/// Caller must ensure every doc fits in the bitset.
 #[inline]
 fn insert_block_into_bitset<const N: usize>(
     docs: &[DocId; COMPRESSION_BLOCK_SIZE],

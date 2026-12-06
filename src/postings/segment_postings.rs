@@ -226,26 +226,6 @@ impl DocSet for SegmentPostings {
     }
 }
 
-/// Inserts docs starting at `start` that are `< horizon` into `bitset`.
-/// Returns `Some((idx, doc))` for the first doc `>= horizon`, or `None` if all docs were `<
-/// horizon`.
-#[inline(always)]
-fn insert_docs_below_horizon<const N: usize>(
-    docs: &[DocId],
-    start: usize,
-    min_doc: DocId,
-    horizon: DocId,
-    bitset: &mut [TinySet; N],
-) -> Option<(usize, DocId)> {
-    for (idx, &doc) in docs.iter().enumerate().skip(start) {
-        if doc >= horizon {
-            return Some((idx, doc));
-        }
-        insert_doc_into_bitset(doc, min_doc, bitset);
-    }
-    None
-}
-
 impl SegmentPostings {
     #[inline(always)]
     fn fill_bitset_array<const N: usize>(
@@ -254,30 +234,24 @@ impl SegmentPostings {
         horizon: DocId,
         bitset: &mut [TinySet; N],
     ) -> DocId {
-        let docs = self.block_cursor.docs();
-        if let Some((idx, doc)) =
-            insert_docs_below_horizon(docs, self.cur, min_doc, horizon, bitset)
-        {
-            self.cur = idx;
-            return doc;
+        for (idx, &doc) in self.block_cursor.docs().iter().enumerate().skip(self.cur) {
+            if doc >= horizon {
+                self.cur = idx;
+                return doc;
+            }
+            insert_doc_into_bitset(doc, min_doc, bitset);
         }
-        self.advance_and_fill_bitset_array(min_doc, horizon, bitset)
-    }
 
-    #[inline(never)]
-    fn advance_and_fill_bitset_array<const N: usize>(
-        &mut self,
-        min_doc: DocId,
-        horizon: DocId,
-        bitset: &mut [TinySet; N],
-    ) -> DocId {
         self.block_cursor
             .advance_and_fill_bitset_blocks(min_doc, horizon, bitset);
 
         let docs = self.block_cursor.docs();
-        if let Some((idx, doc)) = insert_docs_below_horizon(docs, 0, min_doc, horizon, bitset) {
-            self.cur = idx;
-            return doc;
+        for (idx, &doc) in docs.iter().enumerate() {
+            if doc >= horizon {
+                self.cur = idx;
+                return doc;
+            }
+            insert_doc_into_bitset(doc, min_doc, bitset);
         }
         self.cur = docs.len();
         TERMINATED
