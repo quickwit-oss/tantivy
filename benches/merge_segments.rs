@@ -314,6 +314,49 @@ fn main() {
     let mut runner = BenchRunner::new();
     runner.add_plugin(PeakMemAllocPlugin::new(GLOBAL));
 
+    // Fields with positions: the block path of stacked merges, plus the all-unique-terms
+    // case (one doc per term), where per-term work dominates, for every record option.
+    // `MERGE_BENCH_POSITIONS_ONLY=1` runs only these.
+    // `MERGE_BENCH_POSITIONS_ONLY=unique` runs only the all-unique-terms positions case.
+    if let Some(positions_only) = std::env::var_os("MERGE_BENCH_POSITIONS_ONLY") {
+        let only_unique = positions_only == "unique";
+        let unique_vocab = 8 * 50_000 * 8;
+        let positions = IndexRecordOption::WithFreqsAndPositions;
+        let mut positions_scenarios = Vec::new();
+        if !only_unique {
+            positions_scenarios.push(build_index_with_record_option(8, 50_000, 12, 8, positions));
+            positions_scenarios.push(build_index_with_record_option(
+                8, 50_000, 12, 1_000, positions,
+            ));
+            positions_scenarios.push(build_index_with_record_option(
+                8, 20_000, 100, 5_000, positions,
+            ));
+        }
+        positions_scenarios.push(build_index_with_record_option(
+            8,
+            50_000,
+            8,
+            unique_vocab,
+            positions,
+        ));
+        if !only_unique {
+            for record_option in [IndexRecordOption::Basic, IndexRecordOption::WithFreqs] {
+                positions_scenarios.push(build_index_with_record_option(
+                    8,
+                    50_000,
+                    8,
+                    unique_vocab,
+                    record_option,
+                ));
+            }
+        }
+        for scenario in positions_scenarios {
+            let name = format!("merge_segments positions — {}", scenario.label);
+            bench_merge(&mut runner, name, scenario);
+        }
+        return;
+    }
+
     // Doc-only and freq-only fields: the block remap path of stacked merges.
     let remap_scenarios = vec![
         build_index_with_record_option(8, 50_000, 12, 8, IndexRecordOption::Basic),
