@@ -5,7 +5,6 @@ use common::{HasLen, TinySet};
 use crate::docset::DocSet;
 use crate::fastfield::AliveBitSet;
 use crate::positions::PositionReader;
-use crate::postings::block_segment_postings::insert_doc_into_bitset;
 use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::postings::{BlockSegmentPostings, Postings};
 use crate::{DocId, TERMINATED};
@@ -227,13 +226,13 @@ impl DocSet for SegmentPostings {
 }
 
 impl SegmentPostings {
-    #[inline(always)]
     fn fill_bitset_array<const N: usize>(
         &mut self,
         min_doc: DocId,
         horizon: DocId,
         bitset: &mut [TinySet; N],
     ) -> DocId {
+        // Finish the current block
         for (idx, &doc) in self.block_cursor.docs().iter().enumerate().skip(self.cur) {
             if doc >= horizon {
                 self.cur = idx;
@@ -242,9 +241,23 @@ impl SegmentPostings {
             insert_doc_into_bitset(doc, min_doc, bitset);
         }
 
-        self.block_cursor
-            .advance_and_fill_bitset_blocks(min_doc, horizon, bitset);
+        // Load and process full blocks until we reach the horizon.
+        loop {
+            self.block_cursor.advance_block();
+            if self.block_cursor.skip_reader().last_doc_in_block() >= horizon {
+                break;
+            }
+            // `last_doc_in_block() < horizon <= TERMINATED` guarantees a full bitpacked block.
+            let docs: &[DocId; COMPRESSION_BLOCK_SIZE] = self
+                .block_cursor
+                .decode_block_docs()
+                .try_into()
+                .expect("blocks ending before TERMINATED are full bitpacked blocks");
+            insert_block_into_bitset(docs, min_doc, bitset);
+        }
+        self.block_cursor.load_block();
 
+        // Process the last block, which may be partially filled.
         let docs = self.block_cursor.docs();
         for (idx, &doc) in docs.iter().enumerate() {
             if doc >= horizon {
@@ -255,6 +268,50 @@ impl SegmentPostings {
         }
         self.cur = docs.len();
         TERMINATED
+    }
+}
+
+/// Sets the bit for `doc` (offset from `min_doc`) in `bitset`.
+///
+/// `% N` exists solely to remove bounds checks.
+#[inline(always)]
+fn insert_doc_into_bitset<const N: usize>(doc: DocId, min_doc: DocId, bitset: &mut [TinySet; N]) {
+    let delta = doc - min_doc;
+    bitset[((delta / 64) as usize) % N].insert_mut(delta % 64);
+}
+
+/// Inserts all doc IDs of a posting block into `bitset`.
+///
+/// Caller must ensure every doc fits in the bitset.
+#[inline]
+fn insert_block_into_bitset<const N: usize>(
+    docs: &[DocId; COMPRESSION_BLOCK_SIZE],
+    min_doc: DocId,
+    bitset: &mut [TinySet; N],
+) {
+    debug_assert!(docs[0] >= min_doc);
+    debug_assert!(docs[COMPRESSION_BLOCK_SIZE - 1] - min_doc < (N * 64) as DocId);
+    // Dense fast path: accumulate bits per bucket in a register to avoid L1
+    // store-to-load forwarding stalls without mispredicts on sparser blocks.
+    if docs[COMPRESSION_BLOCK_SIZE - 1] - docs[0] < 512 {
+        let mut bucket = (((docs[0] - min_doc) / 64) as usize) % N;
+        let mut bits = TinySet::EMPTY;
+        for &doc in docs {
+            let delta = doc - min_doc;
+            // %N to remove bounds checks
+            let next_bucket = ((delta / 64) as usize) % N;
+            if next_bucket != bucket {
+                bitset[bucket] = bitset[bucket].union(bits);
+                bucket = next_bucket;
+                bits = TinySet::EMPTY;
+            }
+            bits.insert_mut(delta % 64);
+        }
+        bitset[bucket] = bitset[bucket].union(bits);
+        return;
+    }
+    for &doc in docs {
+        insert_doc_into_bitset(doc, min_doc, bitset);
     }
 }
 
