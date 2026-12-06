@@ -7,7 +7,10 @@ use common::{BinarySerializable, OwnedBytes};
 use fastdivide::DividerU64;
 use tantivy_bitpacker::{BitPacker, BitUnpacker, compute_num_bits};
 
-use crate::column_values::u64_based::{ColumnCodec, ColumnCodecEstimator, ColumnStats};
+use crate::column_values::u64_based::{
+    ColumnCodec, ColumnCodecEstimator, ColumnStats, for_each_block_of_iter,
+};
+use crate::iterable::{ITERABLE_BLOCK_LEN, Iterable};
 use crate::{ColumnValues, MonotonicallyMappableToU64, RowId};
 
 /// A bitpacked column reader. `u8::MAX` uses the bit width stored in the column.
@@ -135,16 +138,75 @@ impl ColumnCodecEstimator for BitpackedCodecEstimator {
         vals: &mut dyn Iterator<Item = u64>,
         wrt: &mut dyn Write,
     ) -> io::Result<()> {
-        stats.serialize(wrt)?;
-        let num_bits = num_bits(stats);
-        let mut bit_packer = BitPacker::new();
-        let divider = DividerU64::divide_by(stats.gcd.get());
-        for val in vals {
-            bit_packer.write(divider.divide(val - stats.min_value), num_bits, wrt)?;
-        }
-        bit_packer.close(wrt)?;
-        Ok(())
+        serialize_with(stats, wrt, &mut |sink| for_each_block_of_iter(vals, sink))
     }
+
+    fn collect_block(&mut self, _values: &[u64]) {}
+
+    fn serialize_blocks(
+        &self,
+        stats: &ColumnStats,
+        vals: &dyn Iterable<u64>,
+        wrt: &mut dyn Write,
+    ) -> io::Result<()> {
+        serialize_with(stats, wrt, &mut |sink| vals.try_for_each_block(sink))
+    }
+}
+
+type BlockSink<'a> = dyn FnMut(&[u64]) -> io::Result<()> + 'a;
+
+/// Writes the stats, then each value as `(val - min_value) / gcd` on `num_bits(stats)` bits.
+///
+/// `for_each_block` feeds the column's values, block by block, to the sink it is given.
+fn serialize_with(
+    stats: &ColumnStats,
+    wrt: &mut dyn Write,
+    for_each_block: &mut dyn FnMut(&mut BlockSink<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    stats.serialize(wrt)?;
+    let num_bits = num_bits(stats);
+    let mut bit_packer = BitPacker::new();
+    let divider = DividerU64::divide_by(stats.gcd.get());
+    let gcd_is_one = stats.gcd.get() == 1;
+    let mut packed = [0u64; ITERABLE_BLOCK_LEN];
+    for_each_block(&mut |block: &[u64]| {
+        for chunk in block.chunks(ITERABLE_BLOCK_LEN) {
+            let packed = &mut packed[..chunk.len()];
+            if gcd_is_one {
+                // Dividing by 1 is the identity: skip the division.
+                for (out, &val) in packed.iter_mut().zip(chunk) {
+                    *out = val - stats.min_value;
+                }
+            } else {
+                for (out, &val) in packed.iter_mut().zip(chunk) {
+                    *out = divider.divide(val - stats.min_value);
+                }
+            }
+            bit_packer.write_batch(packed, num_bits, wrt)?;
+        }
+        Ok(())
+    })?;
+    bit_packer.close(wrt)?;
+    Ok(())
+}
+
+/// The serializer as it was before block-wise encoding (per-value `BitPacker::write`), kept
+/// verbatim as the oracle of the byte-parity tests.
+#[cfg(test)]
+pub(super) fn serialize_scalar_reference(
+    stats: &ColumnStats,
+    vals: &mut dyn Iterator<Item = u64>,
+    wrt: &mut dyn Write,
+) -> io::Result<()> {
+    stats.serialize(wrt)?;
+    let num_bits = num_bits(stats);
+    let mut bit_packer = BitPacker::new();
+    let divider = DividerU64::divide_by(stats.gcd.get());
+    for val in vals {
+        bit_packer.write(divider.divide(val - stats.min_value), num_bits, wrt)?;
+    }
+    bit_packer.close(wrt)?;
+    Ok(())
 }
 
 pub struct BitpackedCodec;

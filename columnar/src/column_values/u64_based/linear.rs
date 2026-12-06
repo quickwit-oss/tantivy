@@ -6,8 +6,10 @@ use tantivy_bitpacker::{BitPacker, BitUnpacker, compute_num_bits};
 use super::ColumnValues;
 use super::line::Line;
 use crate::RowId;
-use crate::column_values::VecColumn;
-use crate::column_values::u64_based::{ColumnCodec, ColumnCodecEstimator, ColumnStats};
+use crate::column_values::u64_based::{
+    ColumnCodec, ColumnCodecEstimator, ColumnStats, for_each_block_of_iter,
+};
+use crate::iterable::{ITERABLE_BLOCK_LEN, Iterable};
 
 const HALF_SPACE: u64 = u64::MAX / 2;
 const LINE_ESTIMATION_BLOCK_LEN: usize = 512;
@@ -96,6 +98,47 @@ impl Default for LinearCodecEstimator {
     }
 }
 
+type BlockSink<'a> = dyn FnMut(&[u64]) -> io::Result<()> + 'a;
+
+impl LinearCodecEstimator {
+    /// Writes the stats, the line, then each value's offset from the line.
+    ///
+    /// `for_each_block` feeds the column's values, block by block, to the sink it is given.
+    fn serialize_with(
+        &self,
+        stats: &ColumnStats,
+        wrt: &mut dyn io::Write,
+        for_each_block: &mut dyn FnMut(&mut BlockSink<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        stats.serialize(wrt)?;
+        let line = self.line.unwrap();
+        let amplitude = self.max_deviation - self.min_deviation;
+        let num_bits = compute_num_bits(amplitude);
+        let linear_params = LinearParams {
+            line,
+            bit_unpacker: BitUnpacker::new(num_bits),
+        };
+        linear_params.serialize(wrt)?;
+        let mut bit_packer = BitPacker::new();
+        // Positions are `u32` (`pos as u32` in the per-value formulation): wrapping.
+        let mut pos = 0u32;
+        let mut offsets = [0u64; ITERABLE_BLOCK_LEN];
+        for_each_block(&mut |block: &[u64]| {
+            for chunk in block.chunks(ITERABLE_BLOCK_LEN) {
+                let offsets = &mut offsets[..chunk.len()];
+                for (offset, &value) in offsets.iter_mut().zip(chunk) {
+                    *offset = value.wrapping_sub(line.eval(pos));
+                    pos = pos.wrapping_add(1);
+                }
+                bit_packer.write_batch(offsets, num_bits, wrt)?;
+            }
+            Ok(())
+        })?;
+        bit_packer.close(wrt)?;
+        Ok(())
+    }
+}
+
 impl ColumnCodecEstimator for LinearCodecEstimator {
     fn finalize(&mut self) {
         if let Some(line) = self.line.as_mut() {
@@ -127,6 +170,72 @@ impl ColumnCodecEstimator for LinearCodecEstimator {
         vals: &mut dyn Iterator<Item = u64>,
         wrt: &mut dyn io::Write,
     ) -> io::Result<()> {
+        self.serialize_with(stats, wrt, &mut |sink| for_each_block_of_iter(vals, sink))
+    }
+
+    fn serialize_blocks(
+        &self,
+        stats: &ColumnStats,
+        vals: &dyn Iterable<u64>,
+        wrt: &mut dyn io::Write,
+    ) -> io::Result<()> {
+        self.serialize_with(stats, wrt, &mut |sink| vals.try_for_each_block(sink))
+    }
+
+    fn collect(&mut self, value: u64) {
+        if let Some(line) = self.line {
+            self.collect_after_line_estimation(&line, value);
+        } else {
+            self.collect_before_line_estimation(value);
+        }
+    }
+
+    fn collect_block(&mut self, mut values: &[u64]) {
+        // Until the line is trained, values are buffered exactly as `collect` would.
+        while self.line.is_none() {
+            let Some((&value, rest)) = values.split_first() else {
+                return;
+            };
+            self.collect_before_line_estimation(value);
+            values = rest;
+        }
+        let Some(line) = self.line else {
+            return;
+        };
+        let (Some(&first), Some(&last)) = (values.first(), values.last()) else {
+            return;
+        };
+        if self.row_id == 0 {
+            self.first_val = first;
+        }
+        self.last_val = last;
+        let mut row_id = self.row_id;
+        let mut min_deviation = self.min_deviation;
+        let mut max_deviation = self.max_deviation;
+        for &value in values {
+            let deviation = value
+                .wrapping_add(HALF_SPACE)
+                .wrapping_sub(line.eval(row_id));
+            min_deviation = min_deviation.min(deviation);
+            max_deviation = max_deviation.max(deviation);
+            row_id += 1u32;
+        }
+        self.row_id = row_id;
+        self.min_deviation = min_deviation;
+        self.max_deviation = max_deviation;
+    }
+}
+
+impl LinearCodecEstimator {
+    /// The serializer as it was before block-wise encoding (per-value `BitPacker::write`),
+    /// kept verbatim as the oracle of the byte-parity tests.
+    #[cfg(test)]
+    pub(super) fn serialize_scalar_reference(
+        &self,
+        stats: &ColumnStats,
+        vals: &mut dyn Iterator<Item = u64>,
+        wrt: &mut dyn io::Write,
+    ) -> io::Result<()> {
         stats.serialize(wrt)?;
         let line = self.line.unwrap();
         let amplitude = self.max_deviation - self.min_deviation;
@@ -146,16 +255,6 @@ impl ColumnCodecEstimator for LinearCodecEstimator {
         Ok(())
     }
 
-    fn collect(&mut self, value: u64) {
-        if let Some(line) = self.line {
-            self.collect_after_line_estimation(&line, value);
-        } else {
-            self.collect_before_line_estimation(value);
-        }
-    }
-}
-
-impl LinearCodecEstimator {
     #[inline]
     fn collect_after_line_estimation(&mut self, line: &Line, value: u64) {
         let interpoled_val: u64 = line.eval(self.row_id);
@@ -173,9 +272,7 @@ impl LinearCodecEstimator {
     fn collect_before_line_estimation(&mut self, value: u64) {
         self.block.push(value);
         if self.block.len() == LINE_ESTIMATION_BLOCK_LEN {
-            let column = VecColumn::from(std::mem::take(&mut self.block));
-            let line = Line::train(&column);
-            self.block = column.into();
+            let line = Line::train_from_slice(&self.block);
             let block = std::mem::take(&mut self.block);
             for val in block {
                 self.collect_after_line_estimation(&line, val);

@@ -46,6 +46,74 @@ impl BitPacker {
         Ok(())
     }
 
+    /// Writes `vals`, each on `num_bits` bits.
+    ///
+    /// The bytes written are exactly those of calling [`BitPacker::write`] on each value in
+    /// order (including for values that do not fit in `num_bits`, which `write` does not mask
+    /// either), and the packer is left in the same state. Completed 64-bit words are staged in
+    /// a stack buffer and handed to `output` in one `write_all` per batch of
+    /// [`Self::BATCH_LEN`] values, instead of one per word.
+    pub fn write_batch<TWrite: io::Write + ?Sized>(
+        &mut self,
+        vals: &[u64],
+        num_bits: u8,
+        output: &mut TWrite,
+    ) -> io::Result<()> {
+        assert!(num_bits <= 64);
+        self.write_batch_dyn(vals, num_bits as u32, output)
+    }
+
+    /// Number of values packed per staging buffer flush in [`BitPacker::write_batch`].
+    pub const BATCH_LEN: usize = 256;
+
+    #[inline(always)]
+    fn write_batch_dyn(
+        &mut self,
+        vals: &[u64],
+        num_bits: u32,
+        output: &mut (impl io::Write + ?Sized),
+    ) -> io::Result<()> {
+        // Each value completes at most one word (`num_bits <= 64`), so a chunk of
+        // `BATCH_LEN` values fits in `BATCH_LEN` words.
+        let mut words = [0u8; Self::BATCH_LEN * 8];
+        let mut mini_buffer = self.mini_buffer;
+        let mut written = self.mini_buffer_written as u32;
+        for chunk in vals.chunks(Self::BATCH_LEN) {
+            let mut num_words = 0usize;
+            for &val in chunk {
+                // Same arithmetic as `write`, with the output word staged instead of written.
+                if written + num_bits > 64 {
+                    mini_buffer |= val.wrapping_shl(written);
+                    words[num_words * 8..num_words * 8 + 8]
+                        .copy_from_slice(&mini_buffer.to_le_bytes());
+                    num_words += 1;
+                    mini_buffer = val.wrapping_shr(64 - written);
+                    written = written + num_bits - 64;
+                } else {
+                    mini_buffer |= val << written;
+                    written += num_bits;
+                    if written == 64 {
+                        words[num_words * 8..num_words * 8 + 8]
+                            .copy_from_slice(&mini_buffer.to_le_bytes());
+                        num_words += 1;
+                        written = 0;
+                        mini_buffer = 0;
+                    }
+                }
+            }
+            if num_words > 0
+                && let Err(err) = output.write_all(&words[..num_words * 8])
+            {
+                self.mini_buffer = mini_buffer;
+                self.mini_buffer_written = written as usize;
+                return Err(err);
+            }
+        }
+        self.mini_buffer = mini_buffer;
+        self.mini_buffer_written = written as usize;
+        Ok(())
+    }
+
     pub fn flush<TWrite: io::Write + ?Sized>(&mut self, output: &mut TWrite) -> io::Result<()> {
         if self.mini_buffer_written > 0 {
             let num_bytes = self.mini_buffer_written.div_ceil(8);
@@ -560,6 +628,91 @@ mod test {
                     );
                 }
             }
+        }
+    }
+
+    /// Packs `vals` with the scalar `write`, `close` and returns the bytes.
+    fn scalar_bytes(prefix: &[(u64, u8)], vals: &[u64], num_bits: u8) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        let mut bitpacker = BitPacker::new();
+        for &(val, bits) in prefix {
+            bitpacker.write(val, bits, &mut buffer).unwrap();
+        }
+        for &val in vals {
+            bitpacker.write(val, num_bits, &mut buffer).unwrap();
+        }
+        bitpacker.close(&mut buffer).unwrap();
+        buffer
+    }
+
+    /// Packs `vals` with `write_batch`, split at `splits`, after the same scalar prefix.
+    fn batch_bytes(prefix: &[(u64, u8)], vals: &[u64], num_bits: u8, splits: &[usize]) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        let mut bitpacker = BitPacker::new();
+        for &(val, bits) in prefix {
+            bitpacker.write(val, bits, &mut buffer).unwrap();
+        }
+        let mut start = 0;
+        for &split in splits {
+            let end = split.clamp(start, vals.len());
+            bitpacker
+                .write_batch(&vals[start..end], num_bits, &mut buffer)
+                .unwrap();
+            start = end;
+        }
+        bitpacker
+            .write_batch(&vals[start..], num_bits, &mut buffer)
+            .unwrap();
+        bitpacker.close(&mut buffer).unwrap();
+        buffer
+    }
+
+    #[test]
+    fn test_write_batch_matches_write_all_bit_widths() {
+        for num_bits in 0u8..=64 {
+            let mask = u64::MAX.checked_shr(64 - num_bits as u32).unwrap_or(0);
+            for len in [0usize, 1, 7, 63, 64, 65, 255, 256, 257, 1000] {
+                let vals: Vec<u64> = (0..len)
+                    .map(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) & mask)
+                    .collect();
+                for prefix in [&[][..], &[(1u64, 1u8)][..], &[(0x1234, 13), (5, 3)][..]] {
+                    assert_eq!(
+                        batch_bytes(prefix, &vals, num_bits, &[]),
+                        scalar_bytes(prefix, &vals, num_bits),
+                        "num_bits={num_bits} len={len} prefix={prefix:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+        #[test]
+        fn test_write_batch_proptest(
+            num_bits in 0u8..=64,
+            raw_vals in proptest::collection::vec(any::<u64>(), 0..1200),
+            unmasked in any::<bool>(),
+            prefix in proptest::collection::vec((any::<u64>(), 0u8..=56), 0..3),
+            splits in proptest::collection::vec(0usize..1200, 0..4),
+        ) {
+            let mask = u64::MAX.checked_shr(64 - num_bits as u32).unwrap_or(0);
+            // `write` does not mask: an oversized value must be packed the same way by both.
+            let vals: Vec<u64> = if unmasked {
+                raw_vals
+            } else {
+                raw_vals.iter().map(|v| v & mask).collect()
+            };
+            let prefix: Vec<(u64, u8)> = prefix
+                .into_iter()
+                .map(|(v, bits)| (v & u64::MAX.checked_shr(64 - bits as u32).unwrap_or(0), bits))
+                .collect();
+            let mut splits = splits;
+            splits.sort_unstable();
+            prop_assert_eq!(
+                batch_bytes(&prefix, &vals, num_bits, &splits),
+                scalar_bytes(&prefix, &vals, num_bits)
+            );
         }
     }
 }
