@@ -22,18 +22,8 @@ impl<TDocSet: DocSet> SimpleUnion<TDocSet, DoNothingCombiner> {
     }
 }
 
-impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> SimpleUnion<TScorer, TScoreCombiner> {
-    pub(crate) fn build_scored(
-        scorers: Vec<TScorer>,
-        score_combiner_fn: impl FnOnce() -> TScoreCombiner,
-        num_docs: u32,
-    ) -> Self {
-        Self::build_with_combiner(scorers, score_combiner_fn(), num_docs)
-    }
-}
-
 impl<TDocSet: DocSet, TScoreCombiner> SimpleUnion<TDocSet, TScoreCombiner> {
-    fn build_with_combiner(
+    pub(crate) fn build_with_combiner(
         mut docsets: Vec<TDocSet>,
         score_combiner: TScoreCombiner,
         num_docs: u32,

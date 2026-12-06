@@ -291,8 +291,7 @@ fn insert_block_into_bitset<const N: usize>(
 ) {
     debug_assert!(docs[0] >= min_doc);
     debug_assert!(docs[COMPRESSION_BLOCK_SIZE - 1] - min_doc < (N * 64) as DocId);
-    // Dense fast path: accumulate bits per bucket in a register to avoid L1
-    // store-to-load forwarding stalls without mispredicts on sparser blocks.
+    // Dense fast path, block spans less than 512 docs
     if docs[COMPRESSION_BLOCK_SIZE - 1] - docs[0] < 512 {
         let mut bucket = (((docs[0] - min_doc) / 64) as usize) % N;
         let mut bits = TinySet::EMPTY;
@@ -308,10 +307,10 @@ fn insert_block_into_bitset<const N: usize>(
             bits.insert_mut(delta % 64);
         }
         bitset[bucket] = bitset[bucket].union(bits);
-        return;
-    }
-    for &doc in docs {
-        insert_doc_into_bitset(doc, min_doc, bitset);
+    } else {
+        for &doc in docs {
+            insert_doc_into_bitset(doc, min_doc, bitset);
+        }
     }
 }
 

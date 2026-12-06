@@ -27,43 +27,21 @@ const SPARSE_UNION_MAX_EXPECTED_HITS_PER_HORIZON: u64 = 128;
 // SimpleUnion scans every child for each hit, even at low match density.
 const SIMPLE_UNION_MAX_CLAUSES: usize = 8;
 
-fn union_strategy_for_estimated_hits(
-    estimated_hits: u32,
+fn choose_union_strategy<TDocSet: DocSet>(
+    scorers: &[TDocSet],
     num_docs: u32,
-    num_clauses: usize,
-    max_hits_per_horizon: u64,
+    may_seek: bool,
 ) -> UnionStrategy {
+    if !may_seek || num_docs == 0 || scorers.len() > SIMPLE_UNION_MAX_CLAUSES {
+        return UnionStrategy::Buffered;
+    }
+    let estimated_hits = estimate_union(scorers.iter().map(DocSet::size_hint), num_docs);
     // This is a heuristic. The crossover also depends on seek patterns.
-    if num_docs > 0
-        && num_clauses <= SIMPLE_UNION_MAX_CLAUSES
-        && u64::from(estimated_hits) * 4_096 <= u64::from(num_docs) * max_hits_per_horizon
+    if estimated_hits as u64 * 4_096 <= num_docs as u64 * SPARSE_UNION_MAX_EXPECTED_HITS_PER_HORIZON
     {
         UnionStrategy::Simple
     } else {
         UnionStrategy::Buffered
-    }
-}
-
-// Inline the callback into each arm so the optimizer can resolve the scorer's vtable.
-#[inline(always)]
-fn with_union<TScorer: Scorer, TScoreCombiner: ScoreCombiner, R>(
-    scorers: Vec<TScorer>,
-    strategy: UnionStrategy,
-    score_combiner_fn: impl Fn() -> TScoreCombiner,
-    num_docs: u32,
-    callback: impl FnOnce(Box<dyn Scorer>) -> R,
-) -> R {
-    match strategy {
-        UnionStrategy::Simple => callback(Box::new(SimpleUnion::build_scored(
-            scorers,
-            score_combiner_fn,
-            num_docs,
-        ))),
-        UnionStrategy::Buffered => callback(Box::new(BufferedUnionScorer::build(
-            scorers,
-            score_combiner_fn,
-            num_docs,
-        ))),
     }
 }
 
@@ -73,13 +51,18 @@ fn build_union<TScorer: Scorer, TScoreCombiner: ScoreCombiner>(
     score_combiner_fn: impl Fn() -> TScoreCombiner,
     num_docs: u32,
 ) -> Box<dyn Scorer> {
-    with_union(
-        scorers,
-        strategy,
-        score_combiner_fn,
-        num_docs,
-        std::convert::identity,
-    )
+    match strategy {
+        UnionStrategy::Simple => Box::new(SimpleUnion::build_with_combiner(
+            scorers,
+            score_combiner_fn(),
+            num_docs,
+        )),
+        UnionStrategy::Buffered => Box::new(BufferedUnionScorer::build(
+            scorers,
+            score_combiner_fn,
+            num_docs,
+        )),
+    }
 }
 
 enum SpecializedScorer {
@@ -133,17 +116,7 @@ where
     if scorers.len() == 1 && !scorers[0].is::<TermScorer>() {
         return SpecializedScorer::Other(scorers.into_iter().next().unwrap()); //< we checked the size beforehand
     }
-    let strategy = if !may_seek {
-        UnionStrategy::Buffered
-    } else {
-        let estimated_hits = estimate_union(scorers.iter().map(DocSet::size_hint), num_docs);
-        union_strategy_for_estimated_hits(
-            estimated_hits,
-            num_docs,
-            scorers.len(),
-            SPARSE_UNION_MAX_EXPECTED_HITS_PER_HORIZON,
-        )
-    };
+    let strategy = choose_union_strategy(&scorers, num_docs, may_seek);
     {
         let is_all_term_queries = scorers.iter().all(|scorer| scorer.is::<TermScorer>());
         if is_all_term_queries {
@@ -715,13 +688,9 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
                     let mut term_scorer = term_scorers.pop().unwrap();
                     for_each_scorer(&mut term_scorer, callback);
                 } else {
-                    with_union(
-                        term_scorers,
-                        strategy,
-                        &self.score_combiner_fn,
-                        num_docs,
-                        |mut scorer| for_each_scorer(scorer.as_mut(), callback),
-                    );
+                    let mut scorer =
+                        build_union(term_scorers, strategy, &self.score_combiner_fn, num_docs);
+                    for_each_scorer(scorer.as_mut(), callback);
                 }
             }
             SpecializedScorer::TermIntersection(term_scorers) => {
@@ -757,15 +726,9 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
                     let mut term_scorer = term_scorers.pop().unwrap();
                     for_each_docset_buffered(&mut term_scorer, &mut buffer, callback);
                 } else {
-                    with_union(
-                        term_scorers,
-                        strategy,
-                        || DoNothingCombiner,
-                        num_docs,
-                        |mut scorer| {
-                            for_each_docset_buffered(scorer.as_mut(), &mut buffer, callback)
-                        },
-                    );
+                    let mut scorer =
+                        build_union(term_scorers, strategy, || DoNothingCombiner, num_docs);
+                    for_each_docset_buffered(scorer.as_mut(), &mut buffer, callback);
                 }
             }
             SpecializedScorer::TermIntersection(term_scorers) => {
@@ -812,13 +775,9 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
                 if TScoreCombiner::SUPPORTS_BLOCK_WAND {
                     super::block_wand(term_scorers, threshold, callback);
                 } else {
-                    with_union(
-                        term_scorers,
-                        strategy,
-                        &self.score_combiner_fn,
-                        num_docs,
-                        |mut scorer| for_each_pruning_scorer(scorer.as_mut(), threshold, callback),
-                    );
+                    let mut scorer =
+                        build_union(term_scorers, strategy, &self.score_combiner_fn, num_docs);
+                    for_each_pruning_scorer(scorer.as_mut(), threshold, callback);
                 }
             }
             // An intersection sums its term scores whatever the combiner:
