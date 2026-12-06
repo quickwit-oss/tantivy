@@ -339,11 +339,28 @@ impl BlockSegmentPostings {
         self.block_loaded
     }
 
-    pub(crate) fn load_block(&mut self) {
-        if self.block_is_loaded() {
-            return;
-        }
+    #[inline]
+    pub(crate) fn advance_block(&mut self) {
+        self.skip_reader.advance();
+        self.block_max_score_cache = None;
+        self.block_loaded = false;
+    }
+
+    /// Decodes the current block's doc IDs without decoding term frequencies.
+    /// Leaves `block_loaded` unchanged so a later `load_block()` still decodes
+    /// frequencies if needed.
+    pub(crate) fn decode_block_docs(&mut self) -> &[DocId] {
+        self.decode_block(false);
+        self.doc_decoder.output_array()
+    }
+
+    fn decode_block(&mut self, read_freqs: bool) {
         let offset = self.skip_reader.byte_offset();
+        let freq_decoder_opt = if read_freqs {
+            Some(&mut self.freq_decoder)
+        } else {
+            None
+        };
         match self.skip_reader.block_info() {
             BlockInfo::BitPacked {
                 doc_num_bits,
@@ -353,11 +370,7 @@ impl BlockSegmentPostings {
             } => {
                 decode_bitpacked_block(
                     &mut self.doc_decoder,
-                    if let FreqReadingOption::ReadFreq = self.freq_reading_option {
-                        Some(&mut self.freq_decoder)
-                    } else {
-                        None
-                    },
+                    freq_decoder_opt,
                     &self.data.as_slice()[offset..],
                     self.skip_reader.last_doc_in_previous_block,
                     doc_num_bits,
@@ -366,34 +379,34 @@ impl BlockSegmentPostings {
                 );
             }
             BlockInfo::VInt { num_docs } => {
-                let data = {
-                    if num_docs == 0 {
-                        &[]
-                    } else {
-                        &self.data.as_slice()[offset..]
-                    }
+                let data = if num_docs == 0 {
+                    &[]
+                } else {
+                    &self.data.as_slice()[offset..]
                 };
                 decode_vint_block(
                     &mut self.doc_decoder,
-                    if let FreqReadingOption::ReadFreq = self.freq_reading_option {
-                        Some(&mut self.freq_decoder)
-                    } else {
-                        None
-                    },
+                    freq_decoder_opt,
                     data,
                     self.skip_reader.last_doc_in_previous_block,
                     num_docs as usize,
                 );
             }
         }
+    }
+
+    pub(crate) fn load_block(&mut self) {
+        if self.block_is_loaded() {
+            return;
+        }
+        let read_freqs = matches!(self.freq_reading_option, FreqReadingOption::ReadFreq);
+        self.decode_block(read_freqs);
         self.block_loaded = true;
     }
 
     /// Advance to the next block.
     pub fn advance(&mut self) {
-        self.skip_reader.advance();
-        self.block_loaded = false;
-        self.block_max_score_cache = None;
+        self.advance_block();
         self.load_block();
     }
 

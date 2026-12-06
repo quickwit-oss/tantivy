@@ -680,7 +680,7 @@ mod tests {
 /// the result against an index which contains all permutations of documents with N fields.
 #[cfg(test)]
 mod proptest_boolean_query {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::BTreeMap;
     use std::ops::{Bound, Range};
 
     use proptest::collection::vec;
@@ -758,10 +758,8 @@ mod proptest_boolean_query {
         }
     }
 
-    fn doc_ids(num_docs: usize, num_fields: usize) -> Range<DocId> {
-        let permutations = 1 << num_fields;
-        let copies = (num_docs as f32 / permutations as f32).ceil() as u32;
-        0..(permutations * copies)
+    fn doc_ids(num_docs: usize) -> Range<DocId> {
+        0..(num_docs as DocId)
     }
 
     fn create_index_with_boolean_permutations(
@@ -781,7 +779,7 @@ mod proptest_boolean_query {
         let index = Index::create_in_ram(schema);
         let mut writer = index.writer_for_tests().unwrap();
 
-        for doc_id in doc_ids(num_docs, num_fields) {
+        for doc_id in doc_ids(num_docs) {
             let mut doc: BTreeMap<_, OwnedValue> = BTreeMap::default();
             for (field_idx, &field) in fields.iter().enumerate() {
                 if (doc_id >> field_idx) & 1 == 1 {
@@ -818,26 +816,31 @@ mod proptest_boolean_query {
 
     #[test]
     fn proptest_boolean_query() {
-        // In the presence of optimizations around buffering, it can take large numbers of
-        // documents to uncover some issues.
+        // Use > 4096 docs so each term spans multiple 128-doc posting blocks, a trailing
+        // VInt block, and multiple BufferedUnionScorer horizons.
         let num_fields = 8;
-        let num_docs = 1 << num_fields;
+        let permutations = 1 << num_fields;
+        let num_docs = 4_500;
         let (index, fields, range_field) =
             create_index_with_boolean_permutations(num_docs, num_fields);
         let searcher = index.reader().unwrap().searcher();
         proptest!(|(ast in arb_boolean_query_ast(num_fields))| {
             let query = ast.to_query(&fields, range_field);
 
-            let mut matching_docs = HashSet::new();
-            for doc_id in doc_ids(num_docs, num_fields) {
-                if ast.matches(doc_id as DocId) {
-                    matching_docs.insert(doc_id as DocId);
-                }
-            }
+            let pattern: Vec<bool> = (0..permutations)
+                .map(|doc_id| ast.matches(doc_id as DocId))
+                .collect();
+            let matching_docs: Vec<DocId> = doc_ids(num_docs)
+                .filter(|&doc_id| pattern[(doc_id as usize) % permutations])
+                .collect();
+
+            let count = searcher.search(&*query, &crate::collector::Count).unwrap();
+            prop_assert_eq!(count, matching_docs.len());
 
             let doc_addresses = searcher.search(&*query, &DocSetCollector).unwrap();
-            let result_docs: HashSet<DocId> =
+            let mut result_docs: Vec<DocId> =
                 doc_addresses.into_iter().map(|doc_address| doc_address.doc_id).collect();
+            result_docs.sort_unstable();
             prop_assert_eq!(result_docs, matching_docs);
         });
     }
