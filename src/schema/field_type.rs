@@ -15,7 +15,7 @@ use crate::schema::custom_options::CustomOptions;
 use crate::schema::facet_options::FacetOptions;
 use crate::schema::{
     DateOptions, Facet, IndexRecordOption, JsonObjectOptions, NumericOptions, OwnedValue,
-    TextFieldIndexing, TextOptions,
+    SSTableTrigramIndexOptions, TextFieldIndexing, TextOptions,
 };
 use crate::time::format_description::well_known::Rfc3339;
 use crate::time::OffsetDateTime;
@@ -337,6 +337,19 @@ impl FieldType {
             FieldType::JsonObject(ref _json_object_options) => false,
             FieldType::IpAddr(ref ip_addr_options) => ip_addr_options.fieldnorms(),
             FieldType::TieBreaker | FieldType::Custom(_) => false,
+        }
+    }
+
+    /// Returns the SSTable trigram block index options for this field, if enabled.
+    pub(crate) fn sstable_trigram_index_options(&self) -> Option<SSTableTrigramIndexOptions> {
+        match self {
+            FieldType::Str(text_options) => text_options
+                .get_indexing_options()
+                .and_then(TextFieldIndexing::sstable_trigram_index),
+            FieldType::JsonObject(json_object_options) => json_object_options
+                .get_text_indexing_options()
+                .and_then(TextFieldIndexing::sstable_trigram_index),
+            _ => None,
         }
     }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use common::bounds::{TransformBound, transform_bound_inner_res};
 use common::file_slice::FileSlice;
-use common::{BinarySerializable, ByteCount, OwnedBytes};
+use common::{BinarySerializable, ByteCount, HasLen, OwnedBytes};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use tantivy_fst::Automaton;
@@ -16,7 +16,11 @@ use tantivy_fst::automaton::AlwaysMatch;
 
 use crate::delta::DeltaKeyComparator;
 use crate::streamer::{Streamer, StreamerBuilder};
-use crate::{BlockAddr, DeltaReader, Reader, SSTable, SSTableIndex, TermOrdinal, VoidSSTable};
+use crate::trigram_index::{self, TrigramBlockIndex};
+use crate::{
+    BlockAddr, DeltaReader, Reader, SSTABLE_VERSION_WITH_TRIGRAM_INDEX, SSTable, SSTableIndex,
+    TermOrdinal, VoidSSTable,
+};
 
 /// An SSTable is a sorted map that associates sorted `&[u8]` keys
 /// to any kind of typed values.
@@ -41,6 +45,8 @@ use crate::{BlockAddr, DeltaReader, Reader, SSTable, SSTableIndex, TermOrdinal, 
 pub struct Dictionary<TSSTable: SSTable = VoidSSTable> {
     pub sstable_slice: FileSlice,
     pub sstable_index: SSTableIndex,
+    pub(crate) trigram_index_slice: Option<FileSlice>,
+    pub(crate) trigram_counts_slice: Option<FileSlice>,
     num_bytes: ByteCount,
     num_terms: u64,
     phantom_data: PhantomData<TSSTable>,
@@ -97,15 +103,67 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         Ok(TSSTable::reader(data))
     }
 
+    fn trigram_index_slice_for(
+        &self,
+        key_range: impl RangeBounds<[u8]>,
+        automaton: &impl Automaton,
+        required_substrings: &[impl AsRef<[u8]>],
+    ) -> Option<&FileSlice> {
+        let slice = self
+            .trigram_index_slice
+            .as_ref()
+            .filter(|_| trigram_index::contains_trigram(required_substrings))?;
+        let block_range = self.block_range(key_range);
+        let (mut num_blocks, mut total_bytes) = (0usize, 0usize);
+        for (block_id, block) in self.sstable_index.get_block_for_automaton(automaton) {
+            if !block_range.contains(&block_id) {
+                continue;
+            }
+            num_blocks += 1;
+            total_bytes += block.byte_range.len();
+            if num_blocks > 1 && total_bytes > slice.len() {
+                return Some(slice);
+            }
+        }
+        None
+    }
+
+    /// Asynchronously reads the trigram block index and returns the sorted SSTable block IDs
+    /// containing every stored trigram across `required_substrings`, or `None` when no stored
+    /// trigram applies or the FST already narrows to few enough blocks.
+    pub async fn trigram_candidate_block_ids_async(
+        &self,
+        key_range: impl RangeBounds<[u8]>,
+        automaton: &impl Automaton,
+        required_substrings: &[impl AsRef<[u8]>],
+    ) -> io::Result<Option<Vec<u32>>> {
+        let Some(slice) = self.trigram_index_slice_for(key_range, automaton, required_substrings)
+        else {
+            return Ok(None);
+        };
+        let bytes = slice.read_bytes_async().await?;
+        TrigramBlockIndex::open(&bytes)?.candidate_block_ids(required_substrings)
+    }
+
     pub(crate) async fn sstable_delta_reader_for_key_range_async(
         &self,
         key_range: impl RangeBounds<[u8]>,
         limit: Option<u64>,
         automaton: &impl Automaton,
+        required_substrings: &[impl AsRef<[u8]>],
         merge_holes_under_bytes: usize,
     ) -> io::Result<DeltaReader<TSSTable::ValueReader>> {
-        let match_all = automaton.will_always_match(&automaton.start());
-        if match_all {
+        let candidate_block_ids = self
+            .trigram_candidate_block_ids_async(
+                (key_range.start_bound(), key_range.end_bound()),
+                automaton,
+                required_substrings,
+            )
+            .await?;
+        if candidate_block_ids.as_deref() == Some(&[]) {
+            return Ok(DeltaReader::empty());
+        }
+        if automaton.will_always_match(&automaton.start()) && candidate_block_ids.is_none() {
             let slice = self.file_slice_for_range(key_range, limit);
             let data = slice.read_bytes_async().await?;
             Ok(TSSTable::delta_reader(data))
@@ -113,6 +171,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
             let blocks = stream::iter(self.get_block_iterator_for_range_and_automaton(
                 key_range,
                 automaton,
+                candidate_block_ids.as_deref(),
                 merge_holes_under_bytes,
             ));
             let data = blocks
@@ -138,16 +197,35 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         key_range: impl RangeBounds<[u8]>,
         limit: Option<u64>,
         automaton: &impl Automaton,
+        required_substrings: &[impl AsRef<[u8]>],
     ) -> io::Result<DeltaReader<TSSTable::ValueReader>> {
-        let match_all = automaton.will_always_match(&automaton.start());
-        if match_all {
+        let candidate_block_ids = match self.trigram_index_slice_for(
+            (key_range.start_bound(), key_range.end_bound()),
+            automaton,
+            required_substrings,
+        ) {
+            Some(slice) => {
+                let bytes = slice.read_bytes()?;
+                TrigramBlockIndex::open(&bytes)?.candidate_block_ids(required_substrings)?
+            }
+            None => None,
+        };
+        if candidate_block_ids.as_deref() == Some(&[]) {
+            return Ok(DeltaReader::empty());
+        }
+        if automaton.will_always_match(&automaton.start()) && candidate_block_ids.is_none() {
             let slice = self.file_slice_for_range(key_range, limit);
             let data = slice.read_bytes()?;
             Ok(TSSTable::delta_reader(data))
         } else {
             // if operations are sync, we assume latency is almost null, and there is no point in
             // merging across holes
-            let blocks = self.get_block_iterator_for_range_and_automaton(key_range, automaton, 0);
+            let blocks = self.get_block_iterator_for_range_and_automaton(
+                key_range,
+                automaton,
+                candidate_block_ids.as_deref(),
+                0,
+            );
             let data = blocks
                 .map(|block_addr| {
                     let first_ordinal = block_addr.first_ordinal;
@@ -250,12 +328,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         self.sstable_slice.slice((start_bound, end_bound))
     }
 
-    fn get_block_iterator_for_range_and_automaton<'a>(
-        &'a self,
-        key_range: impl RangeBounds<[u8]>,
-        automaton: &'a impl Automaton,
-        merge_holes_under_bytes: usize,
-    ) -> impl Iterator<Item = BlockAddr> + 'a {
+    fn block_range(&self, key_range: impl RangeBounds<[u8]>) -> std::ops::RangeInclusive<u64> {
         let lower_bound = match key_range.start_bound() {
             Bound::Included(key) | Bound::Excluded(key) => {
                 self.sstable_index.locate_with_key(key).unwrap_or(u64::MAX)
@@ -269,10 +342,25 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
             }
             Bound::Unbounded => u64::MAX,
         };
-        let block_range = lower_bound..=upper_bound;
+        lower_bound..=upper_bound
+    }
+
+    fn get_block_iterator_for_range_and_automaton<'a>(
+        &'a self,
+        key_range: impl RangeBounds<[u8]>,
+        automaton: &'a impl Automaton,
+        candidate_block_ids: Option<&'a [u32]>,
+        merge_holes_under_bytes: usize,
+    ) -> impl Iterator<Item = BlockAddr> + 'a {
+        let block_range = self.block_range(key_range);
         self.sstable_index
             .get_block_for_automaton(automaton)
-            .filter(move |(block_id, _)| block_range.contains(block_id))
+            .filter(move |(block_id, _)| {
+                block_range.contains(block_id)
+                    && candidate_block_ids.is_none_or(|candidates| {
+                        candidates.binary_search(&(*block_id as u32)).is_ok()
+                    })
+            })
             .map(|(_, block_addr)| block_addr)
             .coalesce(move |first, second| {
                 if first.byte_range.end + merge_holes_under_bytes >= second.byte_range.start {
@@ -294,18 +382,51 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         let index_offset = u64::deserialize(&mut footer_len_bytes)?;
         let num_terms = u64::deserialize(&mut footer_len_bytes)?;
         let version = u32::deserialize(&mut footer_len_bytes)?;
-        let (sstable_slice, index_slice) = main_slice.split(index_offset as usize);
-        let sstable_index_bytes = index_slice.read_bytes()?;
 
+        let (sstable_slice, index_slice, trigram_index_slice, trigram_counts_slice) =
+            if version == SSTABLE_VERSION_WITH_TRIGRAM_INDEX {
+                let (body_slice, offsets_slice) = main_slice.split_from_end(16);
+                let mut offsets_bytes = offsets_slice.read_bytes()?;
+                let trigram_index_offset = u64::deserialize(&mut offsets_bytes)?;
+                let trigram_counts_offset = u64::deserialize(&mut offsets_bytes)?;
+                let (sstable_slice, rest) = body_slice.split(index_offset as usize);
+                let (index_slice, trigram_rest) =
+                    rest.split((trigram_index_offset - index_offset) as usize);
+                let (trigram_index_slice, trigram_counts_slice) =
+                    trigram_rest.split((trigram_counts_offset - trigram_index_offset) as usize);
+                (
+                    sstable_slice,
+                    index_slice,
+                    (!trigram_index_slice.is_empty()).then_some(trigram_index_slice),
+                    (!trigram_counts_slice.is_empty()).then_some(trigram_counts_slice),
+                )
+            } else {
+                let (sstable_slice, index_slice) = main_slice.split(index_offset as usize);
+                (sstable_slice, index_slice, None, None)
+            };
+
+        let sstable_index_bytes = index_slice.read_bytes()?;
         let sstable_index = SSTableIndex::open(version, index_offset, sstable_index_bytes)?;
 
         Ok(Dictionary {
             sstable_slice,
             sstable_index,
+            trigram_index_slice,
+            trigram_counts_slice,
             num_bytes,
             num_terms,
             phantom_data: PhantomData,
         })
+    }
+
+    /// Returns the stored per-trigram counts indexed by [`crate::trigram_to_id`],
+    /// or `None` when this dictionary has no stored trigram counts.
+    pub fn trigram_counts(&self) -> io::Result<Option<Vec<u32>>> {
+        let Some(slice) = &self.trigram_counts_slice else {
+            return Ok(None);
+        };
+        let bytes = slice.read_bytes()?;
+        trigram_index::decode_trigram_counts(&bytes).map(Some)
     }
 
     /// Creates a term dictionary from the supplied bytes.
