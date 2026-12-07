@@ -2,6 +2,7 @@ mod cache;
 mod compile_fn_builder;
 mod compiled_fn;
 mod error;
+mod str_to_f64;
 mod string_arena;
 mod typed_expr;
 mod typed_expr_serialize;
@@ -17,6 +18,9 @@ use cranelift::codegen::ir::{
 };
 use cranelift::frontend::FunctionBuilder;
 pub use error::CompileError;
+pub(crate) use str_to_f64::{
+    declare_native_function as declare_str_to_f64, register_jit_symbol as register_str_to_f64,
+};
 #[cfg(test)]
 pub(crate) use string_arena::STRING_ARENA_CAPACITY;
 pub use string_arena::StringArena;
@@ -124,6 +128,10 @@ impl LoweringContext<'_> {
             TypedExprAst::Coerce { target_type, expr } => {
                 let source_type = expr.return_type;
                 let lowered = self.compile_expr(expr, builder)?;
+                if source_type == VarType::Str && *target_type == VarType::F64 {
+                    // Needs a native call, and makes the result absent if parsing fails.
+                    return Ok(str_to_f64::lower_str_to_f64(lowered, self, builder));
+                }
                 let value = lower_coercion(lowered.value, source_type, *target_type, builder)?;
                 Ok(LoweredValue {
                     value,
@@ -251,6 +259,78 @@ mod tests {
 
         assert_eq!(unsafe { output.as_bool() }, Some(true));
         assert_eq!(string_arena.used_bytes(), 1);
+    }
+
+    #[test]
+    fn test_str_fn_coerced_to_f64_inside_numeric_expressions() {
+        let var_types = HashMap::from([("msg", VarType::Str)]);
+        let eval_f64 = |expr: &str, input: Option<&str>| -> Option<f64> {
+            let untyped = crate::ast::deserialize(expr).unwrap();
+            let compiled = compile(&untyped, &var_types).unwrap();
+            assert_eq!(compiled.result_type(), VarType::F64, "{expr}");
+            let mut arena = StringArena::new();
+            let arg = match input {
+                Some(s) => VariableValue::some(s),
+                None => VariableValue::none(),
+            };
+            // SAFETY: single Str input, nullable F64 output.
+            unsafe { compiled.call(&[arg], &mut arena).as_f64() }
+        };
+
+        let add = r#"(ADD (REGEXP_EXTRACT msg "latency=(\\S+)" 1u64) 1i64)"#;
+        assert_eq!(eval_f64(add, Some("latency=12.5")), Some(13.5));
+        assert_eq!(eval_f64(add, Some("latency=-3")), Some(-2.0));
+        assert_eq!(eval_f64(add, Some("latency=abc")), None);
+        assert_eq!(eval_f64(add, Some("latency=NaN")), None);
+        assert_eq!(eval_f64(add, Some("latency=inf")), None);
+        assert_eq!(eval_f64(add, Some("latency=1e309")), None);
+        assert_eq!(eval_f64(add, Some("no match")), None);
+        assert_eq!(eval_f64(add, None), None);
+
+        // Negative zero is folded to +0.0.
+        let abs = r#"(ABS (REGEXP_EXTRACT msg "v=(\\S+)" 1u64))"#;
+        assert_eq!(eval_f64(abs, Some("v=-4.5")), Some(4.5));
+        let zero = eval_f64(abs, Some("v=-0.0")).unwrap();
+        assert_eq!(zero, 0.0);
+        assert!(zero.is_sign_positive());
+
+        // Division and trimmed strings (`TRIM` strips its delimiter once per side).
+        let div = r#"(DIVIDE (TRIM msg " " "both") 2i64)"#;
+        assert_eq!(eval_f64(div, Some(" 10 ")), Some(5.0));
+        assert_eq!(eval_f64(div, Some("  10  ")), None);
+        assert_eq!(eval_f64(div, Some(" nope ")), None);
+
+        // Two arena-allocated string coercions (`CONCAT`) in one expression.
+        let both = r#"(ADD (CONCAT "" "false" msg ".5") (CONCAT "" "false" msg ".5"))"#;
+        assert_eq!(eval_f64(both, Some("7")), Some(15.0));
+
+        // Integer-returning numeric functions (`CEIL`, `ROUND`) also accept coerced strings.
+        let ceil_expr =
+            crate::ast::deserialize(r#"(CEIL (REGEXP_EXTRACT msg "v=(\\S+)" 1u64))"#).unwrap();
+        let ceil_fn = compile(&ceil_expr, &var_types).unwrap();
+        assert_eq!(ceil_fn.result_type(), VarType::I64);
+        let mut arena = StringArena::new();
+        assert_eq!(
+            unsafe {
+                ceil_fn
+                    .call(&[VariableValue::some("v=2.3")], &mut arena)
+                    .as_i64()
+            },
+            Some(3)
+        );
+        assert_eq!(
+            unsafe {
+                ceil_fn
+                    .call(&[VariableValue::some("v=bad")], &mut arena)
+                    .as_i64()
+            },
+            None
+        );
+
+        // Bare variables are NOT coerced from Str to F64.
+        let bare_var = crate::ast::deserialize("(ADD msg 1i64)").unwrap();
+        let bare_fn = compile(&bare_var, &var_types).unwrap();
+        assert_eq!(bare_fn.result_type(), VarType::None);
     }
 
     #[test]

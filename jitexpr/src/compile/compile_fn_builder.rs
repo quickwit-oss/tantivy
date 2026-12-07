@@ -190,7 +190,15 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                 }
             }
             UntypedExpr::FnCall { function, args } => {
-                function.call_with_types(args, target_type_set, self)
+                let typed_expr = function.call_with_types(args, target_type_set, self)?;
+                if typed_expr.return_type == VarType::Str
+                    && target_type_set.f64
+                    && !target_type_set.string
+                {
+                    Ok(typed_expr.coerce(VarType::F64))
+                } else {
+                    Ok(typed_expr)
+                }
             }
         }
     }

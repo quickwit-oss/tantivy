@@ -751,6 +751,28 @@ mod tests {
     }
 
     #[test]
+    fn test_mixed_str_and_numeric_jitexpr_in_aggs() {
+        let index = create_latency_index();
+        let result = run_agg(
+            &index,
+            &[(
+                "#latency_sec",
+                r#"(DIVIDE (REGEXP_EXTRACT msg "latency=(\\w+)" 1u64) 1000f64)"#,
+            )],
+            json!({
+                "s": { "stats": { "field": "#latency_sec" } },
+                "with_missing": { "stats": { "field": "#latency_sec", "missing": 0.0 } }
+            }),
+        );
+        assert_eq!(result["s"]["count"], 2);
+        assert!((result["s"]["sum"].as_f64().unwrap() - 0.042).abs() < 1e-12);
+        assert!((result["s"]["min"].as_f64().unwrap() - 0.012).abs() < 1e-12);
+        assert!((result["s"]["max"].as_f64().unwrap() - 0.030).abs() < 1e-12);
+        assert_eq!(result["with_missing"]["count"], 5);
+        assert!((result["with_missing"]["sum"].as_f64().unwrap() - 0.042).abs() < 1e-12);
+    }
+
+    #[test]
     fn test_multivalued_inputs_use_first_value() {
         let mut schema_builder = Schema::builder();
         let number = schema_builder.add_u64_field("number", FAST);

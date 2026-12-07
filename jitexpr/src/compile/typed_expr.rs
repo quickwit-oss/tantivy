@@ -56,6 +56,12 @@ impl TypedExpr {
                 {
                     TypedExprAst::Literal(TypedLiteral::I64(value.get() as i64))
                 }
+                (TypedExprAst::Literal(TypedLiteral::String(value)), VarType::F64)
+                    if value.parse::<f64>().ok().and_then(SafeF64::new).is_some() =>
+                {
+                    let parsed = value.parse::<f64>().ok().and_then(SafeF64::new).unwrap();
+                    TypedExprAst::Literal(TypedLiteral::F64(parsed))
+                }
                 (ast, target_type) => TypedExprAst::Coerce {
                     target_type,
                     expr: Box::new(TypedExpr { return_type, ast }),

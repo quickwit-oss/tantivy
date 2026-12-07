@@ -215,7 +215,17 @@ pub(crate) fn infer_types_aux<'a>(
             }
         }
         UntypedExpr::FnCall { function, args } => {
-            function.infer_types(args, target_inferred_type, inferred_types_res)
+            match function.infer_types(args, target_inferred_type, inferred_types_res) {
+                Err(TypeError::WrongFunctionReturnType { got, .. })
+                    if got == InferredTypeSet::STRING
+                        && target_inferred_type.f64
+                        && !target_inferred_type.string =>
+                {
+                    function.infer_types(args, InferredTypeSet::STRING, inferred_types_res)?;
+                    Ok(InferredTypeSet::F64)
+                }
+                result => result,
+            }
         }
     }
 }

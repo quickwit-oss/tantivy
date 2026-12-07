@@ -66,26 +66,13 @@ impl FnCall for AbsFnCall {
         context: &mut CompileFnBuilder<'_, '_>,
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
-        let target_types = match &args[0] {
-            UntypedExpr::Literal(literal) => {
-                let declared = literal.types();
-                let constrained = declared.intersect(target_type_set);
-                if constrained.is_none() {
-                    InferredTypeSet::NUMERICAL.intersect(target_type_set)
-                } else {
-                    constrained
-                }
-            }
-            UntypedExpr::Variable(variable) => context
-                .variable_types()
-                .get(variable.as_ref())
-                .copied()
-                .map(InferredTypeSet::singleton)
-                .unwrap_or(InferredTypeSet::NONE)
-                .intersect(target_type_set),
-            _ => InferredTypeSet::NUMERICAL.intersect(target_type_set),
-        };
-        let return_type = select_return_type(with_float_fallback(target_types));
+        let arg_types = crate::ast::infer_type_with_variable_types(
+            &args[0],
+            InferredTypeSet::NUMERICAL,
+            context.variable_types(),
+        )?;
+        let return_type =
+            select_return_type(with_float_fallback(arg_types.intersect(target_type_set)));
         let arg = context.apply_types(&args[0], InferredTypeSet::singleton(return_type))?;
         if arg.return_type == VarType::None {
             return Ok(TypedExpr::none());

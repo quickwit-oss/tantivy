@@ -90,11 +90,11 @@ impl FnCall for RegexpExtractFnCall {
 
     fn call_with_types(
         args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
+        _target_type_set: InferredTypeSet,
         context: &mut CompileFnBuilder<'_, '_>,
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
-        let haystack = context.apply_types(&args[0], target_type_set)?;
+        let haystack = context.apply_types(&args[0], InferredTypeSet::STRING)?;
         if haystack.return_type != VarType::Str {
             return Ok(TypedExpr::none());
         }
