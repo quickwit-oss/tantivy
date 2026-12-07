@@ -78,13 +78,7 @@ impl FnCall for SplitBeforeFnCall {
         target_type: InferredTypeSet,
         inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        if target_type.intersect(InferredTypeSet::STRING).is_none() {
-            return Err(TypeError::WrongFunctionReturnType {
-                function: Function::SplitBefore,
-                expected: target_type,
-                got: InferredTypeSet::STRING,
-            });
-        }
+        let return_type = super::infer_str_return_type(Function::SplitBefore, target_type)?;
         if !(2..=3).contains(&args.len()) {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::SplitBefore,
@@ -97,7 +91,7 @@ impl FnCall for SplitBeforeFnCall {
         if let Some(occurrence) = args.get(2) {
             crate::ast::infer_types_aux(occurrence, InferredTypeSet::I64, inferred_types)?;
         }
-        Ok(InferredTypeSet::STRING)
+        Ok(return_type)
     }
 
     fn call_with_types(

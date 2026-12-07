@@ -67,13 +67,54 @@ pub(super) fn apply_types(
     args: &[UntypedExpr],
     context: &mut CompileFnBuilder<'_, '_>,
 ) -> Result<Box<[TypedExpr]>, CompileError> {
-    args.iter()
-        .map(|arg| match arg {
-            UntypedExpr::Literal(literal) => context.apply_types(arg, literal.types()),
-            _ => context.apply_types(arg, ORDERED_TYPES),
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Vec::into_boxed_slice)
+    let mut apply = |arg: &UntypedExpr| match arg {
+        UntypedExpr::Literal(literal) => context.apply_types(arg, literal.types()),
+        _ => context.apply_types(arg, ORDERED_TYPES),
+    };
+    let lhs = apply(&args[0])?;
+    let rhs = apply(&args[1])?;
+    Ok(coerce_str_fn_against_number(args, lhs, rhs))
+}
+
+/// Returns true if `expr` is a function call whose result is produced by a string function (not a
+/// bare variable, string literal, or `IF` over bare variables).
+pub(super) fn is_str_fn_expr(expr: &UntypedExpr) -> bool {
+    match expr {
+        UntypedExpr::FnCall {
+            function: Function::If,
+            args,
+        } => args.len() == 3 && (is_str_fn_expr(&args[1]) || is_str_fn_expr(&args[2])),
+        UntypedExpr::FnCall { .. } => true,
+        UntypedExpr::Literal(_) | UntypedExpr::Variable(_) => false,
+    }
+}
+
+/// When comparing a string-returning function call against a numeric operand, coerces the string
+/// function result to `F64` so e.g. `(GT (REGEXP_EXTRACT msg ...) 20f64)` and
+/// `(EQ (REGEXP_EXTRACT msg ...) 30i64)` compare numerically.
+///
+/// String literals (`"30"`) and bare `Str` variables are left untouched so `(EQ 1i64 "1")` stays
+/// `false` and mixed-type columns are not hijacked.
+pub(super) fn coerce_str_fn_against_number(
+    untyped_args: &[UntypedExpr],
+    lhs: TypedExpr,
+    rhs: TypedExpr,
+) -> Box<[TypedExpr]> {
+    let lhs_str_fn = is_str_fn_expr(&untyped_args[0]) && lhs.return_type == VarType::Str;
+    let rhs_str_fn = is_str_fn_expr(&untyped_args[1]) && rhs.return_type == VarType::Str;
+    let lhs_num = is_numerical(lhs.return_type);
+    let rhs_num = is_numerical(rhs.return_type);
+    let lhs = if lhs_str_fn && rhs_num {
+        lhs.coerce(VarType::F64)
+    } else {
+        lhs
+    };
+    let rhs = if rhs_str_fn && lhs_num {
+        rhs.coerce(VarType::F64)
+    } else {
+        rhs
+    };
+    Box::new([lhs, rhs])
 }
 
 pub(super) fn lower(
