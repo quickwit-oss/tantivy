@@ -89,9 +89,7 @@ impl TermOrdResults {
         let idx = term_ord as usize;
         self.pages[idx / MEMO_PAGE_ELEMS]
             .as_deref()
-            .map_or(true, |page| {
-                matches!(page[idx % MEMO_PAGE_ELEMS], MemoSlot::Unknown)
-            })
+            .is_none_or(|page| matches!(page[idx % MEMO_PAGE_ELEMS], MemoSlot::Unknown))
     }
 
     #[inline]
