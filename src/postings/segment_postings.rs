@@ -3,7 +3,7 @@ use common::OwnedBytes;
 use common::{HasLen, TinySet};
 
 use crate::docset::{
-    fill_bitset_block_default, DocSet, BLOCK_NUM_TINYBITSETS, UNION_HORIZON_NUM_TINYBITSETS,
+    fill_bitset_block_default, DocSet, BLOCK_NUM_TINYBITSETS, UNION_WINDOW_NUM_TINYBITSETS,
 };
 use crate::fastfield::AliveBitSet;
 use crate::positions::PositionReader;
@@ -212,8 +212,7 @@ impl DocSet for SegmentPostings {
         if doc >= horizon {
             return doc;
         }
-        if let Ok(bitset) = <&mut [TinySet; UNION_HORIZON_NUM_TINYBITSETS]>::try_from(&mut *bitset)
-        {
+        if let Ok(bitset) = <&mut [TinySet; UNION_WINDOW_NUM_TINYBITSETS]>::try_from(&mut *bitset) {
             return self.fill_bitset_array(min_doc, horizon, bitset);
         }
         if let Ok(bitset) = <&mut [TinySet; BLOCK_NUM_TINYBITSETS]>::try_from(&mut *bitset) {

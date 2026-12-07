@@ -19,8 +19,8 @@ pub const COLLECT_BLOCK_BUFFER_LEN: usize = 64;
 /// Number of `TinySet` (64-bit) buckets in a block used by [`DocSet::fill_bitset_block`].
 pub const BLOCK_NUM_TINYBITSETS: usize = 16;
 
-/// Number of `TinySet` (64-bit) buckets in the union horizon window (4,096 docs).
-pub(crate) const UNION_HORIZON_NUM_TINYBITSETS: usize = 64;
+/// Number of `TinySet` (64-bit) buckets in the union match window (4,096 docs).
+pub(crate) const UNION_WINDOW_NUM_TINYBITSETS: usize = 64;
 
 /// Represents an iterable set of sorted doc ids.
 pub trait DocSet: Send {

@@ -2,41 +2,45 @@ use common::TinySet;
 
 use crate::docset::{
     fill_bitset_block_default, DocSet, COLLECT_BLOCK_BUFFER_LEN, TERMINATED,
-    UNION_HORIZON_NUM_TINYBITSETS as HORIZON_NUM_TINYBITSETS,
+    UNION_WINDOW_NUM_TINYBITSETS as WINDOW_NUM_TINYBITSETS,
 };
 use crate::query::score_combiner::{DoNothingCombiner, ScoreCombiner};
 use crate::query::size_hint::estimate_union;
 use crate::query::Scorer;
 use crate::{DocId, Score};
 
-// The buffered union looks ahead within a fixed-size sliding window
-// of upcoming document IDs (the "horizon").
-const HORIZON: u32 = HORIZON_NUM_TINYBITSETS as u32 * 64;
+// Number of document IDs covered by one `MatchWindow` (4,096).
+const WINDOW_LEN: u32 = WINDOW_NUM_TINYBITSETS as u32 * 64;
 
-// Switch from direct child stepping to the 4,096-doc horizon buffer once this
-// many operations (advances or seeks) fall inside a single horizon window.
-const OPS_PER_HORIZON_TO_BUFFER: u8 = 16;
+// Switch from direct child stepping to `MatchWindow` once this many advanced
+// or sought docs fall inside a single 4,096-doc window.
+const DOCS_PER_WINDOW_TO_BUFFER: u8 = 16;
 
-struct HorizonBuffer<TScoreCombiner> {
-    /// Sliding window presence map for upcoming docs.
+/// Precomputed matches and combined scores for a `WINDOW_LEN` (4,096) doc ID range
+/// starting at `start_doc`.
+///
+/// Children are advanced to `start_doc + WINDOW_LEN` in one batch per window,
+/// then matches are drained from `bitsets` in doc ID order.
+struct MatchWindow<TScoreCombiner> {
+    /// Presence bitsets for upcoming matching docs.
     ///
-    /// Bucket `i` covers `[window_start_doc + i*64, window_start_doc + (i+1)*64)`.
-    bitsets: [TinySet; HORIZON_NUM_TINYBITSETS],
-    /// Per-doc score combiners for the current window.
-    scores: [TScoreCombiner; HORIZON as usize],
-    /// Index of the current TinySet bucket within the sliding window.
+    /// Bucket `i` covers `[start_doc + i*64, start_doc + (i+1)*64)`.
+    bitsets: [TinySet; WINDOW_NUM_TINYBITSETS],
+    /// Per-doc score combiners for this window.
+    scores: [TScoreCombiner; WINDOW_LEN as usize],
+    /// Index of the current `TinySet` bucket.
     bucket_idx: usize,
-    /// Start doc ID (inclusive) of the current sliding window.
-    window_start_doc: DocId,
+    /// First doc ID (inclusive) covered by this window.
+    start_doc: DocId,
 }
 
-impl<TScoreCombiner: ScoreCombiner> HorizonBuffer<TScoreCombiner> {
+impl<TScoreCombiner: ScoreCombiner> MatchWindow<TScoreCombiner> {
     #[inline(always)]
     fn advance(&mut self, doc: &mut DocId, score: &mut Score) -> bool {
-        while self.bucket_idx < HORIZON_NUM_TINYBITSETS {
+        while self.bucket_idx < WINDOW_NUM_TINYBITSETS {
             if let Some(val) = self.bitsets[self.bucket_idx].pop_lowest() {
                 let delta = val + (self.bucket_idx as u32) * 64;
-                *doc = self.window_start_doc + delta;
+                *doc = self.start_doc + delta;
                 if TScoreCombiner::REQUIRES_SCORING {
                     let score_combiner = &mut self.scores[delta as usize];
                     *score = score_combiner.score();
@@ -49,40 +53,40 @@ impl<TScoreCombiner: ScoreCombiner> HorizonBuffer<TScoreCombiner> {
         false
     }
 
-    /// Clears all buffered entries at offset `< gap` (pass `HORIZON` to clear everything).
+    /// Clears all matches at offset `< offset` (pass `WINDOW_LEN` to clear the whole window).
     #[inline]
-    fn clear_before(&mut self, gap: u32) {
-        let new_bucket_idx = gap as usize / 64;
+    fn clear_before(&mut self, offset: u32) {
+        let new_bucket_idx = offset as usize / 64;
         self.bitsets[self.bucket_idx..new_bucket_idx].fill(TinySet::empty());
         if TScoreCombiner::REQUIRES_SCORING {
-            for score_combiner in &mut self.scores[self.bucket_idx * 64..gap as usize] {
+            for score_combiner in &mut self.scores[self.bucket_idx * 64..offset as usize] {
                 score_combiner.clear();
             }
         }
         self.bucket_idx = new_bucket_idx;
-        if new_bucket_idx < HORIZON_NUM_TINYBITSETS {
-            self.bitsets[new_bucket_idx] =
-                self.bitsets[new_bucket_idx].intersect(TinySet::range_greater_or_equal(gap % 64));
+        if new_bucket_idx < WINDOW_NUM_TINYBITSETS {
+            self.bitsets[new_bucket_idx] = self.bitsets[new_bucket_idx]
+                .intersect(TinySet::range_greater_or_equal(offset % 64));
         }
     }
 }
 
 /// Creates a `DocSet` that iterates through the union of two or more `DocSet`s.
 ///
-/// Starts unbuffered and steps children directly. Once enough `advance` or `seek`
-/// operations land inside a single 4,096-doc window, lazily allocates and switches
-/// to the horizon buffer. Sparse unions and sparse seeks stay unbuffered.
+/// Starts by stepping child scorers directly. Once enough advanced or sought docs
+/// land inside a single 4,096-doc window, lazily allocates and fills a `MatchWindow`.
+/// Sparse unions and sparse seeks stay unbuffered.
 pub struct BufferedUnionScorer<TScorer, TScoreCombiner = DoNothingCombiner> {
-    /// Active child scorers. While unbuffered, every child is at `>= self.doc`.
+    /// Active child scorers. While `match_window` is `None`, every child is at `>= self.doc`.
     docsets: Vec<TScorer>,
-    /// When `Some`, holds buffered upcoming docs strictly after `self.doc`.
-    buffer: Option<Box<HorizonBuffer<TScoreCombiner>>>,
-    window_ops: u8,
+    /// Upcoming matching docs strictly after `self.doc` when buffering is active.
+    match_window: Option<Box<MatchWindow<TScoreCombiner>>>,
+    docs_in_window: u8,
     window_start: DocId,
-    /// Combiner prototype (also used to score unbuffered matches on demand).
+    /// Combiner prototype (also used to score matches on demand when `match_window` is `None`).
     score_combiner: TScoreCombiner,
     doc: DocId,
-    /// Combined score for `self.doc` when `buffer` is `Some`.
+    /// Combined score for `self.doc` when `match_window` is `Some`.
     score: Score,
     num_docs: u32,
 }
@@ -93,12 +97,12 @@ fn fill_docsets_bitset<TScorer: DocSet>(
     min_doc: DocId,
     bitset: &mut [TinySet],
 ) -> DocId {
-    let horizon = min_doc + bitset.len() as DocId * 64;
+    let window_end = min_doc + bitset.len() as DocId * 64;
     let mut min_next = TERMINATED;
     let mut any_terminated = false;
     for docset in docsets.iter_mut() {
         let mut doc = docset.doc();
-        if doc < horizon {
+        if doc < window_end {
             doc = docset.fill_bitset_block(min_doc, bitset);
         }
         any_terminated |= doc == TERMINATED;
@@ -121,8 +125,8 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> BufferedUnionScorer<TScorer
         let doc = docsets.iter().map(DocSet::doc).min().unwrap_or(TERMINATED);
         BufferedUnionScorer {
             docsets,
-            buffer: None,
-            window_ops: 0,
+            match_window: None,
+            docs_in_window: 0,
             window_start: doc,
             score_combiner: score_combiner_fn(),
             doc,
@@ -132,13 +136,13 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> BufferedUnionScorer<TScorer
     }
 
     #[inline]
-    fn record_window_op(&mut self, pos: DocId) -> bool {
-        if pos - self.window_start < HORIZON {
-            self.window_ops = self.window_ops.saturating_add(1);
-            self.window_ops >= OPS_PER_HORIZON_TO_BUFFER
+    fn record_window_doc(&mut self, doc: DocId) -> bool {
+        if doc - self.window_start < WINDOW_LEN {
+            self.docs_in_window = self.docs_in_window.saturating_add(1);
+            self.docs_in_window >= DOCS_PER_WINDOW_TO_BUFFER
         } else {
-            self.window_start = pos;
-            self.window_ops = 1;
+            self.window_start = doc;
+            self.docs_in_window = 1;
             false
         }
     }
@@ -154,35 +158,34 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> BufferedUnionScorer<TScorer
 
     // Keep out-of-line so `advance` stays small and insensitive to codegen drift.
     #[inline(never)]
-    fn refill(&mut self) -> DocId {
+    fn fill_match_window(&mut self) -> DocId {
         let min_doc = self.min_child_doc();
         if min_doc == TERMINATED {
             self.docsets.clear();
-            self.buffer = None;
+            self.match_window = None;
             self.doc = TERMINATED;
             return TERMINATED;
         }
-        let buf = self.buffer.get_or_insert_with(|| {
-            let mut clean = self.score_combiner;
-            clean.clear();
-            Box::new(HorizonBuffer {
-                bitsets: [TinySet::empty(); HORIZON_NUM_TINYBITSETS],
-                scores: [clean; HORIZON as usize],
-                bucket_idx: HORIZON_NUM_TINYBITSETS,
-                window_start_doc: 0,
+        let window = self.match_window.get_or_insert_with(|| {
+            self.score_combiner.clear();
+            Box::new(MatchWindow {
+                bitsets: [TinySet::empty(); WINDOW_NUM_TINYBITSETS],
+                scores: [self.score_combiner; WINDOW_LEN as usize],
+                bucket_idx: WINDOW_NUM_TINYBITSETS,
+                start_doc: 0,
             })
         });
-        buf.window_start_doc = min_doc;
-        buf.bucket_idx = 0;
+        window.start_doc = min_doc;
+        window.bucket_idx = 0;
         if TScoreCombiner::REQUIRES_SCORING {
-            let horizon = min_doc + HORIZON;
+            let window_end = min_doc + WINDOW_LEN;
             let mut any_terminated = false;
             for scorer in &mut self.docsets {
                 let mut doc = scorer.doc();
-                while doc < horizon {
+                while doc < window_end {
                     let delta = doc - min_doc;
-                    buf.bitsets[(delta / 64) as usize].insert_mut(delta % 64);
-                    buf.scores[delta as usize].update(scorer);
+                    window.bitsets[(delta / 64) as usize].insert_mut(delta % 64);
+                    window.scores[delta as usize].update(scorer);
                     doc = scorer.advance();
                 }
                 any_terminated |= doc == TERMINATED;
@@ -191,10 +194,10 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> BufferedUnionScorer<TScorer
                 self.docsets.retain(|scorer| scorer.doc() != TERMINATED);
             }
         } else {
-            fill_docsets_bitset(&mut self.docsets, min_doc, &mut buf.bitsets);
+            fill_docsets_bitset(&mut self.docsets, min_doc, &mut window.bitsets);
         }
-        self.window_ops = 0;
-        buf.advance(&mut self.doc, &mut self.score);
+        self.docs_in_window = 0;
+        window.advance(&mut self.doc, &mut self.score);
         self.doc
     }
 
@@ -215,11 +218,11 @@ where
     TScoreCombiner: ScoreCombiner,
 {
     fn advance(&mut self) -> DocId {
-        if let Some(buf) = self.buffer.as_mut() {
-            if buf.advance(&mut self.doc, &mut self.score) {
+        if let Some(window) = self.match_window.as_mut() {
+            if window.advance(&mut self.doc, &mut self.score) {
                 return self.doc;
             }
-            return self.refill();
+            return self.fill_match_window();
         }
         let cur = self.doc;
         if cur == TERMINATED {
@@ -234,44 +237,44 @@ where
             next = next.min(doc);
         }
         self.doc = next;
-        if next != TERMINATED && self.record_window_op(next) {
-            return self.refill();
+        if next != TERMINATED && self.record_window_doc(next) {
+            return self.fill_match_window();
         }
         next
     }
 
-    fn fill_buffer(&mut self, output: &mut [DocId; COLLECT_BLOCK_BUFFER_LEN]) -> usize {
+    fn fill_buffer(&mut self, buffer: &mut [DocId; COLLECT_BLOCK_BUFFER_LEN]) -> usize {
         if self.doc == TERMINATED {
             return 0;
         }
         let mut count = 0;
-        while self.buffer.is_none() || TScoreCombiner::REQUIRES_SCORING {
-            output[count] = self.doc;
+        while self.match_window.is_none() || TScoreCombiner::REQUIRES_SCORING {
+            buffer[count] = self.doc;
             count += 1;
             if self.advance() == TERMINATED || count == COLLECT_BLOCK_BUFFER_LEN {
                 return count;
             }
         }
 
-        while let Some(buf) = self.buffer.as_mut() {
-            // `self.doc` has already been popped from `self.buffer`.
-            output[count] = self.doc;
+        while let Some(window) = self.match_window.as_mut() {
+            // `self.doc` has already been popped from `self.match_window`.
+            buffer[count] = self.doc;
             count += 1;
-            while buf.bucket_idx < HORIZON_NUM_TINYBITSETS {
-                let mut tinyset = buf.bitsets[buf.bucket_idx];
+            while window.bucket_idx < WINDOW_NUM_TINYBITSETS {
+                let mut tinyset = window.bitsets[window.bucket_idx];
                 while let Some(val) = tinyset.pop_lowest() {
-                    self.doc = buf.window_start_doc + (buf.bucket_idx as u32) * 64 + val;
+                    self.doc = window.start_doc + (window.bucket_idx as u32) * 64 + val;
                     if count >= COLLECT_BLOCK_BUFFER_LEN {
-                        buf.bitsets[buf.bucket_idx] = tinyset;
+                        window.bitsets[window.bucket_idx] = tinyset;
                         return COLLECT_BLOCK_BUFFER_LEN;
                     }
-                    output[count] = self.doc;
+                    buffer[count] = self.doc;
                     count += 1;
                 }
-                buf.bitsets[buf.bucket_idx] = TinySet::empty();
-                buf.bucket_idx += 1;
+                window.bitsets[window.bucket_idx] = TinySet::empty();
+                window.bucket_idx += 1;
             }
-            if self.refill() == TERMINATED || count >= COLLECT_BLOCK_BUFFER_LEN {
+            if self.fill_match_window() == TERMINATED || count >= COLLECT_BLOCK_BUFFER_LEN {
                 return count;
             }
         }
@@ -282,21 +285,21 @@ where
         if self.doc >= target {
             return self.doc;
         }
-        if let Some(buf) = self.buffer.as_mut() {
-            let gap = target - buf.window_start_doc;
-            if gap < HORIZON {
-                self.window_ops = self.window_ops.saturating_add(1);
-                buf.clear_before(gap);
+        if let Some(window) = self.match_window.as_mut() {
+            let offset = target - window.start_doc;
+            if offset < WINDOW_LEN {
+                self.docs_in_window = self.docs_in_window.saturating_add(1);
+                window.clear_before(offset);
                 return self.advance();
             }
             self.window_start = target;
-            // Keep buffered across consecutive dense windows; exit on long jumps or sparse
-            // windows.
-            if self.window_ops < OPS_PER_HORIZON_TO_BUFFER || target - self.doc >= HORIZON {
-                self.buffer = None;
-                self.window_ops = 0;
+            // Keep `match_window` across consecutive dense windows; drop on long jumps
+            // or sparse windows.
+            if self.docs_in_window < DOCS_PER_WINDOW_TO_BUFFER || target - self.doc >= WINDOW_LEN {
+                self.match_window = None;
+                self.docs_in_window = 0;
             } else {
-                buf.clear_before(HORIZON);
+                window.clear_before(WINDOW_LEN);
             }
         }
 
@@ -311,17 +314,17 @@ where
         self.doc = min_doc;
 
         if min_doc == TERMINATED {
-            self.buffer = None;
+            self.match_window = None;
             return TERMINATED;
         }
-        if self.record_window_op(target) {
-            return self.refill();
+        if self.record_window_doc(target) {
+            return self.fill_match_window();
         }
         min_doc
     }
 
     // Use the default seek_danger: forwarding to children can leave them invalid
-    // when another child matches, making an ordinary seek/refill unsafe (#3086).
+    // when another child matches, making an ordinary seek or refill unsafe (#3086).
 
     #[inline]
     fn doc(&self) -> DocId {
@@ -337,7 +340,7 @@ where
     }
 
     fn fill_bitset_block(&mut self, min_doc: DocId, bitset: &mut [TinySet]) -> DocId {
-        if self.buffer.is_none() {
+        if self.match_window.is_none() {
             self.doc = fill_docsets_bitset(&mut self.docsets, min_doc, bitset);
             return self.doc;
         }
@@ -351,15 +354,15 @@ where
         }
         let mut count = 0u32;
         let mut min_doc = self.doc;
-        if let Some(buf) = self.buffer.take() {
-            count = buf.bitsets[buf.bucket_idx..]
+        if let Some(window) = self.match_window.take() {
+            count = window.bitsets[window.bucket_idx..]
                 .iter()
                 .map(|bitset| bitset.len())
                 .sum::<u32>()
                 + 1;
             min_doc = self.min_child_doc();
         }
-        let mut bitsets = [TinySet::empty(); HORIZON_NUM_TINYBITSETS];
+        let mut bitsets = [TinySet::empty(); WINDOW_NUM_TINYBITSETS];
         while min_doc != TERMINATED {
             min_doc = fill_docsets_bitset(&mut self.docsets, min_doc, &mut bitsets);
             for bitset in &mut bitsets {
@@ -382,7 +385,7 @@ where
         if !TScoreCombiner::REQUIRES_SCORING {
             return self.score_combiner.score();
         }
-        if self.buffer.is_some() {
+        if self.match_window.is_some() {
             return self.score;
         }
         self.score_unbuffered()
@@ -396,7 +399,7 @@ mod tests {
     use common::TinySet;
     use proptest::prelude::*;
 
-    use super::{BufferedUnionScorer, HORIZON};
+    use super::{BufferedUnionScorer, WINDOW_LEN};
     use crate::docset::{DocSet, COLLECT_BLOCK_BUFFER_LEN, TERMINATED};
     use crate::query::score_combiner::{DoNothingCombiner, SumCombiner};
     use crate::query::{ConstScorer, Scorer, VecDocSet};
@@ -415,7 +418,7 @@ mod tests {
             3 => Just(Op::Advance),
             4 => (1u32..32).prop_map(Op::SeekDelta),
             2 => (32u32..512).prop_map(Op::SeekDelta),
-            2 => (512u32..HORIZON * 2).prop_map(Op::SeekDelta),
+            2 => (512u32..WINDOW_LEN * 2).prop_map(Op::SeekDelta),
             1 => Just(Op::FillBuffer),
             1 => (0u32..512).prop_map(Op::FillBitset),
         ]
@@ -425,7 +428,7 @@ mod tests {
         #[test]
         fn test_buffered_union_adaptive_modes(
             postings in prop::collection::vec(
-                (prop::collection::btree_set(0u32..(HORIZON * 3), 0..40), 1u8..20),
+                (prop::collection::btree_set(0u32..(WINDOW_LEN * 3), 0..40), 1u8..20),
                 1..12,
             ),
             ops in prop::collection::vec(arb_op(), 1..40),
@@ -450,7 +453,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
 
-            let num_docs = HORIZON * 3;
+            let num_docs = WINDOW_LEN * 3;
 
             // 1. Full advance + score.
             let mut union =
