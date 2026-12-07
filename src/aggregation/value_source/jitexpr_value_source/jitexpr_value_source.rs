@@ -66,8 +66,7 @@ enum Evaluation {
 enum MemoSlot {
     #[default]
     Unknown,
-    Null,
-    Value(u64),
+    Value(Option<u64>),
 }
 
 struct TermOrdResults {
@@ -86,16 +85,24 @@ impl TermOrdResults {
     }
 
     #[inline]
-    fn get_slot(&self, term_ord: u64) -> MemoSlot {
+    fn is_unknown(&self, term_ord: u64) -> bool {
         let idx = term_ord as usize;
         self.pages[idx / MEMO_PAGE_ELEMS]
             .as_deref()
-            .map_or(MemoSlot::Unknown, |page| page[idx % MEMO_PAGE_ELEMS])
+            .map_or(true, |page| {
+                matches!(page[idx % MEMO_PAGE_ELEMS], MemoSlot::Unknown)
+            })
     }
 
     #[inline]
-    fn is_unknown(&self, term_ord: u64) -> bool {
-        matches!(self.get_slot(term_ord), MemoSlot::Unknown)
+    fn get_or_create_page(&mut self, page_id: usize) -> &mut [MemoSlot; MEMO_PAGE_ELEMS] {
+        self.pages[page_id].get_or_insert_with(|| Box::new([MemoSlot::Unknown; MEMO_PAGE_ELEMS]))
+    }
+
+    #[inline]
+    fn get_slot_mut(&mut self, term_ord: u64) -> &mut MemoSlot {
+        let idx = term_ord as usize;
+        &mut self.get_or_create_page(idx / MEMO_PAGE_ELEMS)[idx % MEMO_PAGE_ELEMS]
     }
 
     /// Returns the memoized result for `input_value`, computing it with `eval` on first access.
@@ -105,37 +112,16 @@ impl TermOrdResults {
         input_value: Option<u64>,
         eval: impl FnOnce() -> Option<u64>,
     ) -> Option<u64> {
-        let slot = match input_value {
-            Some(ord) => self.get_slot(ord),
-            None => self.no_value,
+        let slot: &mut MemoSlot = match input_value {
+            Some(ord) => self.get_slot_mut(ord),
+            None => &mut self.no_value,
         };
-        match slot {
-            MemoSlot::Value(value) => Some(value),
-            MemoSlot::Null => None,
-            MemoSlot::Unknown => self.eval_and_store(input_value, eval),
+        if let MemoSlot::Value(val) = *slot {
+            return val;
         }
-    }
-
-    fn eval_and_store(
-        &mut self,
-        input_value: Option<u64>,
-        eval: impl FnOnce() -> Option<u64>,
-    ) -> Option<u64> {
-        let result = eval();
-        let slot = match result {
-            Some(value) => MemoSlot::Value(value),
-            None => MemoSlot::Null,
-        };
-        match input_value {
-            Some(ord) => {
-                let idx = ord as usize;
-                let page = self.pages[idx / MEMO_PAGE_ELEMS]
-                    .get_or_insert_with(|| Box::new([MemoSlot::Unknown; MEMO_PAGE_ELEMS]));
-                page[idx % MEMO_PAGE_ELEMS] = slot;
-            }
-            None => self.no_value = slot,
-        }
-        result
+        let val = eval();
+        *slot = MemoSlot::Value(val);
+        val
     }
 
     fn clear(&mut self) {
