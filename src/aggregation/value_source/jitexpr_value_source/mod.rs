@@ -9,13 +9,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use columnar::{ColumnType, DynamicColumnHandle};
-use jitexpr::ast::{infer_types, infer_types_with_target, InferredTypeSet, TypeError, UntypedExpr};
+use jitexpr::ast::{
+    infer_result_types, infer_types, infer_types_with_target, InferredTypeSet, TypeError,
+    UntypedExpr,
+};
 use jitexpr::compile::CompiledFn;
 use jitexpr::types::VarType;
 
 use self::input_column::InputColumn;
-use self::jitexpr_value_source::ConstantValueSource;
 pub(crate) use self::jitexpr_value_source::JitExprValueSource;
+use self::jitexpr_value_source::{ConstantValueSource, OutputType};
 use super::{ValueSource, ValueSourceProvider};
 use crate::aggregation::accessor_helpers::build_empty_value_source;
 use crate::{SegmentReader, TantivyError};
@@ -35,6 +38,10 @@ use crate::{SegmentReader, TantivyError};
 ///   always fail.
 /// - If the expression does not produce an accepted type on a given segment, the source has no
 ///   value on that segment.
+/// - If the expression can only return a string (e.g. `REGEXP_EXTRACT`), and the aggregation
+///   accepts `f64` but not strings (e.g. `stats`, `histogram`), the string is parsed as `f64`
+///   (without trimming, folding `-0.0` to `0.0`). The doc has no value if the string cannot be
+///   parsed, or is not finite.
 ///
 /// # Values
 ///
@@ -52,6 +59,8 @@ use crate::{SegmentReader, TantivyError};
 #[derive(Clone, Debug)]
 pub struct JitExprValueSourceProvider {
     expression: UntypedExpr,
+    /// True if the expression can only return a string, whatever the column types.
+    is_str_expression: bool,
     /// Fast fields read by `expression`, extracted during type inference.
     input_fields: Vec<String>,
 }
@@ -60,6 +69,7 @@ impl JitExprValueSourceProvider {
     /// Creates a provider. Returns an error if the expression is not well typed.
     pub fn new(expression: UntypedExpr) -> Result<JitExprValueSourceProvider, TypeError> {
         let inferred_types = infer_types(&expression)?;
+        let is_str_expression = infer_result_types(&expression)? == InferredTypeSet::STRING;
         let mut input_fields: Vec<String> = inferred_types
             .into_keys()
             .map(|variable_name| variable_name.to_string())
@@ -67,6 +77,7 @@ impl JitExprValueSourceProvider {
         input_fields.sort();
         Ok(JitExprValueSourceProvider {
             expression,
+            is_str_expression,
             input_fields,
         })
     }
@@ -94,14 +105,23 @@ impl JitExprValueSourceProvider {
                 self.expression
             )));
         }
+        // A string expression cannot feed a numeric aggregation as is: we parse it as f64.
+        let coerce_str_to_f64 = self.is_str_expression && !target_types.string && target_types.f64;
+        let inference_target_types = if coerce_str_to_f64 {
+            InferredTypeSet::STRING
+        } else {
+            target_types
+        };
         let inferred_types: HashMap<&str, InferredTypeSet> =
-            infer_types_with_target(&self.expression, target_types).map_err(|type_error| {
-                TantivyError::InvalidArgument(format!(
-                    "the jitexpr field `{}` cannot produce any of the types accepted by the \
-                     aggregation {target_types}: {type_error}",
-                    self.expression
-                ))
-            })?;
+            infer_types_with_target(&self.expression, inference_target_types).map_err(
+                |type_error| {
+                    TantivyError::InvalidArgument(format!(
+                        "the jitexpr field `{}` cannot produce any of the types accepted by the \
+                         aggregation {target_types}: {type_error}",
+                        self.expression
+                    ))
+                },
+            )?;
 
         let mut variable_types: HashMap<&str, VarType> =
             HashMap::with_capacity(inferred_types.len());
@@ -131,10 +151,13 @@ impl JitExprValueSourceProvider {
                 ))
             })?;
 
-        let Some(column_type) = column_type_for_result_type(compiled_fn.result_type()) else {
+        let Some(output_type) =
+            OutputType::from_var_type(compiled_fn.result_type(), coerce_str_to_f64)
+        else {
             // The expression is null for all of the docs of the segment.
             return Ok(JitExprSegmentSource::AlwaysNull(ColumnType::U64));
         };
+        let column_type = output_type.column_type();
         if let Some(allowed_column_types) = allowed_column_types {
             if !allowed_column_types.contains(&column_type) {
                 return Ok(JitExprSegmentSource::AlwaysNull(column_type));
@@ -144,7 +167,7 @@ impl JitExprValueSourceProvider {
         if compiled_fn.inputs().is_empty() {
             // The expression does not depend on the doc: we evaluate it once.
             let jitexpr_segment_source = if let Some(constant_source) =
-                ConstantValueSource::evaluate(compiled_fn.context(), column_type)
+                ConstantValueSource::evaluate(compiled_fn.context(), output_type)
             {
                 JitExprSegmentSource::Constant(constant_source)
             } else {
@@ -176,7 +199,7 @@ impl JitExprValueSourceProvider {
         }
         Ok(JitExprSegmentSource::Variable(JitExprValueSource::new(
             compiled_fn.context(),
-            column_type,
+            output_type,
             inputs,
         )))
     }
@@ -270,18 +293,6 @@ fn target_type_set(allowed_column_types: Option<&[ColumnType]>) -> InferredTypeS
         }
     }
     target_types
-}
-
-/// Returns `None` for an expression that is always null.
-fn column_type_for_result_type(result_type: VarType) -> Option<ColumnType> {
-    match result_type {
-        VarType::Bool => Some(ColumnType::Bool),
-        VarType::I64 => Some(ColumnType::I64),
-        VarType::U64 => Some(ColumnType::U64),
-        VarType::F64 => Some(ColumnType::F64),
-        VarType::Str => Some(ColumnType::Str),
-        VarType::None => None,
-    }
 }
 
 /// Returns a source without any value.
@@ -536,8 +547,8 @@ mod tests {
         let index = create_index();
         let err = try_run_agg(
             &index,
-            &[("#upper", "(UPPER label)")],
-            json!({ "s": { "stats": { "field": "#upper" } } }),
+            &[("#is_null", "(IS_NULL label)")],
+            json!({ "s": { "stats": { "field": "#is_null" } } }),
         )
         .unwrap_err();
         assert!(err.to_string().contains("cannot produce"), "{err}");
@@ -549,6 +560,194 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("cannot produce"), "{err}");
+    }
+
+    /// Two segments, with a `msg` text field. Only "latency=12" and "latency=30" hold a number.
+    fn create_latency_index() -> Index {
+        let mut schema_builder = Schema::builder();
+        let msg = schema_builder.add_text_field("msg", STRING | FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer.add_document(doc!(msg => "latency=12")).unwrap();
+        writer.add_document(doc!(msg => "latency=abc")).unwrap();
+        writer.add_document(doc!()).unwrap();
+        writer.commit().unwrap();
+        writer.add_document(doc!(msg => "latency=30")).unwrap();
+        writer.add_document(doc!(msg => "no latency")).unwrap();
+        writer.commit().unwrap();
+        index
+    }
+
+    const LATENCY_FIELD: (&str, &str) =
+        ("#latency", r#"(REGEXP_EXTRACT msg "latency=(\\w+)" 1u64)"#);
+
+    #[test]
+    fn test_str_jitexpr_field_is_parsed_as_f64_in_metrics() {
+        let index = create_latency_index();
+        let result = run_agg(
+            &index,
+            &[LATENCY_FIELD],
+            json!({
+                "s": { "stats": { "field": "#latency" } },
+                "with_missing": { "stats": { "field": "#latency", "missing": 1.0 } },
+                "p": { "percentiles": { "field": "#latency", "percents": [50.0] } }
+            }),
+        );
+        assert_eq!(result["s"]["count"], 2);
+        assert_eq!(result["s"]["sum"], 42.0);
+        assert_eq!(result["s"]["min"], 12.0);
+        assert_eq!(result["s"]["max"], 30.0);
+        // The docs where the string cannot be parsed have no value, and get `missing`.
+        assert_eq!(result["with_missing"]["count"], 5);
+        assert_eq!(result["with_missing"]["sum"], 45.0);
+        assert!(result["p"]["values"]["50.0"].as_f64().is_some());
+    }
+
+    #[test]
+    fn test_str_jitexpr_field_is_parsed_as_f64_in_histogram_and_range() {
+        let index = create_latency_index();
+        let result = run_agg(
+            &index,
+            &[LATENCY_FIELD],
+            json!({
+                "h": { "histogram": { "field": "#latency", "interval": 20.0 } },
+                "r": { "range": { "field": "#latency", "ranges": [{ "to": 20.0 }, { "from": 20.0 }] } }
+            }),
+        );
+        assert_eq!(
+            sorted_bucket_counts(&result, "h"),
+            vec![("0.0".to_string(), 1), ("20.0".to_string(), 1)]
+        );
+        let range_counts: Vec<u64> = result["r"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bucket| bucket["doc_count"].as_u64().unwrap())
+            .collect();
+        assert_eq!(range_counts, vec![1, 1]);
+    }
+
+    #[test]
+    fn test_str_jitexpr_field_stays_a_str_in_terms_and_count() {
+        let index = create_latency_index();
+        let result = run_agg(
+            &index,
+            &[LATENCY_FIELD],
+            json!({
+                "t": { "terms": { "field": "#latency" } },
+                "c": { "value_count": { "field": "#latency" } },
+                "card": { "cardinality": { "field": "#latency" } }
+            }),
+        );
+        assert_eq!(
+            sorted_bucket_counts(&result, "t"),
+            vec![
+                ("\"12\"".to_string(), 1),
+                ("\"30\"".to_string(), 1),
+                ("\"abc\"".to_string(), 1)
+            ]
+        );
+        // `value_count` and `cardinality` accept strings, so `"abc"` is kept.
+        assert_eq!(result["c"]["value"], 3.0);
+        assert_eq!(result["card"]["value"], 3.0);
+    }
+
+    #[test]
+    fn test_str_jitexpr_field_in_date_histogram_is_an_error() {
+        let index = create_latency_index();
+        let err = try_run_agg(
+            &index,
+            &[LATENCY_FIELD],
+            json!({ "h": { "date_histogram": { "field": "#latency", "fixed_interval": "1d" } } }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot produce"), "{err}");
+    }
+
+    #[test]
+    fn test_str_to_f64_parsing_edge_cases_and_negative_zero() {
+        let mut schema_builder = Schema::builder();
+        let raw = schema_builder.add_text_field("raw", STRING | FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        for value in [
+            "12.5", "-3", "1e3", "-0", "-0.0", "", " 1", "1 ", "abc", "NaN", "nan", "inf", "-inf",
+            "+inf", "Infinity", "1e309", "-1e309",
+        ] {
+            writer.add_document(doc!(raw => value)).unwrap();
+        }
+        writer.commit().unwrap();
+
+        // Arena-allocated string expression (`TRIM` with a non-matching delimiter preserves spaces
+        // so whitespace rejection is still exercised).
+        let result = run_agg(
+            &index,
+            &[("#val", r#"(TRIM raw "x" "both")"#)],
+            json!({
+                "s": { "stats": { "field": "#val" } },
+                "r": { "range": { "field": "#val", "ranges": [{ "to": 0.0 }, { "from": 0.0 }] } }
+            }),
+        );
+        // Valid finite values: 12.5, -3.0, 1000.0, 0.0, 0.0.
+        assert_eq!(result["s"]["count"], 5);
+        assert_eq!(result["s"]["sum"], 1009.5);
+        assert_eq!(result["s"]["min"], -3.0);
+        assert_eq!(result["s"]["max"], 1000.0);
+        // `-0` and `-0.0` are folded to `0.0`, so they land in `[0.0, +inf)` rather than `(-inf,
+        // 0.0)`.
+        let range_counts: Vec<u64> = result["r"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bucket| bucket["doc_count"].as_u64().unwrap())
+            .collect();
+        assert_eq!(range_counts, vec![1, 4]);
+    }
+
+    #[test]
+    fn test_constant_str_and_if_str_expressions_in_stats() {
+        let index = create_index();
+        let result = run_agg(
+            &index,
+            &[
+                ("#const_num", r#""42.5""#),
+                ("#const_bad", r#""not_a_number""#),
+                ("#if_str", r#"(IF flag "10" label)"#),
+            ],
+            json!({
+                "num": { "stats": { "field": "#const_num" } },
+                "bad": { "stats": { "field": "#const_bad" } },
+                "bad_with_missing": { "stats": { "field": "#const_bad", "missing": 1.0 } },
+                "if_s": { "stats": { "field": "#if_str" } }
+            }),
+        );
+        assert_eq!(result["num"]["count"], 5);
+        assert_eq!(result["num"]["sum"], 212.5);
+        assert_eq!(result["bad"]["count"], 0);
+        assert_eq!(result["bad_with_missing"]["count"], 5);
+        assert_eq!(result["bad_with_missing"]["sum"], 5.0);
+        // Docs with `flag == true` return `"10"`; docs with `flag == false` return `"b"`
+        // (unparseable).
+        assert_eq!(result["if_s"]["count"], 2);
+        assert_eq!(result["if_s"]["sum"], 20.0);
+    }
+
+    #[test]
+    fn test_str_expression_shares_single_cached_compilation_across_terms_and_stats() {
+        let index = create_latency_index();
+        let cache = index.expr_compilation_cache();
+        assert_eq!(cache.len(), 0);
+        let result = run_agg(
+            &index,
+            &[LATENCY_FIELD],
+            json!({
+                "s": { "stats": { "field": "#latency" } },
+                "t": { "terms": { "field": "#latency" } }
+            }),
+        );
+        assert_eq!(result["s"]["count"], 2);
+        assert_eq!(result["t"]["buckets"].as_array().unwrap().len(), 3);
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]

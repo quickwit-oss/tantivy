@@ -3,12 +3,12 @@
 use columnar::{Cardinality, ColumnIndex, ColumnType, MonotonicallyMappableToU64, RowId};
 use common::VersatileBuffer;
 use jitexpr::compile::CompiledFnCtx;
-use jitexpr::types::{VarType, VariableValue};
+use jitexpr::types::{SafeF64, VarType, VariableValue};
 
 use super::dynamic_term_dictionary::DynamicTermDictionary;
 use super::input_column::InputColumn;
 use crate::aggregation::f64_from_fastfield_u64;
-use crate::aggregation::value_source::{coerce_to_f64, ValueSource, ValueSourceDictionary};
+use crate::aggregation::value_source::{ValueSource, ValueSourceDictionary};
 use crate::DocId;
 
 /// The value source of a jitexpr expression on a segment.
@@ -25,8 +25,8 @@ use crate::DocId;
 /// [`DynamicTermDictionary`] owned by the source: their values are term ords in first-seen order.
 pub(crate) struct JitExprValueSource {
     compiled_fn: CompiledFnCtx,
-    /// The column type of the result type of `compiled_fn`.
-    column_type: ColumnType,
+    /// The output type exposed by this source (and how `compiled_fn` results are converted to it).
+    output_type: OutputType,
     /// Invariant: `inputs[i]` is bound to `compiled_fn.inputs()[i]`, and has the same type.
     inputs: Vec<InputColumn>,
     /// Interns the `Str` results.
@@ -37,12 +37,13 @@ pub(crate) struct JitExprValueSource {
 }
 
 impl JitExprValueSource {
-    /// Precondition: `column_type` is the column type of the result type of `compiled_fn`.
+    /// Precondition: `output_type.var_type() == compiled_fn.result_type()`.
     ///
-    /// Panics if `inputs` do not match the inputs of `compiled_fn`.
+    /// Panics if `inputs` do not match the inputs of `compiled_fn`, or if `output_type` does not
+    /// match `compiled_fn.result_type()`.
     pub(super) fn new(
         compiled_fn: CompiledFnCtx,
-        column_type: ColumnType,
+        output_type: OutputType,
         inputs: Vec<InputColumn>,
     ) -> JitExprValueSource {
         // Evaluating the function with inputs of the wrong type is undefined behavior.
@@ -50,10 +51,11 @@ impl JitExprValueSource {
         for (compiled_input, input) in compiled_fn.inputs().iter().zip(&inputs) {
             assert_eq!(compiled_input.r#type, input.var_type());
         }
+        assert_eq!(output_type.var_type(), compiled_fn.result_type());
         let num_inputs = inputs.len();
         JitExprValueSource {
             compiled_fn,
-            column_type,
+            output_type,
             inputs,
             term_dictionary: DynamicTermDictionary::default(),
             args: VersatileBuffer::with_capacity(num_inputs),
@@ -69,12 +71,11 @@ impl JitExprValueSource {
     pub(crate) fn eval_single_doc(&mut self, doc: DocId) -> Option<u64> {
         let JitExprValueSource {
             compiled_fn,
+            output_type,
             inputs,
             term_dictionary,
             args,
-            ..
         } = self;
-        let result_type: VarType = compiled_fn.result_type();
         let mut args = args.borrow::<VariableValue>();
         // Each input is borrowed once: the values can borrow their input.
         for input in inputs.iter_mut() {
@@ -83,8 +84,8 @@ impl JitExprValueSource {
         // SAFETY: `args` follow the compiled inputs, with their types (see `new`). The strings
         // are borrowed from `inputs`, which are not modified during the call.
         let result: VariableValue = unsafe { compiled_fn.call(&args) };
-        // SAFETY: `result` has the result type of the compiled function.
-        unsafe { encode_result(result, result_type, term_dictionary) }
+        // SAFETY: `output_type.var_type() == compiled_fn.result_type()`.
+        unsafe { encode_result(result, *output_type, term_dictionary) }
     }
 
     /// Returns the variable name and the column index of each input.
@@ -103,7 +104,7 @@ impl std::fmt::Debug for JitExprValueSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("JitExprValueSource")
-            .field("column_type", &self.column_type)
+            .field("column_type", &self.output_type.column_type())
             .field("num_inputs", &self.inputs.len())
             .finish()
     }
@@ -111,7 +112,7 @@ impl std::fmt::Debug for JitExprValueSource {
 
 impl ValueSource for JitExprValueSource {
     fn column_type(&self) -> ColumnType {
-        self.column_type
+        self.output_type.column_type()
     }
 
     fn load_block(
@@ -128,12 +129,12 @@ impl ValueSource for JitExprValueSource {
         }
         let JitExprValueSource {
             compiled_fn,
+            output_type,
             inputs,
             term_dictionary,
             args,
-            ..
         } = self;
-        let result_type: VarType = compiled_fn.result_type();
+        let output_type: OutputType = *output_type;
         let mut args = args.borrow::<VariableValue>();
         for (doc_pos, &doc) in docs.iter().enumerate() {
             args.clear();
@@ -143,9 +144,9 @@ impl ValueSource for JitExprValueSource {
             // SAFETY: `args` follow the compiled inputs, with their types (see `new`). The strings
             // are borrowed from `inputs`, which are not modified during the call.
             let result: VariableValue = unsafe { compiled_fn.call(&args) };
-            // SAFETY: `result` has the result type of the compiled function.
+            // SAFETY: `output_type.var_type() == compiled_fn.result_type()`.
             let value_opt: Option<u64> =
-                unsafe { encode_result(result, result_type, term_dictionary) };
+                unsafe { encode_result(result, output_type, term_dictionary) };
             if let Some(value) = value_opt {
                 values.push(value);
                 docids.push(doc);
@@ -160,25 +161,12 @@ impl ValueSource for JitExprValueSource {
     }
 
     fn to_f64(mut self: Box<Self>) -> Box<dyn ValueSource> {
-        if !matches!(self.column_type, ColumnType::U64 | ColumnType::I64) {
-            return self;
-        }
-        // The expression wrapped in a coercion to `f64`, compiled once per compiled function.
-        let coerced_fn = match self.compiled_fn.compiled_fn().coerce_result_to_f64() {
-            Ok(coerced_fn) => coerced_fn,
-            // Should not happen for an `i64` / `u64` result. We still have a correct (slower)
-            // fallback: converting the values after evaluation.
-            Err(_) => return coerce_to_f64(self),
-        };
-        // The coerced function has the same inputs: `self.inputs` stay bound to it.
-        debug_assert!(coerced_fn.inputs() == self.compiled_fn.inputs());
-        self.compiled_fn = coerced_fn.context();
-        self.column_type = ColumnType::F64;
+        self.output_type = self.output_type.to_f64();
         self
     }
 
     fn term_dictionary(&self) -> Option<&dyn ValueSourceDictionary> {
-        if self.column_type != ColumnType::Str {
+        if self.output_type != OutputType::Str {
             return None;
         }
         Some(&self.term_dictionary)
@@ -198,20 +186,21 @@ pub(crate) struct ConstantValueSource {
 impl ConstantValueSource {
     /// Evaluates a compiled function without any input. Returns `None` if the result is null.
     ///
-    /// Precondition: `column_type` is the column type of the result type of `compiled_fn`.
+    /// Panics if `compiled_fn` has inputs or if `output_type` does not match
+    /// `compiled_fn.result_type()`.
     pub(super) fn evaluate(
         mut compiled_fn: CompiledFnCtx,
-        column_type: ColumnType,
+        output_type: OutputType,
     ) -> Option<ConstantValueSource> {
         assert!(compiled_fn.inputs().is_empty());
-        let result_type: VarType = compiled_fn.result_type();
+        assert_eq!(output_type.var_type(), compiled_fn.result_type());
         let mut term_dictionary = DynamicTermDictionary::default();
         // SAFETY: the function has no input.
         let result: VariableValue = unsafe { compiled_fn.call(&[]) };
-        // SAFETY: `result` has the result type of the compiled function.
-        let value = unsafe { encode_result(result, result_type, &mut term_dictionary) }?;
+        // SAFETY: `output_type.var_type() == compiled_fn.result_type()`.
+        let value = unsafe { encode_result(result, output_type, &mut term_dictionary) }?;
         Some(ConstantValueSource {
-            column_type,
+            column_type: output_type.column_type(),
             value,
             term_dictionary,
         })
@@ -256,29 +245,113 @@ impl ValueSource for ConstantValueSource {
     }
 }
 
-/// Encodes a result in the monotonic `u64` mapping. Returns `None` for a null result.
+/// The output type produced by a [`JitExprValueSource`], including any conversion from the
+/// compiled function's [`VarType`] to the exposed [`ColumnType`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum OutputType {
+    Bool,
+    I64,
+    U64,
+    F64,
+    /// Convert `i64` to `f64` (rounding above 2^53).
+    I64AsF64,
+    /// Convert `u64` to `f64` (rounding above 2^53).
+    U64AsF64,
+    /// Intern the string in [`DynamicTermDictionary`] and emit its term ord.
+    Str,
+    /// Parse the string as a finite `f64` (without trimming, folding `-0.0` to `0.0`).
+    StrAsF64,
+}
+
+impl OutputType {
+    /// Returns the output type for `var_type`, or `None` when the expression is always null
+    /// (`VarType::None`).
+    ///
+    /// When `coerce_str_to_f64` is true, `VarType::Str` maps to `StrAsF64`.
+    pub(super) fn from_var_type(var_type: VarType, coerce_str_to_f64: bool) -> Option<OutputType> {
+        match var_type {
+            VarType::Bool => Some(OutputType::Bool),
+            VarType::I64 => Some(OutputType::I64),
+            VarType::U64 => Some(OutputType::U64),
+            VarType::F64 => Some(OutputType::F64),
+            VarType::Str if coerce_str_to_f64 => Some(OutputType::StrAsF64),
+            VarType::Str => Some(OutputType::Str),
+            VarType::None => None,
+        }
+    }
+
+    /// Returns the [`VarType`] expected from the compiled function.
+    #[inline]
+    pub(super) fn var_type(self) -> VarType {
+        match self {
+            OutputType::Bool => VarType::Bool,
+            OutputType::I64 | OutputType::I64AsF64 => VarType::I64,
+            OutputType::U64 | OutputType::U64AsF64 => VarType::U64,
+            OutputType::F64 => VarType::F64,
+            OutputType::Str | OutputType::StrAsF64 => VarType::Str,
+        }
+    }
+
+    /// Returns the [`ColumnType`] exposed by the value source.
+    #[inline]
+    pub(super) fn column_type(self) -> ColumnType {
+        match self {
+            OutputType::Bool => ColumnType::Bool,
+            OutputType::I64 => ColumnType::I64,
+            OutputType::U64 => ColumnType::U64,
+            OutputType::F64
+            | OutputType::I64AsF64
+            | OutputType::U64AsF64
+            | OutputType::StrAsF64 => ColumnType::F64,
+            OutputType::Str => ColumnType::Str,
+        }
+    }
+
+    /// Converts integer output types (`I64`, `U64`) to `f64`, leaving all others unchanged.
+    #[inline]
+    fn to_f64(self) -> OutputType {
+        match self {
+            OutputType::I64 => OutputType::I64AsF64,
+            OutputType::U64 => OutputType::U64AsF64,
+            other => other,
+        }
+    }
+}
+
+/// Parses `value` as a finite `f64` (without trimming), folding `-0.0` to `0.0`.
 ///
-/// `Str` results are interned in `term_dictionary`, and encoded as their term ord.
+/// Returns `None` if `value` cannot be parsed or is not finite (`"NaN"`, `"inf"`, overflow).
+#[inline]
+fn parse_finite_f64(value: &str) -> Option<f64> {
+    let parsed = value.parse::<f64>().ok()?;
+    SafeF64::new(parsed).map(SafeF64::get)
+}
+
+/// Encodes a result in the monotonic `u64` mapping. Returns `None` for a null result.
 ///
 /// # Safety
 ///
-/// `result` must have the type `result_type`.
+/// `result` must have the type `output_type.var_type()`.
+#[inline]
 unsafe fn encode_result(
     result: VariableValue,
-    result_type: VarType,
+    output_type: OutputType,
     term_dictionary: &mut DynamicTermDictionary,
 ) -> Option<u64> {
     // SAFETY: guaranteed by the caller.
     unsafe {
-        match result_type {
-            VarType::Bool => result.as_bool().map(bool::to_u64),
-            VarType::I64 => result.as_i64().map(i64::to_u64),
-            VarType::U64 => result.as_u64(),
-            VarType::F64 => result.as_f64().map(f64::to_u64),
-            VarType::Str => result
+        match output_type {
+            OutputType::Bool => result.as_bool().map(bool::to_u64),
+            OutputType::I64 => result.as_i64().map(i64::to_u64),
+            OutputType::U64 => result.as_u64(),
+            OutputType::F64 => result.as_f64().map(f64::to_u64),
+            OutputType::I64AsF64 => result.as_i64().map(|value| (value as f64).to_u64()),
+            OutputType::U64AsF64 => result.as_u64().map(|value| (value as f64).to_u64()),
+            OutputType::Str => result
                 .as_str()
                 .map(|term: &str| term_dictionary.intern(term.as_bytes())),
-            VarType::None => None,
+            OutputType::StrAsF64 => result.as_str().and_then(parse_finite_f64).map(f64::to_u64),
         }
     }
 }
@@ -480,6 +553,24 @@ mod tests {
                 assert_eq!(docids, vec![0, 2]);
                 assert_eq!(decoded, vec![10.0, 12.0]);
             }
+        }
+    }
+
+    #[test]
+    fn test_parse_finite_f64() {
+        assert_eq!(parse_finite_f64("12.5"), Some(12.5));
+        assert_eq!(parse_finite_f64("-3"), Some(-3.0));
+        assert_eq!(parse_finite_f64("1e3"), Some(1000.0));
+        for neg_zero in ["-0", "-0.0", "-1e-400"] {
+            let parsed = parse_finite_f64(neg_zero).unwrap();
+            assert_eq!(parsed, 0.0, "{neg_zero:?}");
+            assert!(parsed.is_sign_positive(), "{neg_zero:?}");
+        }
+        for invalid in [
+            "", " 1", "1 ", "abc", "NaN", "nan", "inf", "-inf", "+inf", "Infinity", "1e309",
+            "-1e309",
+        ] {
+            assert_eq!(parse_finite_f64(invalid), None, "{invalid:?}");
         }
     }
 }
