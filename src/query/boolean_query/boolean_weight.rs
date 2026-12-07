@@ -645,7 +645,7 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
                     for_each_docset_buffered(&mut term_scorer, &mut buffer, callback);
                 } else {
                     let mut union_scorer =
-                        BufferedUnionScorer::build(term_scorers, &self.score_combiner_fn, num_docs);
+                        BufferedUnionScorer::build(term_scorers, || DoNothingCombiner, num_docs);
                     for_each_docset_buffered(&mut union_scorer, &mut buffer, callback);
                 }
             }
