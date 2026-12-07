@@ -12,7 +12,7 @@ use crate::aggregation::value_source::{coerce_to_f64, ValueSource, ValueSourceDi
 use crate::DocId;
 
 /// Maximum input dictionary size eligible for per-term-ord memoization ([`TermOrdResults`]).
-const TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 65_536;
+const TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 5_000_000;
 /// Byte size of each lazily allocated [`TermOrdResults`] page.
 const MEMO_PAGE_SIZE: usize = 4_096;
 /// Number of [`MemoSlot`]s per page.
@@ -175,6 +175,19 @@ unsafe fn eval_single_value(
     unsafe { encode_result(result, result_type, term_dictionary) }
 }
 
+fn select_evaluation(inputs: &[InputColumn], max_num_terms: usize) -> Evaluation {
+    match inputs {
+        [input] => match input.num_terms() {
+            Some(num_terms) if num_terms <= max_num_terms => {
+                Evaluation::PerTermOrd(TermOrdResults::new(num_terms))
+            }
+            // Not a text input, or a large dictionary.
+            _ => Evaluation::PerDoc,
+        },
+        _ => Evaluation::PerDoc,
+    }
+}
+
 impl JitExprValueSource {
     /// Precondition: `column_type` is the column type of the result type of `compiled_fn`.
     ///
@@ -190,16 +203,7 @@ impl JitExprValueSource {
             assert_eq!(compiled_input.r#type, input.var_type());
         }
         let num_inputs = inputs.len();
-        let evaluation = match inputs.as_slice() {
-            [input] => match input.num_terms() {
-                Some(num_terms) if num_terms <= TERM_ORD_RESULTS_MAX_NUM_TERMS => {
-                    Evaluation::PerTermOrd(TermOrdResults::new(num_terms))
-                }
-                // Not a text input, or a large dictionary.
-                _ => Evaluation::PerDoc,
-            },
-            _ => Evaluation::PerDoc,
-        };
+        let evaluation = select_evaluation(&inputs, TERM_ORD_RESULTS_MAX_NUM_TERMS);
         JitExprValueSource {
             compiled_fn,
             column_type,
@@ -674,21 +678,14 @@ mod tests {
             open_value_source(&small, r#"(IF (EQ number 1u64) label "x")"#).evaluation,
             Evaluation::PerDoc
         ));
-        // One term more than `TERM_ORD_RESULTS_MAX_NUM_TERMS`, in a single segment: the minimal
-        // memory budget of `create_index` would split the docs.
-        let mut schema_builder = Schema::builder();
-        let label = schema_builder.add_text_field("label", STRING | FAST);
-        let large = Index::create_in_ram(schema_builder.build());
-        let mut writer = large.writer_with_num_threads(1, 100_000_000).unwrap();
-        for term_pos in 0..=TERM_ORD_RESULTS_MAX_NUM_TERMS {
-            writer
-                .add_document(doc!(label => format!("label{term_pos}")))
-                .unwrap();
-        }
-        writer.commit().unwrap();
-        assert_eq!(large.searchable_segment_ids().unwrap().len(), 1);
+        // At and above the dictionary size limit (`small` has 3 distinct terms: "a", "b", "c").
+        let single_text = open_value_source(&small, "(UPPER label)");
         assert!(matches!(
-            open_value_source(&large, "(UPPER label)").evaluation,
+            select_evaluation(&single_text.inputs, 3),
+            Evaluation::PerTermOrd(_)
+        ));
+        assert!(matches!(
+            select_evaluation(&single_text.inputs, 2),
             Evaluation::PerDoc
         ));
     }
