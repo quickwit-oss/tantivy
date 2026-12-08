@@ -128,16 +128,7 @@ impl LoweringContext<'_> {
             TypedExprAst::Coerce { target_type, expr } => {
                 let source_type = expr.return_type;
                 let lowered = self.compile_expr(expr, builder)?;
-                if source_type == VarType::Str && *target_type == VarType::F64 {
-                    // Needs a native call, and makes the result absent if parsing fails.
-                    return Ok(str_to_f64::lower_str_to_f64(lowered, self, builder));
-                }
-                let value = lower_coercion(lowered.value, source_type, *target_type, builder)?;
-                Ok(LoweredValue {
-                    value,
-                    is_present: lowered.is_present,
-                    string_len: lowered.string_len,
-                })
+                lower_coercion(lowered, source_type, *target_type, self, builder)
             }
             TypedExprAst::FnCall(fn_call) => fn_call.lower(expression.return_type, self, builder),
         }
@@ -208,18 +199,26 @@ fn lower_literal(
 }
 
 fn lower_coercion(
-    value: CraneliftValue,
+    lowered: LoweredValue,
     source: VarType,
     target: VarType,
+    context: &mut LoweringContext<'_>,
     builder: &mut FunctionBuilder<'_>,
-) -> Result<CraneliftValue, CompileError> {
-    let coerced = match (source, target) {
-        (source, target) if source == target => value,
-        (VarType::U64, VarType::F64) => builder.ins().fcvt_from_uint(cranelift_types::F64, value),
-        (VarType::I64, VarType::F64) => builder.ins().fcvt_from_sint(cranelift_types::F64, value),
+) -> Result<LoweredValue, CompileError> {
+    if source == VarType::Str && target == VarType::F64 {
+        return Ok(str_to_f64::lower_str_to_f64(lowered, context, builder));
+    }
+    let value = match (source, target) {
+        (source, target) if source == target => lowered.value,
+        (VarType::U64, VarType::F64) => builder
+            .ins()
+            .fcvt_from_uint(cranelift_types::F64, lowered.value),
+        (VarType::I64, VarType::F64) => builder
+            .ins()
+            .fcvt_from_sint(cranelift_types::F64, lowered.value),
         // Cranelift integers do not carry signedness. These two coercions have
         // the same machine representation and therefore need no instruction.
-        (VarType::U64, VarType::I64) | (VarType::I64, VarType::U64) => value,
+        (VarType::U64, VarType::I64) | (VarType::I64, VarType::U64) => lowered.value,
         _ => {
             return Err(CompileError::UnsupportedCoercion {
                 from_type: source,
@@ -227,7 +226,11 @@ fn lower_coercion(
             });
         }
     };
-    Ok(coerced)
+    Ok(LoweredValue {
+        value,
+        is_present: lowered.is_present,
+        string_len: lowered.string_len,
+    })
 }
 
 fn cranelift_type(var_type: VarType, pointer_type: Type) -> Type {
