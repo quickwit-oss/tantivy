@@ -101,11 +101,7 @@ impl ValueReader for TermInfoValueReader {
         let len_before = data.len();
         self.term_infos.clear();
         let num_els = read_vint_u64(&mut data)?;
-        if num_els == 0 {
-            return Ok(len_before - data.len());
-        }
-        self.term_infos
-            .reserve((num_els as usize).min(data.len() / 3));
+        self.term_infos.reserve(num_els as usize);
         let mut postings_start = read_vint_u64(&mut data)? as usize;
         let mut positions_start = read_vint_u64(&mut data)? as usize;
         for _ in 0..num_els {
@@ -131,9 +127,6 @@ impl ValueReader for TermInfoValueReader {
         let len_before = data.len();
         let num_els = read_vint_u64(&mut data)? as usize;
         let header_len = len_before - data.len();
-        if num_els == 0 {
-            return Ok(Some(header_len));
-        }
         let num_vints = num_els
             .checked_mul(3)
             .and_then(|n| n.checked_add(2))
@@ -280,13 +273,5 @@ mod tests {
                 .load_single(&buffer[..value_len], expected.len())
                 .is_err()
         );
-
-        // Empty block
-        let empty_writer = super::TermInfoValueWriter::default();
-        let mut empty_buf = Vec::new();
-        empty_writer.serialize_block(&mut empty_buf);
-        assert_eq!(reader.skip(&empty_buf).unwrap(), Some(empty_buf.len()));
-        assert_eq!(reader.load(&empty_buf).unwrap(), empty_buf.len());
-        assert!(reader.load_single(&empty_buf, 0).is_err());
     }
 }

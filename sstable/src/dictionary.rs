@@ -1263,6 +1263,18 @@ mod tests {
         assert_eq!(LOADS.with(Cell::get), 1);
         assert!(SKIPS.with(Cell::get) > 1);
 
+        // Unfiltered stream: loads blocks eagerly without skipping first.
+        reset();
+        let mut stream = dict.stream().unwrap();
+        let mut count = 0u64;
+        while stream.advance() {
+            assert_eq!(stream.value(), &(count * 3));
+            count += 1;
+        }
+        assert_eq!(count, 5_000);
+        assert_eq!(SKIPS.with(Cell::get), 0);
+        assert!(LOADS.with(Cell::get) > 1);
+
         // Fallback when `skip` is supported but `load_single` returns `Ok(None)`.
         let skip_only_dict = Dictionary::<CountingSSTable<false>>::from_bytes(bytes).unwrap();
         reset();

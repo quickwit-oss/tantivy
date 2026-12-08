@@ -359,6 +359,11 @@ where TValueReader: value::ValueReader
         self.block_reader.buffer_from_to(self.suffix_range.clone())
     }
 
+    /// Returns the value at the current position.
+    ///
+    /// After [`Self::advance_lazy`], callers must call [`Self::ensure_values_loaded`] first (or
+    /// use [`Self::value_owned`]); calling this while values are unloaded may return stale data or
+    /// panic.
     #[inline(always)]
     pub fn value(&self) -> &TValueReader::Value {
         self.value_reader.value(self.idx)

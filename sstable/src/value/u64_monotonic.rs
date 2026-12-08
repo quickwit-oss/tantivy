@@ -33,10 +33,8 @@ impl ValueReader for U64MonotonicValueReader {
     fn skip(&self, mut data: &[u8]) -> io::Result<Option<usize>> {
         let original_num_bytes = data.len();
         let num_vals = deserialize_vint_u64(&mut data) as usize;
-        for _ in 0..num_vals {
-            let _ = deserialize_vint_u64(&mut data);
-        }
-        Ok(Some(original_num_bytes - data.len()))
+        let header_len = original_num_bytes - data.len();
+        Ok(Some(header_len + vint::skip_vints(data, num_vals)?))
     }
 
     fn load_single(&mut self, mut data: &[u8], idx: usize) -> io::Result<Option<Self::Value>> {

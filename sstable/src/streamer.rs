@@ -284,8 +284,13 @@ where
     }
 
     #[inline(always)]
-    fn advance_delta_reader(&mut self) -> bool {
-        if !self.delta_reader.advance_lazy().unwrap() {
+    fn advance_delta_reader<const LAZY: bool>(&mut self) -> bool {
+        let has_next = if LAZY {
+            self.delta_reader.advance_lazy().unwrap()
+        } else {
+            self.delta_reader.advance().unwrap()
+        };
+        if !has_next {
             return false;
         }
         // An automaton prunes whole blocks, so the ordinal is not simply the previous one
@@ -309,7 +314,7 @@ where
     fn initialize(&mut self) -> bool {
         debug_assert!(!self.lower_bound_reached);
         let mut lower_bound_comparator = DeltaKeyComparator::new();
-        while self.advance_delta_reader() {
+        while self.advance_delta_reader::<true>() {
             let common_prefix_len = self.delta_reader.common_prefix_len();
             let suffix = self.delta_reader.suffix();
             let (lower_bound_key, inclusive) = match &self.lower_bound {
@@ -354,8 +359,8 @@ where
     /// is an uninitialized state.
     pub fn advance(&mut self) -> bool {
         let found = self.advance_inner();
-        if found && self.delta_reader.ensure_values_loaded().is_err() {
-            return false;
+        if found {
+            self.delta_reader.ensure_values_loaded().unwrap();
         }
         found
     }
@@ -387,7 +392,7 @@ where
     }
 
     fn advance_always_match<const NO_BOUND: bool>(&mut self) -> bool {
-        if !self.advance_delta_reader() {
+        if !self.advance_delta_reader::<false>() {
             return false;
         }
         self.reconstruct_key_and_check_upper_bound::<NO_BOUND>()
@@ -396,7 +401,7 @@ where
     fn advance_with_automaton<const NO_BOUND: bool>(&mut self) -> bool {
         // fast path, check if prefix always match and we can skip Vec<state> management
         if let Some(always_match_at) = self.always_match_at.take() {
-            if !self.advance_delta_reader() {
+            if !self.advance_delta_reader::<true>() {
                 return false;
             }
             let common_prefix_len = self.delta_reader.common_prefix_len();
@@ -404,7 +409,7 @@ where
                 self.always_match_at = Some(always_match_at);
                 return self.reconstruct_key_and_check_upper_bound::<NO_BOUND>();
             }
-        } else if !self.advance_delta_reader() {
+        } else if !self.advance_delta_reader::<true>() {
             return false;
         }
 
@@ -437,7 +442,7 @@ where
             if matches {
                 return true;
             }
-            if !self.advance_delta_reader() {
+            if !self.advance_delta_reader::<true>() {
                 return false;
             }
         }
@@ -471,9 +476,7 @@ where
 
     /// Accesses the current value.
     ///
-    /// Calling `.value()` after the end of the stream will return the
-    /// last `.value()` encountered.
-    /// `V::default()`.
+    /// Only valid after `.advance()` returned `true`; may panic otherwise.
     pub fn value(&self) -> &TSSTable::Value {
         self.delta_reader.value()
     }
