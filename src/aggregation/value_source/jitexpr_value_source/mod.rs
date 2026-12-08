@@ -134,6 +134,8 @@ impl JitExprValueSourceProvider {
                     self.expression
                 ))
             })?;
+        // `compile` uses `ALL` as target type, so a root string expression (e.g. `REGEXP_EXTRACT`)
+        // still returns `Str`. Coerce it to `f64` when the aggregation expects a number.
         if compiled_fn.result_type() == VarType::Str && target_types.f64 && !target_types.string {
             // Memoized on the cached compiled function.
             compiled_fn = compiled_fn
