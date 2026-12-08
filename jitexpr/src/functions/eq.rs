@@ -128,8 +128,10 @@ impl FnCall for EqFnCall {
                 context.native_functions().string_eq(),
                 &[lhs_ptr, lhs.string_len, rhs_ptr, rhs.string_len],
             );
+            let strings_equal = builder.inst_results(call)[0];
+            let value = builder.ins().band(is_present, strings_equal);
             return Ok(LoweredValue {
-                value: builder.inst_results(call)[0],
+                value,
                 is_present,
                 string_len,
             });

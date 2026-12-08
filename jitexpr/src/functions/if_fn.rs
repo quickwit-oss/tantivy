@@ -97,6 +97,9 @@ impl FnCall for IfFnCall {
         crate::ast::infer_types_aux(&args[0], InferredTypeSet::BOOLEAN, inferred)?;
         let left = crate::ast::infer_types_aux(&args[1], target, inferred)?;
         let right = crate::ast::infer_types_aux(&args[2], target, inferred)?;
+        if left.is_none() && right.is_none() {
+            return Ok(InferredTypeSet::NONE);
+        }
         let combined = common_types_for_branches(&args[1], left, &args[2], right, target);
         let result = combined.intersect(target);
         if result.is_none() {
@@ -116,15 +119,36 @@ impl FnCall for IfFnCall {
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
         let condition = context.apply_types(&args[0], InferredTypeSet::BOOLEAN)?;
-        if condition.return_type == VarType::None {
+        if condition.return_type != VarType::Bool {
             return Ok(TypedExpr::none());
         }
-        let left =
-            crate::ast::infer_type_with_variable_types(&args[1], target, context.variable_types())?;
-        let right =
-            crate::ast::infer_type_with_variable_types(&args[2], target, context.variable_types())?;
-        let branch_types =
-            common_types_for_branches(&args[1], left, &args[2], right, target).intersect(target);
+        let branch_infer_target = if target.f64 {
+            InferredTypeSet {
+                i64: true,
+                u64: true,
+                ..target
+            }
+        } else {
+            target
+        };
+        let left = crate::ast::infer_type_with_variable_types(
+            &args[1],
+            branch_infer_target,
+            context.variable_types(),
+        )?;
+        let right = crate::ast::infer_type_with_variable_types(
+            &args[2],
+            branch_infer_target,
+            context.variable_types(),
+        )?;
+        let branch_types = common_types_for_branches(&args[1], left, &args[2], right, target);
+        let branch_types = if !branch_types.intersect(target).is_none() {
+            branch_types.intersect(target)
+        } else if target.f64 && !branch_types.intersect(InferredTypeSet::NUMERICAL).is_none() {
+            InferredTypeSet::F64
+        } else {
+            InferredTypeSet::NONE
+        };
         if branch_types.is_none() {
             return Ok(TypedExpr::none());
         }
@@ -181,10 +205,6 @@ impl FnCall for IfFnCall {
     }
 }
 
-/// Returns a Cranelift value with the machine type of `return_type` for an `IF` branch.
-///
-/// An absent (`VarType::None`) branch lowers to `I64(0)`, which must be replaced with a typed
-/// dummy zero when `return_type` is `F64` or `Bool` so `select` receives matching operand types.
 fn branch_value(
     branch: &TypedExpr,
     lowered: LoweredValue,

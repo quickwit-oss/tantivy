@@ -49,6 +49,9 @@ impl FnCall for AbsFnCall {
         }
         let arg_types =
             crate::ast::infer_types_aux(&args[0], InferredTypeSet::NUMERICAL, inferred_types)?;
+        if arg_types.is_none() {
+            return Ok(InferredTypeSet::NONE);
+        }
         let return_types = arg_types.intersect(target_type);
         if return_types.is_none() {
             return Err(TypeError::WrongFunctionReturnType {

@@ -185,12 +185,20 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                     {
                         Ok(typed_expr.coerce(target_type))
                     } else {
-                        Ok(typed_expr)
+                        Ok(TypedExpr::none())
                     }
                 }
             }
             UntypedExpr::FnCall { function, args } => {
-                function.call_with_types(args, target_type_set, self)
+                let typed_expr = function.call_with_types(args, target_type_set, self)?;
+                if !target_type_set.contains(typed_expr.return_type)
+                    && is_numerical(typed_expr.return_type)
+                    && let Some(target_type) = preferred_numerical_type(target_type_set)
+                {
+                    Ok(typed_expr.coerce(target_type))
+                } else {
+                    Ok(typed_expr)
+                }
             }
         }
     }
@@ -279,7 +287,14 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                         .ins()
                         .bitcast(types::I64, MemFlagsData::new(), lowered.value)
                 }
-                VarType::U64 | VarType::I64 | VarType::Str | VarType::None => lowered.value,
+                VarType::Str => {
+                    // `Option<&str>` represents `None` by a null data pointer in word 0.
+                    let null = builder.ins().iconst(pointer_type, 0);
+                    builder
+                        .ins()
+                        .select(lowered.is_present, lowered.value, null)
+                }
+                VarType::U64 | VarType::I64 | VarType::None => lowered.value,
             };
             let second_word = if expression.return_type == VarType::Str {
                 lowered.string_len

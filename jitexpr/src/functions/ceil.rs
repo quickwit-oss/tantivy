@@ -30,13 +30,17 @@ impl FnCall for CeilFnCall {
         target_type: InferredTypeSet,
         inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        if target_type.intersect(InferredTypeSet::I64).is_none() {
+        let return_type = if target_type.i64 {
+            InferredTypeSet::I64
+        } else if target_type.f64 {
+            InferredTypeSet::F64
+        } else {
             return Err(TypeError::WrongFunctionReturnType {
                 function: Function::Ceil,
                 expected: target_type,
                 got: InferredTypeSet::I64,
             });
-        }
+        };
         if args.len() != 1 {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::Ceil,
@@ -45,18 +49,17 @@ impl FnCall for CeilFnCall {
             });
         }
         crate::ast::infer_types_aux(&args[0], InferredTypeSet::NUMERICAL, inferred_types)?;
-        Ok(InferredTypeSet::I64)
+        Ok(return_type)
     }
 
     fn call_with_types(
         args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
+        _target_type_set: InferredTypeSet,
         context: &mut CompileFnBuilder<'_, '_>,
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
-        debug_assert!(target_type_set.contains(VarType::I64));
         let arg = context.apply_types(&args[0], InferredTypeSet::NUMERICAL)?;
-        if arg.return_type == VarType::None {
+        if !super::add::is_numerical(arg.return_type) {
             return Ok(TypedExpr::none());
         }
         Ok(TypedExpr {

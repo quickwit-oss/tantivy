@@ -33,13 +33,17 @@ impl FnCall for SubstringCountFnCall {
         target: InferredTypeSet,
         inferred: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        if target.intersect(InferredTypeSet::I64).is_none() {
+        let return_type = if target.i64 {
+            InferredTypeSet::I64
+        } else if target.f64 {
+            InferredTypeSet::F64
+        } else {
             return Err(TypeError::WrongFunctionReturnType {
                 function: Function::SubstringCount,
                 expected: target,
                 got: InferredTypeSet::I64,
             });
-        }
+        };
         if args.len() != 2 {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::SubstringCount,
@@ -50,7 +54,7 @@ impl FnCall for SubstringCountFnCall {
         for arg in args {
             crate::ast::infer_types_aux(arg, InferredTypeSet::STRING, inferred)?;
         }
-        Ok(InferredTypeSet::I64)
+        Ok(return_type)
     }
     fn call_with_types(
         args: &[UntypedExpr],
@@ -62,7 +66,7 @@ impl FnCall for SubstringCountFnCall {
             .iter()
             .map(|arg| context.apply_types(arg, InferredTypeSet::STRING))
             .collect::<Result<Vec<_>, _>>()?;
-        if args.iter().any(|arg| arg.return_type == VarType::None) {
+        if args.iter().any(|arg| arg.return_type != VarType::Str) {
             return Ok(TypedExpr::none());
         }
         Ok(TypedExpr {
