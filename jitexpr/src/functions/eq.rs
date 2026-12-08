@@ -183,11 +183,7 @@ impl FnCall for EqFnCall {
 }
 
 fn types_are_comparable(lhs: VarType, rhs: VarType) -> bool {
-    lhs == rhs || (is_numerical(lhs) && is_numerical(rhs))
-}
-
-fn is_numerical(var_type: VarType) -> bool {
-    matches!(var_type, VarType::I64 | VarType::U64 | VarType::F64)
+    lhs == rhs || (lhs.is_numerical() && rhs.is_numerical())
 }
 
 fn emit_signed_unsigned_eq(

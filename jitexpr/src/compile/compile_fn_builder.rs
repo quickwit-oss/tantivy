@@ -181,7 +181,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                     if target_type_set.contains(variable_type) {
                         Ok(typed_expr)
                     } else if let Some(target_type) = preferred_numerical_type(target_type_set)
-                        && is_numerical(variable_type)
+                        && variable_type.is_numerical()
                     {
                         Ok(typed_expr.coerce(target_type))
                     } else {
@@ -194,7 +194,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                 let typed_expr = function.call_with_types(args, target_type_set, self)?;
                 // Coerce fixed-int calls (e.g. CEIL -> I64) to match target_type_set (e.g. F64).
                 if !target_type_set.contains(typed_expr.return_type)
-                    && is_numerical(typed_expr.return_type)
+                    && typed_expr.return_type.is_numerical()
                     && let Some(target_type) = preferred_numerical_type(target_type_set)
                 {
                     Ok(typed_expr.coerce(target_type))
@@ -327,10 +327,6 @@ fn preferred_numerical_type(inferred_types: InferredTypeSet) -> Option<VarType> 
     } else {
         None
     }
-}
-
-fn is_numerical(var_type: VarType) -> bool {
-    matches!(var_type, VarType::I64 | VarType::U64 | VarType::F64)
 }
 
 impl LoweredFunction {

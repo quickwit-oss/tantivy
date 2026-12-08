@@ -104,8 +104,8 @@ pub(super) fn coerce_str_fn_against_number(
     let lhs_str_fn = is_str_fn_expr(&untyped_args[0]) && lhs.return_type == VarType::Str;
     let rhs_str_fn = is_str_fn_expr(&untyped_args[1]) && rhs.return_type == VarType::Str;
     // Snapshot numericness before coercing so two Str operands never coerce each other.
-    let lhs_num = is_numerical(lhs.return_type);
-    let rhs_num = is_numerical(rhs.return_type);
+    let lhs_num = lhs.return_type.is_numerical();
+    let rhs_num = rhs.return_type.is_numerical();
     let lhs = if lhs_str_fn && rhs_num {
         lhs.coerce(VarType::F64)
     } else {
@@ -143,7 +143,7 @@ pub(super) fn lower(
             &[lhs_ptr, lhs.string_len, rhs_ptr, rhs.string_len],
         );
         compare_ordering(builder.inst_results(call)[0], comparison, builder)
-    } else if is_numerical(lhs_type) && is_numerical(rhs_type) {
+    } else if lhs_type.is_numerical() && rhs_type.is_numerical() {
         lower_numeric(lhs, lhs_type, rhs, rhs_type, comparison, context, builder)
     } else {
         builder.ins().iconst(types::I8, 0)
@@ -260,10 +260,6 @@ fn compare_ordering(
         .ins()
         .icmp_imm_s(comparison.ordering_cc(), ordering, 0);
     builder.ins().band(ordered, relation)
-}
-
-fn is_numerical(var_type: VarType) -> bool {
-    matches!(var_type, VarType::I64 | VarType::U64 | VarType::F64)
 }
 
 impl OrderedComparison {

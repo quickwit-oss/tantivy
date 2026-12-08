@@ -132,7 +132,7 @@ impl FnCall for RoundFnCall {
         let return_type = return_type_for_precision(precision);
         let arg = context.apply_types(&args[0], InferredTypeSet::NUMERICAL)?;
         // Guard against absent or incompatible argument types before emitting IR.
-        if !super::add::is_numerical(arg.return_type) {
+        if !arg.return_type.is_numerical() {
             return Ok(TypedExpr::none());
         }
         Ok(TypedExpr {
