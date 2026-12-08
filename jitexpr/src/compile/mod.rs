@@ -739,6 +739,69 @@ mod tests {
                 "{expr} on {input:?}"
             );
         }
+
+        // Nested ABS on a missing column degrades to VarType::None instead of failing.
+        let nested_abs = crate::ast::deserialize("(ABS (ABS price))").unwrap();
+        assert_eq!(
+            compile(&nested_abs, &HashMap::new()).unwrap().result_type(),
+            VarType::None
+        );
+
+        // Bridging a string function with fixed-integer-returning functions (`CEIL`, `FLOOR`,
+        // integer `ROUND`) in `IF` coerces the integer branch to `F64`.
+        for (expr, expected_false) in [
+            ("(IF flag (LOWER msg) (CEIL 0.5f64))", 1.0),
+            ("(IF flag (LOWER msg) (FLOOR 1.9f64))", 1.0),
+            ("(IF flag (LOWER msg) (ROUND 1.6f64))", 2.0),
+        ] {
+            let untyped = crate::ast::deserialize(expr).unwrap();
+            let compiled = compile(&untyped, &if_types).unwrap();
+            assert_eq!(compiled.result_type(), VarType::F64, "{expr}");
+            assert_eq!(
+                unsafe {
+                    compiled
+                        .call(
+                            &[VariableValue::some(true), VariableValue::some("12.5")],
+                            &mut arena,
+                        )
+                        .as_f64()
+                },
+                Some(12.5),
+                "{expr}"
+            );
+            assert_eq!(
+                unsafe {
+                    compiled
+                        .call(
+                            &[VariableValue::some(false), VariableValue::some("12.5")],
+                            &mut arena,
+                        )
+                        .as_f64()
+                },
+                Some(expected_false),
+                "{expr}"
+            );
+        }
+
+        // `IF` returning `Str` with a null condition returns `None` (not the false branch).
+        let if_str_null = crate::ast::deserialize(r#"(IF flag "yes" "no")"#).unwrap();
+        let if_str_fn = compile(&if_str_null, &HashMap::from([("flag", VarType::Bool)])).unwrap();
+        assert_eq!(
+            unsafe {
+                if_str_fn
+                    .call(&[VariableValue::none()], &mut arena)
+                    .as_str()
+            },
+            None
+        );
+
+        // `NEQ` over absent strings returns `true` (`NOT(EQ(None, None))`).
+        let neq_str = crate::ast::deserialize("(NEQ msg msg)").unwrap();
+        let neq_fn = compile(&neq_str, &var_types).unwrap();
+        assert_eq!(
+            unsafe { neq_fn.call(&[VariableValue::none()], &mut arena).as_bool() },
+            Some(true)
+        );
     }
 
     #[test]
