@@ -290,7 +290,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                         .bitcast(types::I64, MemFlagsData::new(), lowered.value)
                 }
                 VarType::Str => {
-                    // `Option<&str>` represents `None` by a null data pointer in word 0.
+                    // Str returns `(ptr, len)` without `is_present`, so zero `ptr` when absent.
                     let null = builder.ins().iconst(pointer_type, 0);
                     builder
                         .ins()
