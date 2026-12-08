@@ -107,10 +107,9 @@ impl FnCall for RoundFnCall {
         }
         let precision = constant_precision(args.get(1))?.unwrap_or(0);
         let return_types = InferredTypeSet::singleton(return_type_for_precision(precision));
-        if !target_type.intersect(return_types).is_none() {
-            Ok(return_types)
-        } else if return_types == InferredTypeSet::I64 && target_type.f64 {
-            // I64 results widen to F64 via apply_types when the parent requires F64.
+        if return_types == InferredTypeSet::I64 {
+            super::infer_i64_return_type(Function::Round, target_type)
+        } else if target_type.f64 {
             Ok(InferredTypeSet::F64)
         } else {
             Err(TypeError::WrongFunctionReturnType {

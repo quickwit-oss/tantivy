@@ -440,6 +440,25 @@ pub(super) fn infer_str_return_type(
     }
 }
 
+/// Accepts `I64`, or widens to `F64` via `apply_types` when `target_type` allows `f64` but not
+/// `i64`.
+pub(super) fn infer_i64_return_type(
+    function: Function,
+    target_type: InferredTypeSet,
+) -> Result<InferredTypeSet, TypeError> {
+    if target_type.i64 {
+        Ok(InferredTypeSet::I64)
+    } else if target_type.f64 {
+        Ok(InferredTypeSet::F64)
+    } else {
+        Err(TypeError::WrongFunctionReturnType {
+            function,
+            expected: target_type,
+            got: InferredTypeSet::I64,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FnCallEnum {
     Abs(AbsFnCall),

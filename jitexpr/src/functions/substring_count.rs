@@ -33,18 +33,7 @@ impl FnCall for SubstringCountFnCall {
         target: InferredTypeSet,
         inferred: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        let return_type = if target.i64 {
-            InferredTypeSet::I64
-        } else if target.f64 {
-            // I64 results widen to F64 via apply_types when the parent requires F64.
-            InferredTypeSet::F64
-        } else {
-            return Err(TypeError::WrongFunctionReturnType {
-                function: Function::SubstringCount,
-                expected: target,
-                got: InferredTypeSet::I64,
-            });
-        };
+        let return_type = super::infer_i64_return_type(Function::SubstringCount, target)?;
         if args.len() != 2 {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::SubstringCount,

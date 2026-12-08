@@ -30,18 +30,7 @@ impl FnCall for FloorFnCall {
         target_type: InferredTypeSet,
         inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        let return_type = if target_type.i64 {
-            InferredTypeSet::I64
-        } else if target_type.f64 {
-            // I64 results widen to F64 via apply_types when the parent requires F64.
-            InferredTypeSet::F64
-        } else {
-            return Err(TypeError::WrongFunctionReturnType {
-                function: Function::Floor,
-                expected: target_type,
-                got: InferredTypeSet::I64,
-            });
-        };
+        let return_type = super::infer_i64_return_type(Function::Floor, target_type)?;
         if args.len() != 1 {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::Floor,
