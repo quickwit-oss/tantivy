@@ -129,11 +129,8 @@ impl FnCall for EqFnCall {
                 context.native_functions().string_eq(),
                 &[lhs_ptr, lhs.string_len, rhs_ptr, rhs.string_len],
             );
-            let strings_equal = builder.inst_results(call)[0];
-            // Clear value when absent so NEQ (`value == 0`) evaluates absent != absent to true.
-            let value = builder.ins().band(is_present, strings_equal);
             return Ok(LoweredValue {
-                value,
+                value: builder.inst_results(call)[0],
                 is_present,
                 string_len,
             });
@@ -260,24 +257,16 @@ unsafe extern "C" fn string_eq(
     rhs_ptr: *const u8,
     rhs_len: usize,
 ) -> u8 {
-    let lhs = if lhs_ptr.is_null() {
-        None
-    } else {
-        // SAFETY: Generated code passes a live UTF-8 string pointer and its
-        // exact byte length whenever the pointer is non-null.
-        Some(unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(lhs_ptr, lhs_len)) })
-    };
-    let rhs = if rhs_ptr.is_null() {
-        None
-    } else {
-        // SAFETY: Same contract as `lhs` above.
-        Some(unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(rhs_ptr, rhs_len)) })
-    };
-    match (lhs, rhs) {
-        (None, None) => 1,
-        (Some(lhs), Some(rhs)) => u8::from(lhs == rhs),
-        _ => 0,
+    if lhs_ptr.is_null() || rhs_ptr.is_null() {
+        // Absent operands yield 0; NEQ relies on EQ returning value = 0 when absent.
+        return 0;
     }
+    // SAFETY: Generated code passes live UTF-8 string pointers and their exact byte lengths.
+    let lhs =
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(lhs_ptr, lhs_len)) };
+    let rhs =
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(rhs_ptr, rhs_len)) };
+    u8::from(lhs == rhs)
 }
 
 impl From<EqFnCall> for FnCallEnum {
