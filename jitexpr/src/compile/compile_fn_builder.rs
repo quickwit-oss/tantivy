@@ -185,8 +185,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                     {
                         Ok(typed_expr.coerce(target_type))
                     } else {
-                        // Treat an incompatible column type as absent instead of leaking it to
-                        // parent ops.
+                        // Incompatible column types degrade to None, like missing columns.
                         Ok(TypedExpr::none())
                     }
                 }
