@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{FloatCC, InstBuilder, IntCC, types};
 
-use super::add::{select_return_type, with_float_fallback};
+use super::add::{is_numerical, select_return_type, with_float_fallback};
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
 use crate::compile::{
     CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
@@ -74,7 +74,7 @@ impl FnCall for AbsFnCall {
         let return_type =
             select_return_type(with_float_fallback(arg_types.intersect(target_type_set)));
         let arg = context.apply_types(&args[0], InferredTypeSet::singleton(return_type))?;
-        if !super::add::is_numerical(arg.return_type) {
+        if !is_numerical(arg.return_type) {
             return Ok(TypedExpr::none());
         }
         Ok(TypedExpr {
