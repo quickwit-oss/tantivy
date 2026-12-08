@@ -192,7 +192,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
             }
             UntypedExpr::FnCall { function, args } => {
                 let typed_expr = function.call_with_types(args, target_type_set, self)?;
-                // Widen numeric function results (e.g. CEIL's I64 -> F64) when required.
+                // Coerce fixed-int calls (e.g. CEIL -> I64) to match target_type_set (e.g. F64).
                 if !target_type_set.contains(typed_expr.return_type)
                     && is_numerical(typed_expr.return_type)
                     && let Some(target_type) = preferred_numerical_type(target_type_set)
