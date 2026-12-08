@@ -1,3 +1,5 @@
+use std::io;
+
 const CONTINUE_BIT: u8 = 128u8;
 
 pub fn serialize(mut val: u64, buffer: &mut [u8]) -> usize {
@@ -37,9 +39,32 @@ pub fn deserialize_read(buf: &[u8]) -> (usize, u64) {
     (consumed, result)
 }
 
+/// Advances past `remaining` VInts by counting terminating bytes (high bit clear).
+pub(crate) fn skip_vints(data: &[u8], mut remaining: usize) -> io::Result<usize> {
+    let mut pos = 0usize;
+    while remaining >= 8 && pos + 8 <= data.len() {
+        let word = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        remaining -= (!word & 0x8080_8080_8080_8080).count_ones() as usize;
+        pos += 8;
+    }
+    while remaining > 0 {
+        let Some(&b) = data.get(pos) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Reach end of buffer while skipping VInts",
+            ));
+        };
+        pos += 1;
+        if b < CONTINUE_BIT {
+            remaining -= 1;
+        }
+    }
+    Ok(pos)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{deserialize_read, serialize};
+    use super::{deserialize_read, serialize, serialize_into_vec, skip_vints};
 
     fn aux_test_int(val: u64, expect_len: usize) {
         let mut buffer = [0u8; 14];
@@ -61,5 +86,20 @@ mod tests {
             aux_test_int(power_of_two - 1, ((i - 1) / 7) + 1);
         }
         aux_test_int(u64::MAX, 10);
+    }
+
+    #[test]
+    fn test_skip_vints() {
+        let mut buf = Vec::new();
+        let vals = [0u64, 1, 127, 128, 16383, 16384, 123456789, u64::MAX];
+        for _ in 0..5 {
+            for &v in &vals {
+                serialize_into_vec(v, &mut buf);
+            }
+        }
+        let expected_len = buf.len();
+        buf.extend_from_slice(&[0xFF, 0x00, 0x80]);
+        assert_eq!(skip_vints(&buf, vals.len() * 5).unwrap(), expected_len);
+        assert!(skip_vints(&buf[..expected_len], vals.len() * 5 + 1).is_err());
     }
 }
