@@ -57,18 +57,11 @@ impl TypedExpr {
                     TypedExprAst::Literal(TypedLiteral::I64(value.get() as i64))
                 }
                 (TypedExprAst::Literal(TypedLiteral::String(value)), VarType::F64) => {
-                    // Fold valid finite string literals at compile time.
+                    // Fold string literals at compile time: valid finite -> F64, otherwise None.
                     if let Some(parsed) = super::str_to_f64::parse_str_to_f64(&value) {
                         TypedExprAst::Literal(TypedLiteral::F64(parsed))
                     } else {
-                        // Keep unparseable literals as Coerce so lowering emits an absent F64.
-                        TypedExprAst::Coerce {
-                            target_type,
-                            expr: Box::new(TypedExpr {
-                                return_type,
-                                ast: TypedExprAst::Literal(TypedLiteral::String(value)),
-                            }),
-                        }
+                        TypedExprAst::Literal(TypedLiteral::None)
                     }
                 }
                 (ast, target_type) => TypedExprAst::Coerce {
