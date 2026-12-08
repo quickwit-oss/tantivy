@@ -49,7 +49,7 @@ impl FnCall for AbsFnCall {
         }
         let arg_types =
             crate::ast::infer_types_aux(&args[0], InferredTypeSet::NUMERICAL, inferred_types)?;
-        // Missing columns seed as NONE during compile; propagate absence instead of erroring.
+        // Missing segment columns seed as NONE; return NONE so compile yields null, not Err.
         if arg_types.is_none() {
             return Ok(InferredTypeSet::NONE);
         }
