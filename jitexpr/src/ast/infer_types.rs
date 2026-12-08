@@ -157,12 +157,6 @@ pub enum TypeError {
         literal: Literal,
         expected: InferredTypeSet,
     },
-    #[error("variable `{variable}` has type `{got}`, expected `{expected}`")]
-    ConflictingVariableType {
-        variable: String,
-        expected: InferredTypeSet,
-        got: InferredTypeSet,
-    },
 }
 
 /// Infer the accepted types for the different variables present in the formula.
@@ -204,15 +198,7 @@ pub(crate) fn infer_types_aux<'a>(
         UntypedExpr::Variable(variable_name) => {
             match inferred_types_res.entry(variable_name.as_ref()) {
                 Entry::Occupied(mut occupied_entry) => {
-                    let got = *occupied_entry.get();
-                    let inferred_types = got.intersect(target_inferred_type);
-                    if !got.is_none() && inferred_types.is_none() {
-                        return Err(TypeError::ConflictingVariableType {
-                            variable: variable_name.to_string(),
-                            expected: target_inferred_type,
-                            got,
-                        });
-                    }
+                    let inferred_types = occupied_entry.get().intersect(target_inferred_type);
                     occupied_entry.insert(inferred_types);
                     Ok(inferred_types)
                 }
@@ -235,11 +221,7 @@ pub(crate) fn infer_type_with_variable_types(
 ) -> Result<InferredTypeSet, TypeError> {
     let mut inferred_types = HashMap::new();
     seed_variable_types(expr, variable_types, &mut inferred_types);
-    match infer_types_aux(expr, target_inferred_type, &mut inferred_types) {
-        // A concrete column of an incompatible type on a segment degrades to absent (`NONE`).
-        Err(TypeError::ConflictingVariableType { .. }) => Ok(InferredTypeSet::NONE),
-        result => result,
-    }
+    infer_types_aux(expr, target_inferred_type, &mut inferred_types)
 }
 
 /// Populate the inferred_types HashMap with the value types proved by the user.

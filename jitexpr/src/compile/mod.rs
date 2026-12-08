@@ -736,33 +736,6 @@ mod tests {
                 "{expr} on {input:?}"
             );
         }
-
-        // Conflicting variable types are rejected by type inference instead of silently
-        // producing an unbound variable.
-        let add_conflict = crate::ast::deserialize(r#"(ADD (TRIM msg "x" "both") msg)"#).unwrap();
-        assert!(matches!(
-            crate::ast::infer_types_with_target(
-                &add_conflict,
-                crate::ast::InferredTypeSet::NUMERICAL,
-            ),
-            Err(crate::ast::TypeError::ConflictingVariableType {
-                ref variable,
-                expected: crate::ast::InferredTypeSet::NUMERICAL,
-                got: crate::ast::InferredTypeSet::STRING,
-            }) if variable == "msg"
-        ));
-        let if_conflict = crate::ast::deserialize("(IF flag msg (LOWER msg))").unwrap();
-        assert!(matches!(
-            crate::ast::infer_types_with_target(
-                &if_conflict,
-                crate::ast::InferredTypeSet::NUMERICAL,
-            ),
-            Err(crate::ast::TypeError::ConflictingVariableType {
-                ref variable,
-                expected: crate::ast::InferredTypeSet::STRING,
-                got: crate::ast::InferredTypeSet::NUMERICAL,
-            }) if variable == "msg"
-        ));
     }
 
     #[test]

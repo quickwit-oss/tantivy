@@ -825,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn test_if_str_fn_with_numeric_default_and_conflicting_var_error() {
+    fn test_if_str_fn_with_numeric_default_in_stats() {
         let mut schema_builder = Schema::builder();
         let msg = schema_builder.add_text_field("msg", STRING | FAST);
         let flag = schema_builder.add_bool_field("flag", FAST);
@@ -852,17 +852,6 @@ mod tests {
         );
         assert_eq!(result["s"]["count"], 3);
         assert_eq!(result["s"]["sum"], 42.0);
-
-        // Conflicting variable types fail validation instead of silently returning count=0.
-        let conflicting = jitexpr::ast::deserialize(r#"(ADD (TRIM msg "x" "both") msg)"#).unwrap();
-        assert!(JitExprValueSourceProvider::new(conflicting).is_err());
-        let err = try_run_agg(
-            &index,
-            &[("#if_conflict", "(IF flag msg (LOWER msg))")],
-            json!({ "s": { "stats": { "field": "#if_conflict" } } }),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("variable `msg` has type"), "{err}");
     }
 
     #[test]
