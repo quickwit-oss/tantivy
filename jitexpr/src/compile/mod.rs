@@ -205,11 +205,11 @@ fn lower_coercion(
     context: &mut LoweringContext<'_>,
     builder: &mut FunctionBuilder<'_>,
 ) -> Result<LoweredValue, CompileError> {
-    if source == VarType::Str && target == VarType::F64 {
-        return Ok(str_to_f64::lower_str_to_f64(lowered, context, builder));
-    }
     let value = match (source, target) {
         (source, target) if source == target => lowered.value,
+        (VarType::Str, VarType::F64) => {
+            return Ok(str_to_f64::lower_str_to_f64(lowered, context, builder));
+        }
         (VarType::U64, VarType::F64) => builder
             .ins()
             .fcvt_from_uint(cranelift_types::F64, lowered.value),
