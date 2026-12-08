@@ -18,4 +18,5 @@ regex-syntax = "0.8"
 thiserror = "2.0.1"
 
 [dev-dependencies]
+ephyra = "0.0.1"
 proptest = "1.7.0"
