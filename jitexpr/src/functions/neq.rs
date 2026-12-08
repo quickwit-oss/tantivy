@@ -66,6 +66,7 @@ impl FnCall for NeqFnCall {
         };
         let lhs = apply(&args[0])?;
         let rhs = apply(&args[1])?;
+        // Coerce a string-function operand to F64 when compared against a number.
         let typed_args = super::comparison::coerce_str_fn_against_number(args, lhs, rhs);
         Ok(TypedExpr {
             return_type: VarType::Bool,

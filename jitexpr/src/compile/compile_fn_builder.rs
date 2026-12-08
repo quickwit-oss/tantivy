@@ -185,12 +185,15 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                     {
                         Ok(typed_expr.coerce(target_type))
                     } else {
+                        // Treat an incompatible column type as absent instead of leaking it to
+                        // parent ops.
                         Ok(TypedExpr::none())
                     }
                 }
             }
             UntypedExpr::FnCall { function, args } => {
                 let typed_expr = function.call_with_types(args, target_type_set, self)?;
+                // Widen numeric function results (e.g. CEIL's I64 -> F64) when required.
                 if !target_type_set.contains(typed_expr.return_type)
                     && is_numerical(typed_expr.return_type)
                     && let Some(target_type) = preferred_numerical_type(target_type_set)

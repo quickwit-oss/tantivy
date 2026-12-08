@@ -30,6 +30,7 @@ pub(super) fn lower_str_to_f64(
     builder.append_block_param(merge_block, types::F64);
     builder.append_block_param(merge_block, types::I8);
 
+    // Skip the native call when absent so non-matching rows pay no C-ABI overhead.
     builder
         .ins()
         .brif(string.is_present, parse_block, &[], absent_block, &[]);
@@ -41,7 +42,7 @@ pub(super) fn lower_str_to_f64(
         &[string.value, string.string_len],
     );
     let parsed = builder.inst_results(call)[0];
-    // The native function returns NaN for an unparseable or non-finite string.
+    // NaN from str_to_f64 signals absent (unparseable or non-finite).
     let parsed_is_present = builder.ins().fcmp(FloatCC::Ordered, parsed, parsed);
     builder.ins().jump(
         merge_block,
@@ -50,6 +51,7 @@ pub(super) fn lower_str_to_f64(
 
     builder.switch_to_block(absent_block);
     builder.seal_block(absent_block);
+    // Emit a dummy F64 with is_present = 0 so merge_block receives matching types.
     let zero_f64 = builder.ins().f64const(0.0);
     let zero_i8 = builder.ins().iconst(types::I8, 0);
     builder.ins().jump(

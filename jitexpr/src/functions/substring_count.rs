@@ -36,6 +36,7 @@ impl FnCall for SubstringCountFnCall {
         let return_type = if target.i64 {
             InferredTypeSet::I64
         } else if target.f64 {
+            // I64 results widen to F64 via apply_types when the parent requires F64.
             InferredTypeSet::F64
         } else {
             return Err(TypeError::WrongFunctionReturnType {
@@ -66,6 +67,7 @@ impl FnCall for SubstringCountFnCall {
             .iter()
             .map(|arg| context.apply_types(arg, InferredTypeSet::STRING))
             .collect::<Result<Vec<_>, _>>()?;
+        // Guard against absent or incompatible argument types before emitting IR.
         if args.iter().any(|arg| arg.return_type != VarType::Str) {
             return Ok(TypedExpr::none());
         }

@@ -37,8 +37,8 @@ use crate::{SegmentReader, TantivyError};
 ///   value on that segment.
 /// - If the expression can only return a string (e.g. `REGEXP_EXTRACT`), and the aggregation
 ///   accepts `f64` but not strings (e.g. `stats`, `histogram`), the string is parsed as `f64`
-///   (without trimming, folding `-0.0` to `0.0`). The doc has no value if the string cannot be
-///   parsed, or is not finite.
+///   (without trimming, folding parsed `-0.0` to `0.0`). The doc has no value if the string cannot
+///   be parsed, or is not finite.
 ///
 /// # Values
 ///

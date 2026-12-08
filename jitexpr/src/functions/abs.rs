@@ -49,6 +49,7 @@ impl FnCall for AbsFnCall {
         }
         let arg_types =
             crate::ast::infer_types_aux(&args[0], InferredTypeSet::NUMERICAL, inferred_types)?;
+        // Missing columns seed as NONE during compile; propagate absence instead of erroring.
         if arg_types.is_none() {
             return Ok(InferredTypeSet::NONE);
         }
@@ -69,6 +70,7 @@ impl FnCall for AbsFnCall {
         context: &mut CompileFnBuilder<'_, '_>,
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
+        // Infer the child's concrete numeric type so F64/coerced sub-expressions select F64.
         let arg_types = crate::ast::infer_type_with_variable_types(
             &args[0],
             InferredTypeSet::NUMERICAL,
@@ -77,6 +79,7 @@ impl FnCall for AbsFnCall {
         let return_type =
             select_return_type(with_float_fallback(arg_types.intersect(target_type_set)));
         let arg = context.apply_types(&args[0], InferredTypeSet::singleton(return_type))?;
+        // Reject absent or non-numeric args before emitting typed abs instructions.
         if !is_numerical(arg.return_type) {
             return Ok(TypedExpr::none());
         }

@@ -88,6 +88,7 @@ impl FnCall for RegexpExtractFnCall {
         context: &mut CompileFnBuilder<'_, '_>,
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
+        // Haystack is always STRING even when the parent coerces output to F64.
         let haystack = context.apply_types(&args[0], InferredTypeSet::STRING)?;
         if haystack.return_type != VarType::Str {
             return Ok(TypedExpr::none());

@@ -81,6 +81,7 @@ impl FnCall for EqFnCall {
         };
         let lhs = apply(&args[0])?;
         let rhs = apply(&args[1])?;
+        // Coerce a string-function operand to F64 when compared against a number.
         let typed_args = super::comparison::coerce_str_fn_against_number(args, lhs, rhs);
 
         Ok(TypedExpr {
@@ -129,6 +130,7 @@ impl FnCall for EqFnCall {
                 &[lhs_ptr, lhs.string_len, rhs_ptr, rhs.string_len],
             );
             let strings_equal = builder.inst_results(call)[0];
+            // Clear value when absent so NEQ (`value == 0`) evaluates absent != absent to true.
             let value = builder.ins().band(is_present, strings_equal);
             return Ok(LoweredValue {
                 value,

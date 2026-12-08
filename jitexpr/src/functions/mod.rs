@@ -314,6 +314,7 @@ impl Function {
                 <UpperFnCall as FnCall>::call_with_types(args, target_type_set, context)
             }
         }?;
+        // Coerce string functions to F64 when the parent expects F64 and not Str.
         if typed_expr.return_type == VarType::Str && target_type_set.f64 && !target_type_set.string
         {
             Ok(typed_expr.coerce(VarType::F64))
@@ -421,8 +422,7 @@ impl Function {
     }
 }
 
-/// Validates `target_type` for a function that returns a string, coercing to `F64` when
-/// `target_type` accepts `f64` but not strings.
+/// Accepts `STRING`, or coerces to `F64` when `target_type` allows `f64` but not `string`.
 pub(super) fn infer_str_return_type(
     function: Function,
     target_type: InferredTypeSet,

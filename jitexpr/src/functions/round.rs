@@ -110,6 +110,7 @@ impl FnCall for RoundFnCall {
         if !target_type.intersect(return_types).is_none() {
             Ok(return_types)
         } else if return_types == InferredTypeSet::I64 && target_type.f64 {
+            // I64 results widen to F64 via apply_types when the parent requires F64.
             Ok(InferredTypeSet::F64)
         } else {
             Err(TypeError::WrongFunctionReturnType {
@@ -131,6 +132,7 @@ impl FnCall for RoundFnCall {
         };
         let return_type = return_type_for_precision(precision);
         let arg = context.apply_types(&args[0], InferredTypeSet::NUMERICAL)?;
+        // Guard against absent or incompatible argument types before emitting IR.
         if !super::add::is_numerical(arg.return_type) {
             return Ok(TypedExpr::none());
         }

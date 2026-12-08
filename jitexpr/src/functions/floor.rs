@@ -33,6 +33,7 @@ impl FnCall for FloorFnCall {
         let return_type = if target_type.i64 {
             InferredTypeSet::I64
         } else if target_type.f64 {
+            // I64 results widen to F64 via apply_types when the parent requires F64.
             InferredTypeSet::F64
         } else {
             return Err(TypeError::WrongFunctionReturnType {
@@ -59,6 +60,7 @@ impl FnCall for FloorFnCall {
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
         let arg = context.apply_types(&args[0], InferredTypeSet::NUMERICAL)?;
+        // Guard against absent or incompatible argument types before emitting IR.
         if !super::add::is_numerical(arg.return_type) {
             return Ok(TypedExpr::none());
         }

@@ -208,6 +208,7 @@ fn lower_coercion(
     let value = match (source, target) {
         (source, target) if source == target => lowered.value,
         (VarType::Str, VarType::F64) => {
+            // Str -> F64 calls a native parser and can clear is_present on failure.
             return Ok(str_to_f64::lower_str_to_f64(lowered, context, builder));
         }
         (VarType::U64, VarType::F64) => builder

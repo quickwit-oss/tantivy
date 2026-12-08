@@ -73,6 +73,7 @@ pub(super) fn apply_types(
     };
     let lhs = apply(&args[0])?;
     let rhs = apply(&args[1])?;
+    // Coerce a string-function operand to F64 when compared against a number.
     Ok(coerce_str_fn_against_number(args, lhs, rhs))
 }
 
@@ -102,6 +103,7 @@ pub(super) fn coerce_str_fn_against_number(
 ) -> Box<[TypedExpr]> {
     let lhs_str_fn = is_str_fn_expr(&untyped_args[0]) && lhs.return_type == VarType::Str;
     let rhs_str_fn = is_str_fn_expr(&untyped_args[1]) && rhs.return_type == VarType::Str;
+    // Snapshot numericness before coercing so two Str operands never coerce each other.
     let lhs_num = is_numerical(lhs.return_type);
     let rhs_num = is_numerical(rhs.return_type);
     let lhs = if lhs_str_fn && rhs_num {
