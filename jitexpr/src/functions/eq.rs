@@ -22,9 +22,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
-};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst};
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
 
@@ -65,28 +63,11 @@ impl FnCall for EqFnCall {
         Ok(InferredTypeSet::BOOLEAN)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        debug_assert!(target_type_set.contains(VarType::Bool));
-
-        // EQ must retain each literal's declared type. In contrast with ADD, it
-        // does not need to choose one common arithmetic type for its operands.
-        let typed_args = args
-            .iter()
-            .map(|arg| match arg {
-                UntypedExpr::Literal(literal) => context.apply_types(arg, literal.types()),
-                _ => context.apply_types(arg, InferredTypeSet::ALL),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
         Ok(TypedExpr {
             return_type: VarType::Bool,
             ast: TypedExprAst::from_fn_call(EqFnCall {
-                args: typed_args.into_boxed_slice(),
+                args: args.into_boxed_slice(),
             }),
         })
     }
@@ -181,11 +162,7 @@ impl FnCall for EqFnCall {
 }
 
 fn types_are_comparable(lhs: VarType, rhs: VarType) -> bool {
-    lhs == rhs || (is_numerical(lhs) && is_numerical(rhs))
-}
-
-fn is_numerical(var_type: VarType) -> bool {
-    matches!(var_type, VarType::I64 | VarType::U64 | VarType::F64)
+    lhs == rhs || (lhs.is_numerical() && rhs.is_numerical())
 }
 
 fn emit_signed_unsigned_eq(
@@ -262,24 +239,16 @@ unsafe extern "C" fn string_eq(
     rhs_ptr: *const u8,
     rhs_len: usize,
 ) -> u8 {
-    let lhs = if lhs_ptr.is_null() {
-        None
-    } else {
-        // SAFETY: Generated code passes a live UTF-8 string pointer and its
-        // exact byte length whenever the pointer is non-null.
-        Some(unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(lhs_ptr, lhs_len)) })
-    };
-    let rhs = if rhs_ptr.is_null() {
-        None
-    } else {
-        // SAFETY: Same contract as `lhs` above.
-        Some(unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(rhs_ptr, rhs_len)) })
-    };
-    match (lhs, rhs) {
-        (None, None) => 1,
-        (Some(lhs), Some(rhs)) => u8::from(lhs == rhs),
-        _ => 0,
+    if lhs_ptr.is_null() || rhs_ptr.is_null() {
+        // Absent operands yield 0; NEQ relies on EQ returning value = 0 when absent.
+        return 0;
     }
+    // SAFETY: Generated code passes live UTF-8 string pointers and their exact byte lengths.
+    let lhs =
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(lhs_ptr, lhs_len)) };
+    let rhs =
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(rhs_ptr, rhs_len)) };
+    u8::from(lhs == rhs)
 }
 
 impl From<EqFnCall> for FnCallEnum {
@@ -471,5 +440,24 @@ mod tests {
     fn test_compile_boolean_equality() {
         assert!(eval("(EQ true true)"));
         assert!(!eval("(EQ true false)"));
+    }
+
+    #[test]
+    fn test_absent_string_eq_and_neq() {
+        let variable_types = HashMap::from([("msg", VarType::Str)]);
+
+        let eq_expr = ast::deserialize("(EQ msg msg)").unwrap();
+        let mut compiled_eq = compile(&eq_expr, &variable_types).unwrap().context();
+        assert_eq!(
+            unsafe { compiled_eq.call(&[VariableValue::none()]).as_bool() },
+            None
+        );
+
+        let neq_expr = ast::deserialize("(NEQ msg msg)").unwrap();
+        let mut compiled_neq = compile(&neq_expr, &variable_types).unwrap().context();
+        assert_eq!(
+            unsafe { compiled_neq.call(&[VariableValue::none()]).as_bool() },
+            Some(true)
+        );
     }
 }

@@ -13,9 +13,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
-};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst};
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
 
@@ -52,17 +50,8 @@ impl FnCall for SubstringCountFnCall {
         }
         Ok(InferredTypeSet::I64)
     }
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let args = args
-            .iter()
-            .map(|arg| context.apply_types(arg, InferredTypeSet::STRING))
-            .collect::<Result<Vec<_>, _>>()?;
-        if args.iter().any(|arg| arg.return_type == VarType::None) {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        if args.iter().any(|arg| arg.return_type != VarType::Str) {
             return Ok(TypedExpr::none());
         }
         Ok(TypedExpr {

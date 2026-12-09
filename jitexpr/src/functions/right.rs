@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{InstBuilder, IntCC};
 
-use crate::ast::{Function, InferredTypeSet, Literal, TypeError, UntypedExpr};
+use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -23,26 +23,15 @@ pub(crate) struct RightFnCall {
     length: usize,
 }
 
-fn constant_length(expression: &UntypedExpr) -> Result<Option<usize>, super::InvalidFnCall> {
-    let UntypedExpr::Literal(literal) = expression else {
-        return Err(super::InvalidFnCall::ExpectedLiteral {
+fn constant_length(expression: &TypedExpr) -> Result<Option<usize>, super::InvalidFnCall> {
+    match &expression.ast {
+        TypedExprAst::Literal(TypedLiteral::I64(value)) => Ok(usize::try_from(*value).ok()),
+        TypedExprAst::Literal(TypedLiteral::None) => Ok(None),
+        _ => Err(super::InvalidFnCall::ExpectedLiteral {
             argument: 2,
             expected: VarType::I64,
-        });
-    };
-    if !literal.is_none() && !literal.types().contains(VarType::I64) {
-        return Err(super::InvalidFnCall::ExpectedLiteral {
-            argument: 2,
-            expected: VarType::I64,
-        });
+        }),
     }
-    Ok(match literal {
-        Literal::I64(value) => usize::try_from(*value).ok(),
-        Literal::U64(value) => usize::try_from(*value).ok(),
-        Literal::F64(value) => usize::try_from(value.get() as i64).ok(),
-        Literal::None => None,
-        Literal::Bool(_) | Literal::String(_) => None,
-    })
 }
 
 impl FnCall for RightFnCall {
@@ -79,16 +68,16 @@ impl FnCall for RightFnCall {
         Ok(InferredTypeSet::STRING)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let input = context.apply_types(&args[0], InferredTypeSet::STRING)?;
-        let Some(length) = constant_length(&args[1])? else {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let input = iter.next().unwrap();
+        let length_arg = iter.next().unwrap();
+        let Some(length) = constant_length(&length_arg)? else {
             return Ok(TypedExpr::none());
         };
+        if input.return_type != VarType::Str {
+            return Ok(TypedExpr::none());
+        }
         Ok(TypedExpr {
             return_type: VarType::Str,
             ast: TypedExprAst::from_fn_call(RightFnCall {

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-#[cfg(test)]
-use crate::ast::Literal;
+use crate::ast::{InferredTypeSet, Literal};
 use crate::functions::FnCallEnum;
 use crate::types::{SafeF64, VarType};
 
@@ -75,6 +74,62 @@ impl TypedExpr {
         }
     }
 
+    pub(crate) fn from_typed_literal(literal: TypedLiteral) -> TypedExpr {
+        let return_type = literal.r#type();
+        TypedExpr {
+            return_type,
+            ast: TypedExprAst::Literal(literal),
+        }
+    }
+
+    /// Returns the numeric types this expression can represent without a runtime cast.
+    ///
+    /// Numeric literals report all numeric types that can represent their value losslessly (e.g.
+    /// `1i64` also fits `U64` and `F64`); variables and function calls report only their concrete
+    /// `return_type`.
+    pub(crate) fn compatible_numerical_types(&self) -> InferredTypeSet {
+        match &self.ast {
+            TypedExprAst::Literal(TypedLiteral::I64(value)) => InferredTypeSet {
+                i64: true,
+                u64: *value >= 0,
+                f64: true,
+                ..InferredTypeSet::NONE
+            },
+            TypedExprAst::Literal(TypedLiteral::U64(value)) => InferredTypeSet {
+                i64: *value <= i64::MAX as u64,
+                u64: true,
+                f64: true,
+                ..InferredTypeSet::NONE
+            },
+            TypedExprAst::Literal(TypedLiteral::F64(value)) => {
+                let val = value.get();
+                let is_integral = val.fract() == 0.0;
+                InferredTypeSet {
+                    i64: is_integral && val >= i64::MIN as f64 && val < -(i64::MIN as f64),
+                    u64: is_integral && val >= 0.0 && val < u64::MAX as f64,
+                    f64: true,
+                    ..InferredTypeSet::NONE
+                }
+            }
+            _ => match self.return_type {
+                VarType::I64 => InferredTypeSet::I64,
+                VarType::U64 => InferredTypeSet::U64,
+                VarType::F64 => InferredTypeSet::F64,
+                _ => InferredTypeSet::NONE,
+            },
+        }
+    }
+
+    /// Returns the types this expression can represent for polymorphic branch matching (`IF`).
+    pub(crate) fn compatible_types(&self) -> InferredTypeSet {
+        match self.return_type {
+            VarType::Bool => InferredTypeSet::BOOLEAN,
+            VarType::Str => InferredTypeSet::STRING,
+            VarType::None => InferredTypeSet::NONE,
+            VarType::I64 | VarType::U64 | VarType::F64 => self.compatible_numerical_types(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn literal(val: impl Into<Literal>) -> TypedExpr {
         let literal: Literal = val.into();
@@ -102,6 +157,38 @@ pub(crate) enum TypedLiteral {
 }
 
 impl TypedLiteral {
+    /// Converts an untyped [`Literal`] into its default normalized [`TypedLiteral`].
+    ///
+    /// Integral numeric literals that fit in `i64` normalize to `TypedLiteral::I64` (matching
+    /// `TypedExpr`'s canonical representation); parent operators adapt them to `U64`/`F64` via
+    /// [`TypedExpr::coerce`] when needed.
+    pub(crate) fn from_untyped(literal: &Literal) -> TypedLiteral {
+        match literal {
+            Literal::None => TypedLiteral::None,
+            Literal::Bool(value) => TypedLiteral::Bool(*value),
+            Literal::I64(value) => TypedLiteral::I64(*value),
+            Literal::U64(value) => {
+                if *value <= i64::MAX as u64 {
+                    TypedLiteral::I64(*value as i64)
+                } else {
+                    TypedLiteral::U64(*value)
+                }
+            }
+            Literal::F64(value) => {
+                let val = value.get();
+                let is_integral = val.is_finite() && val.fract() == 0.0;
+                if is_integral && val >= i64::MIN as f64 && val < -(i64::MIN as f64) {
+                    TypedLiteral::I64(val as i64)
+                } else if is_integral && val >= 0.0 && val < u64::MAX as f64 {
+                    TypedLiteral::U64(val as u64)
+                } else {
+                    TypedLiteral::F64(*value)
+                }
+            }
+            Literal::String(value) => TypedLiteral::String(Arc::clone(value)),
+        }
+    }
+
     pub(crate) fn r#type(&self) -> VarType {
         match self {
             TypedLiteral::None => VarType::None,

@@ -11,9 +11,7 @@ use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{FloatCC, InstBuilder, IntCC, types};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
-};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst};
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
 
@@ -48,15 +46,9 @@ impl FnCall for CeilFnCall {
         Ok(InferredTypeSet::I64)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        debug_assert!(target_type_set.contains(VarType::I64));
-        let arg = context.apply_types(&args[0], InferredTypeSet::NUMERICAL)?;
-        if arg.return_type == VarType::None {
+    fn build_typed(mut args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let arg = args.pop().unwrap();
+        if !arg.return_type.is_numerical() {
             return Ok(TypedExpr::none());
         }
         Ok(TypedExpr {

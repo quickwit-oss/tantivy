@@ -20,7 +20,7 @@ use cranelift_module::{Linkage, Module};
 
 use crate::ast::{Function, InferredTypeSet, Literal, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -117,21 +117,27 @@ impl FnCall for RoundFnCall {
         Ok(return_types)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let Some(precision) = constant_precision(args.get(1))? else {
-            return Ok(TypedExpr::none());
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let arg = iter.next().unwrap();
+        let precision = match iter.next() {
+            None => 0,
+            Some(expr) => match expr.ast {
+                TypedExprAst::Literal(TypedLiteral::I64(p)) => p,
+                TypedExprAst::Literal(TypedLiteral::None) => return Ok(TypedExpr::none()),
+                _ => {
+                    return Err(super::InvalidFnCall::ExpectedLiteral {
+                        argument: 2,
+                        expected: VarType::I64,
+                    }
+                    .into());
+                }
+            },
         };
-        let return_type = return_type_for_precision(precision);
-        debug_assert!(target_type_set.contains(return_type));
-        let arg = context.apply_types(&args[0], InferredTypeSet::NUMERICAL)?;
-        if arg.return_type == VarType::None {
+        if !arg.return_type.is_numerical() {
             return Ok(TypedExpr::none());
         }
+        let return_type = return_type_for_precision(precision);
         Ok(TypedExpr {
             return_type,
             ast: TypedExprAst::from_fn_call(RoundFnCall {

@@ -81,7 +81,12 @@ impl LoweringContext<'_> {
         builder: &mut FunctionBuilder<'_>,
     ) -> Result<LoweredValue, CompileError> {
         match &expression.ast {
-            TypedExprAst::Literal(literal) => Ok(lower_literal(literal, self, builder)),
+            TypedExprAst::Literal(literal) => Ok(lower_literal(
+                literal,
+                expression.return_type,
+                self,
+                builder,
+            )),
             TypedExprAst::Variable(variable) => {
                 let slot_offset = variable.variable_id * std::mem::size_of::<VariableValue>();
                 let value_offset = slot_offset as i32;
@@ -160,11 +165,19 @@ impl LoweringContext<'_> {
 
 fn lower_literal(
     literal: &TypedLiteral,
+    return_type: VarType,
     context: &mut LoweringContext<'_>,
     builder: &mut FunctionBuilder<'_>,
 ) -> LoweredValue {
     let value = match literal {
-        TypedLiteral::None => builder.ins().iconst(cranelift_types::I64, 0),
+        TypedLiteral::None => match return_type {
+            VarType::Bool => builder.ins().iconst(cranelift_types::I8, 0),
+            VarType::F64 => builder.ins().f64const(0.0),
+            VarType::Str => builder.ins().iconst(context.pointer_type, 0),
+            VarType::I64 | VarType::U64 | VarType::None => {
+                builder.ins().iconst(cranelift_types::I64, 0)
+            }
+        },
         TypedLiteral::Bool(value) => builder.ins().iconst(cranelift_types::I8, i64::from(*value)),
         TypedLiteral::U64(value) => builder.ins().iconst(cranelift_types::I64, *value as i64),
         TypedLiteral::I64(value) => builder.ins().iconst(cranelift_types::I64, *value),

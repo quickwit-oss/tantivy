@@ -13,9 +13,9 @@ use super::compiled_fn::JitEntry;
 use super::{
     CompileError, CompiledFn, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral, TypedVariable,
 };
-use crate::ast::{InferredTypeSet, Literal, UntypedExpr};
+use crate::ast::UntypedExpr;
 use crate::functions::{declare_native_functions, register_jit_symbols};
-use crate::types::{SafeF64, VarType};
+use crate::types::VarType;
 
 pub(crate) struct CompileFnBuilder<'types, 'names> {
     variable_types: &'types HashMap<&'names str, VarType>,
@@ -71,16 +71,12 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         }
     }
 
-    pub(crate) fn variable_types(&self) -> &HashMap<&'names str, VarType> {
-        self.variable_types
-    }
-
     /// If a variable is missing from `variable_types`, it is treated as `None`.
     pub(crate) fn build_typed_expr(
         &mut self,
         untyped_expr: &UntypedExpr,
     ) -> Result<TypedExpr, CompileError> {
-        let mut typed_expr = self.apply_types(untyped_expr, InferredTypeSet::ALL)?;
+        let mut typed_expr = self.synthesize_types(untyped_expr)?;
         self.assign_variable_ids(&mut typed_expr);
         Ok(typed_expr)
     }
@@ -89,79 +85,14 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         self.input_vars = assign_variable_ids(typed_expr);
     }
 
-    fn apply_literal_type(
-        &mut self,
-        literal: &Literal,
-        target_type_set: InferredTypeSet,
-    ) -> TypedLiteral {
-        if literal.is_none() {
-            return TypedLiteral::None;
-        }
-        let inferred_type_set = literal.types();
-        let intersection = inferred_type_set.intersect(target_type_set);
-
-        if intersection.contains(VarType::Bool) {
-            match literal {
-                Literal::Bool(value) => TypedLiteral::Bool(*value),
-                _ => panic!("cannot coerce literal {literal:?} to bool"),
-            }
-        } else if intersection.contains(VarType::I64) {
-            match literal {
-                Literal::U64(value) => TypedLiteral::I64(*value as i64),
-                Literal::I64(value) => TypedLiteral::I64(*value),
-                Literal::F64(value) if f64_to_i64_lossless(value.get()).is_some() => {
-                    TypedLiteral::I64(f64_to_i64_lossless(value.get()).unwrap())
-                }
-                _ => panic!("cannot coerce literal {literal:?} to i64"),
-            }
-        } else if intersection.contains(VarType::U64) {
-            match literal {
-                Literal::U64(value) => TypedLiteral::U64(*value),
-                Literal::I64(value) => TypedLiteral::U64(*value as u64),
-                Literal::F64(value) if f64_to_u64_lossless(value.get()).is_some() => {
-                    TypedLiteral::U64(f64_to_u64_lossless(value.get()).unwrap())
-                }
-                _ => panic!("cannot coerce literal {literal:?} to u64"),
-            }
-        } else if intersection.contains(VarType::F64) {
-            match literal {
-                Literal::U64(value) => TypedLiteral::F64(SafeF64::from_integer(*value)),
-                Literal::I64(value) => TypedLiteral::F64(SafeF64::from_integer(*value)),
-                Literal::F64(value) => TypedLiteral::F64(*value),
-                _ => panic!("cannot coerce literal {literal:?} to f64"),
-            }
-        } else if intersection.contains(VarType::Str) {
-            match literal {
-                Literal::String(value) => TypedLiteral::String(value.clone()),
-                _ => panic!("cannot coerce literal {literal:?} to string"),
-            }
-        } else if intersection.contains(VarType::None) {
-            match literal {
-                Literal::None => TypedLiteral::None,
-                _ => panic!("cannot coerce literal {literal:?} to none"),
-            }
-        } else {
-            panic!(
-                "no compatible type for literal {literal:?} with target type set \
-                 {target_type_set:?}"
-            )
-        }
-    }
-
-    pub(crate) fn apply_types(
-        &mut self,
-        untyped_expr: &UntypedExpr,
-        target_type_set: InferredTypeSet,
-    ) -> Result<TypedExpr, CompileError> {
+    /// Synthesizes a [`TypedExpr`] in a single bottom-up pass: leaves take their concrete types
+    /// (missing variables become `None`), children are typed first, and each function validates
+    /// and coerces its already-typed arguments.
+    fn synthesize_types(&mut self, untyped_expr: &UntypedExpr) -> Result<TypedExpr, CompileError> {
         match untyped_expr {
-            UntypedExpr::Literal(literal) => {
-                let typed_literal = self.apply_literal_type(literal, target_type_set);
-                let return_type = typed_literal.r#type();
-                Ok(TypedExpr {
-                    return_type,
-                    ast: TypedExprAst::Literal(typed_literal),
-                })
-            }
+            UntypedExpr::Literal(literal) => Ok(TypedExpr::from_typed_literal(
+                TypedLiteral::from_untyped(literal),
+            )),
             UntypedExpr::Variable(variable_name) => {
                 let variable_type = self
                     .variable_types
@@ -169,28 +100,23 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                     .copied()
                     .unwrap_or(VarType::None);
                 if variable_type == VarType::None {
-                    Ok(TypedExpr {
-                        return_type: VarType::None,
-                        ast: TypedExprAst::Literal(TypedLiteral::None),
-                    })
+                    Ok(TypedExpr::none())
                 } else {
-                    let typed_expr = TypedExpr {
+                    Ok(TypedExpr {
                         return_type: variable_type,
                         ast: TypedExprAst::variable(variable_name, variable_type),
-                    };
-                    if target_type_set.contains(variable_type) {
-                        Ok(typed_expr)
-                    } else if let Some(target_type) = preferred_numerical_type(target_type_set)
-                        && is_numerical(variable_type)
-                    {
-                        Ok(typed_expr.coerce(target_type))
-                    } else {
-                        Ok(typed_expr)
-                    }
+                    })
                 }
             }
             UntypedExpr::FnCall { function, args } => {
-                function.call_with_types(args, target_type_set, self)
+                // Validate argument count and literal-arg contracts against the untyped AST before
+                // normalizing child literals (e.g. `1u64` -> `1i64`).
+                function.validate_args(args)?;
+                let typed_args = args
+                    .iter()
+                    .map(|arg| self.synthesize_types(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                function.build_typed(typed_args)
             }
         }
     }
@@ -279,7 +205,14 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                         .ins()
                         .bitcast(types::I64, MemFlagsData::new(), lowered.value)
                 }
-                VarType::U64 | VarType::I64 | VarType::Str | VarType::None => lowered.value,
+                VarType::Str => {
+                    // Str returns `(ptr, len)` without `is_present`, so zero `ptr` when absent.
+                    let null = builder.ins().iconst(pointer_type, 0);
+                    builder
+                        .ins()
+                        .select(lowered.is_present, lowered.value, null)
+                }
+                VarType::U64 | VarType::I64 | VarType::None => lowered.value,
             };
             let second_word = if expression.return_type == VarType::Str {
                 lowered.string_len
@@ -298,22 +231,6 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
             expression,
         })
     }
-}
-
-fn preferred_numerical_type(inferred_types: InferredTypeSet) -> Option<VarType> {
-    if inferred_types.i64 {
-        Some(VarType::I64)
-    } else if inferred_types.u64 {
-        Some(VarType::U64)
-    } else if inferred_types.f64 {
-        Some(VarType::F64)
-    } else {
-        None
-    }
-}
-
-fn is_numerical(var_type: VarType) -> bool {
-    matches!(var_type, VarType::I64 | VarType::U64 | VarType::F64)
 }
 
 impl LoweredFunction {
@@ -347,26 +264,6 @@ impl LoweredFunction {
             .vcode
             .clone()
             .expect("Cranelift assembly was requested before compilation"))
-    }
-}
-
-/// Converts an `f64` to an `i64` only when the value can be represented exactly.
-fn f64_to_i64_lossless(value: f64) -> Option<i64> {
-    let is_integral = value.is_finite() && value.fract() == 0.0;
-    if is_integral && value >= i64::MIN as f64 && value < -(i64::MIN as f64) {
-        Some(value as i64)
-    } else {
-        None
-    }
-}
-
-/// Converts an `f64` to a `u64` only when the value can be represented exactly.
-fn f64_to_u64_lossless(value: f64) -> Option<u64> {
-    let is_integral = value.is_finite() && value.fract() == 0.0;
-    if is_integral && value >= 0.0 && value < u64::MAX as f64 {
-        Some(value as u64)
-    } else {
-        None
     }
 }
 

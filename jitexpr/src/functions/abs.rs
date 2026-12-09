@@ -12,10 +12,10 @@ use std::collections::HashMap;
 use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{FloatCC, InstBuilder, IntCC, types};
 
-use super::add::{select_return_type, with_float_fallback};
+use super::add::fold_f64_literal;
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -60,36 +60,25 @@ impl FnCall for AbsFnCall {
         Ok(return_types)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let target_types = match &args[0] {
-            UntypedExpr::Literal(literal) => {
-                let declared = literal.types();
-                let constrained = declared.intersect(target_type_set);
-                if constrained.is_none() {
-                    InferredTypeSet::NUMERICAL.intersect(target_type_set)
-                } else {
-                    constrained
-                }
-            }
-            UntypedExpr::Variable(variable) => context
-                .variable_types()
-                .get(variable.as_ref())
-                .copied()
-                .map(InferredTypeSet::singleton)
-                .unwrap_or(InferredTypeSet::NONE)
-                .intersect(target_type_set),
-            _ => InferredTypeSet::NUMERICAL.intersect(target_type_set),
-        };
-        let return_type = select_return_type(with_float_fallback(target_types));
-        let arg = context.apply_types(&args[0], InferredTypeSet::singleton(return_type))?;
-        if arg.return_type == VarType::None {
+    fn build_typed(mut args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let arg = args.pop().unwrap();
+        if !arg.return_type.is_numerical() {
             return Ok(TypedExpr::none());
         }
+        let folded = match &arg.ast {
+            TypedExprAst::Literal(TypedLiteral::I64(v)) => Some(TypedExpr::from_typed_literal(
+                TypedLiteral::I64(v.wrapping_abs()),
+            )),
+            TypedExprAst::Literal(TypedLiteral::U64(v)) => {
+                Some(TypedExpr::from_typed_literal(TypedLiteral::U64(*v)))
+            }
+            TypedExprAst::Literal(TypedLiteral::F64(v)) => fold_f64_literal(v.get().abs()),
+            _ => None,
+        };
+        if let Some(folded) = folded {
+            return Ok(folded);
+        }
+        let return_type = arg.return_type;
         Ok(TypedExpr {
             return_type,
             ast: TypedExprAst::from_fn_call(AbsFnCall { arg: Box::new(arg) }),
@@ -218,5 +207,17 @@ mod tests {
         let nan = f64::from_bits(0xfff8_0000_0000_0042);
         let output = unsafe { compiled.call(&[VariableValue::some(nan)]).as_f64().unwrap() };
         assert_eq!(output.to_bits(), nan.to_bits());
+    }
+
+    #[test]
+    fn test_abs_constant_folding_and_non_numeric_degrades_to_none() {
+        assert_eq!(
+            crate::typed_expr_from_str("(ABS -5i64)", &HashMap::new()),
+            TypedExpr::literal(5i64)
+        );
+        assert_eq!(
+            crate::typed_expr_from_str("(ABS value)", &HashMap::from([("value", VarType::Str)])),
+            TypedExpr::none()
+        );
     }
 }

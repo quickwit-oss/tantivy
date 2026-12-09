@@ -12,7 +12,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr};
 use crate::types::VarType;
 
 const STRING_COMPARE_SYMBOL: &str = "jitexpr_string_compare";
@@ -63,19 +63,6 @@ pub(super) fn infer_types<'a>(
     Ok(InferredTypeSet::BOOLEAN)
 }
 
-pub(super) fn apply_types(
-    args: &[UntypedExpr],
-    context: &mut CompileFnBuilder<'_, '_>,
-) -> Result<Box<[TypedExpr]>, CompileError> {
-    args.iter()
-        .map(|arg| match arg {
-            UntypedExpr::Literal(literal) => context.apply_types(arg, literal.types()),
-            _ => context.apply_types(arg, ORDERED_TYPES),
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Vec::into_boxed_slice)
-}
-
 pub(super) fn lower(
     args: &[TypedExpr],
     comparison: OrderedComparison,
@@ -100,7 +87,7 @@ pub(super) fn lower(
             &[lhs_ptr, lhs.string_len, rhs_ptr, rhs.string_len],
         );
         compare_ordering(builder.inst_results(call)[0], comparison, builder)
-    } else if is_numerical(lhs_type) && is_numerical(rhs_type) {
+    } else if lhs_type.is_numerical() && rhs_type.is_numerical() {
         lower_numeric(lhs, lhs_type, rhs, rhs_type, comparison, context, builder)
     } else {
         builder.ins().iconst(types::I8, 0)
@@ -217,10 +204,6 @@ fn compare_ordering(
         .ins()
         .icmp_imm_s(comparison.ordering_cc(), ordering, 0);
     builder.ins().band(ordered, relation)
-}
-
-fn is_numerical(var_type: VarType) -> bool {
-    matches!(var_type, VarType::I64 | VarType::U64 | VarType::F64)
 }
 
 impl OrderedComparison {

@@ -16,7 +16,7 @@ use cranelift_module::{Linkage, Module};
 
 use crate::ast::{Function, InferredTypeSet, Literal, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -31,30 +31,19 @@ pub(crate) struct SplitBeforeFnCall {
 }
 
 fn constant_occurrence(
-    expression: Option<&UntypedExpr>,
+    expression: Option<&TypedExpr>,
 ) -> Result<Option<usize>, super::InvalidFnCall> {
     let Some(expression) = expression else {
         return Ok(Some(0));
     };
-    let UntypedExpr::Literal(literal) = expression else {
-        return Err(super::InvalidFnCall::ExpectedLiteral {
+    match &expression.ast {
+        TypedExprAst::Literal(TypedLiteral::I64(value)) => Ok(usize::try_from(*value).ok()),
+        TypedExprAst::Literal(TypedLiteral::None) => Ok(None),
+        _ => Err(super::InvalidFnCall::ExpectedLiteral {
             argument: 3,
             expected: VarType::I64,
-        });
-    };
-    if !literal.is_none() && !literal.types().contains(VarType::I64) {
-        return Err(super::InvalidFnCall::ExpectedLiteral {
-            argument: 3,
-            expected: VarType::I64,
-        });
+        }),
     }
-    Ok(match literal {
-        Literal::I64(value) => usize::try_from(*value).ok(),
-        Literal::U64(value) => usize::try_from(*value).ok(),
-        Literal::F64(value) => usize::try_from(value.get() as i64).ok(),
-        Literal::None => None,
-        Literal::Bool(_) | Literal::String(_) => None,
-    })
 }
 
 impl FnCall for SplitBeforeFnCall {
@@ -100,16 +89,12 @@ impl FnCall for SplitBeforeFnCall {
         Ok(InferredTypeSet::STRING)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let input = context.apply_types(&args[0], InferredTypeSet::STRING)?;
-        let separator = match &args[1] {
-            UntypedExpr::Literal(Literal::String(separator)) => Arc::clone(separator),
-            UntypedExpr::Literal(Literal::None) => return Ok(TypedExpr::none()),
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let input = iter.next().unwrap();
+        let separator = match iter.next().unwrap().ast {
+            TypedExprAst::Literal(TypedLiteral::String(separator)) => separator,
+            TypedExprAst::Literal(TypedLiteral::None) => return Ok(TypedExpr::none()),
             _ => {
                 return Err(super::InvalidFnCall::ExpectedLiteral {
                     argument: 2,
@@ -118,9 +103,13 @@ impl FnCall for SplitBeforeFnCall {
                 .into());
             }
         };
-        let Some(occurrence) = constant_occurrence(args.get(2))? else {
+        let occurrence_arg = iter.next();
+        let Some(occurrence) = constant_occurrence(occurrence_arg.as_ref())? else {
             return Ok(TypedExpr::none());
         };
+        if input.return_type != VarType::Str {
+            return Ok(TypedExpr::none());
+        }
         Ok(TypedExpr {
             return_type: VarType::Str,
             ast: TypedExprAst::from_fn_call(SplitBeforeFnCall {
