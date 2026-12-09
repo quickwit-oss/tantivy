@@ -252,6 +252,7 @@ where TValueReader: value::ValueReader
         self.block_reader.deserialize_u64()
     }
 
+    #[inline]
     fn read_keep_add(&mut self) -> Option<(usize, usize)> {
         let b = {
             let buf = &self.block_reader.buffer();
@@ -275,6 +276,7 @@ where TValueReader: value::ValueReader
         }
     }
 
+    #[inline]
     fn read_delta_key(&mut self) -> bool {
         let Some((keep, add)) = self.read_keep_add() else {
             return false;
@@ -314,7 +316,7 @@ where TValueReader: value::ValueReader
         Ok(self.read_delta_key())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn ensure_values_loaded(&mut self) -> io::Result<()> {
         if self.unloaded_values_len != 0 {
             let slice = self

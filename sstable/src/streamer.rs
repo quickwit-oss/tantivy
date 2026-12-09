@@ -402,7 +402,7 @@ where
         found
     }
 
-    #[inline(always)]
+    #[inline]
     fn advance_inner(&mut self) -> bool {
         if !self.lower_bound_reached {
             if !self.initialize() {
