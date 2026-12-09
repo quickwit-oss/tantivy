@@ -28,9 +28,8 @@ pub struct BlockReader {
 
 impl BlockReader {
     pub fn new(reader: OwnedBytes) -> BlockReader {
-        let buffer = reader.slice(0..0);
         BlockReader {
-            buffer,
+            buffer: OwnedBytes::empty(),
             reader,
             next_readers: Vec::new().into_iter(),
             offset: 0,
@@ -45,9 +44,8 @@ impl BlockReader {
         let (reader, first_ordinal) = next_readers
             .next()
             .unwrap_or_else(|| (OwnedBytes::empty(), 0));
-        let buffer = reader.slice(0..0);
         BlockReader {
-            buffer,
+            buffer: OwnedBytes::empty(),
             reader,
             next_readers,
             offset: 0,
@@ -88,7 +86,7 @@ impl BlockReader {
                             continue;
                         }
                         _ => {
-                            self.buffer = self.reader.slice(0..0);
+                            self.buffer = OwnedBytes::empty();
                             return Ok(false);
                         }
                     }
@@ -102,7 +100,7 @@ impl BlockReader {
                 _ => self.reader.read_u32() as usize,
             };
             if block_len <= 1 {
-                self.buffer = self.reader.slice(0..0);
+                self.buffer = OwnedBytes::empty();
                 return Ok(false);
             }
             let compress = self.reader.read_u8();
