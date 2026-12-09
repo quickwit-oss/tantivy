@@ -89,105 +89,85 @@ impl SSTableIndexV3 {
         &'a self,
         automaton: &'a impl Automaton,
     ) -> impl Iterator<Item = (u64, BlockAddr)> + 'a {
-        collect_matching_block_ids(self.fst_index.as_fst(), automaton)
+        let fst = self.fst_index.as_fst();
+        let start_state = automaton.start();
+        let matching_block_ids = if fst.is_empty() || !automaton.can_match(&start_state) {
+            Vec::new()
+        } else {
+            let mut walker = BlockIndexWalker {
+                fst,
+                automaton,
+                current_key: Vec::new(),
+                previous_block_end: None,
+                matching_block_ids: Vec::new(),
+            };
+            walker.visit(fst.root().addr(), Output::zero(), start_state);
+            walker.matching_block_ids
+        };
+        matching_block_ids
             .into_iter()
             .map(|block_id| (block_id, self.block_addr_store.get(block_id).unwrap()))
     }
 }
 
-fn collect_matching_block_ids(fst: &Fst<OwnedBytes>, automaton: &impl Automaton) -> Vec<u64> {
-    struct StackFrame<S> {
-        fst_node_addr: usize,
-        fst_output: Output,
-        next_fst_edge: usize,
-        automaton_state: S,
-    }
-
-    let start_state = automaton.start();
-    if fst.is_empty() || !automaton.can_match(&start_state) {
-        return Vec::new();
-    }
-
-    let mut matching_block_ids = Vec::new();
-    // Key bytes accumulated along `stack` from the root.
-    let mut current_key = Vec::new();
-    // Each block covers `(previous_block_end, block_end]` (`None` means unbounded below for the
-    // first block). Testing a block always advances `previous_block_end` to `block_end`.
-    let mut previous_block_end: Option<Vec<u8>> = None;
-    let mut block_matches_and_advance = |block_end: &[u8]| -> bool {
-        let matches =
-            can_block_match_automaton(previous_block_end.as_deref(), block_end, automaton);
-        let prev = previous_block_end.get_or_insert_with(Vec::new);
-        prev.clear();
-        prev.extend_from_slice(block_end);
-        matches
-    };
-
-    // If block 0's upper-bound term is empty (`&[]`), the FST marks the root node final.
-    // The DFS loop only checks nodes reached via an edge, so handle that block up front.
-    let root = fst.root();
-    if root.is_final() && block_matches_and_advance(&[]) {
-        matching_block_ids.push(root.final_output().value());
-    }
-
-    let mut stack = vec![StackFrame {
-        fst_node_addr: root.addr(),
-        fst_output: Output::zero(),
-        next_fst_edge: 0,
-        automaton_state: start_state,
-    }];
-
-    while let Some(frame) = stack.last_mut() {
-        let fst_node = fst.node(frame.fst_node_addr);
-        if frame.next_fst_edge >= fst_node.len() {
-            stack.pop();
-            current_key.pop();
-            continue;
-        }
-        let edge = fst_node.transition(frame.next_fst_edge);
-        frame.next_fst_edge += 1;
-        let next_automaton_state = automaton.accept(&frame.automaton_state, edge.inp);
-        let next_output = frame.fst_output.cat(edge.out);
-        current_key.push(edge.inp);
-
-        if !automaton.can_match(&next_automaton_state) {
-            // Every key in this subtree starts with `current_key`, so none can match.
-            // Only the first block entering it can still match before `current_key`.
-            if block_matches_and_advance(&current_key) {
-                matching_block_ids.push(first_block_id_in_subtree(fst, edge.addr, next_output));
-            }
-            current_key.pop();
-            continue;
-        }
-
-        let child = fst.node(edge.addr);
-        if child.is_final() && block_matches_and_advance(&current_key) {
-            matching_block_ids.push(next_output.cat(child.final_output()).value());
-        }
-        stack.push(StackFrame {
-            fst_node_addr: edge.addr,
-            fst_output: next_output,
-            next_fst_edge: 0,
-            automaton_state: next_automaton_state,
-        });
-    }
-
-    matching_block_ids
+struct BlockIndexWalker<'a, A: Automaton> {
+    fst: &'a Fst<OwnedBytes>,
+    automaton: &'a A,
+    current_key: Vec<u8>,
+    // Each block covers `(previous_block_end, current_key]` (`None` means unbounded below for
+    // the first block). Testing a block always advances `previous_block_end` to `current_key`.
+    previous_block_end: Option<Vec<u8>>,
+    matching_block_ids: Vec<u64>,
 }
 
-fn first_block_id_in_subtree(
-    fst: &Fst<OwnedBytes>,
-    mut fst_node_addr: usize,
-    mut fst_output: Output,
-) -> u64 {
-    loop {
-        let fst_node = fst.node(fst_node_addr);
-        if fst_node.is_final() {
-            return fst_output.cat(fst_node.final_output()).value();
+impl<A: Automaton> BlockIndexWalker<'_, A> {
+    fn block_matches_and_advance(&mut self) -> bool {
+        let block_can_match = can_block_match_automaton(
+            self.previous_block_end.as_deref(),
+            &self.current_key,
+            self.automaton,
+        );
+        let prev = self.previous_block_end.get_or_insert_with(Vec::new);
+        prev.clear();
+        prev.extend_from_slice(&self.current_key);
+        block_can_match
+    }
+
+    fn visit(&mut self, node_addr: usize, output: Output, state: A::State) {
+        if !self.automaton.can_match(&state) {
+            // FST keys are block end keys, so the first SSTable block in this FST subtree spans
+            // from `previous_block_end` into `current_key` and may still match before `current_key`
+            // (e.g. cat in (bat, dab] at d). All later blocks in this subtree have both bounds
+            // starting with `current_key`, so every term in them starts with `current_key`.
+            if self.block_matches_and_advance() {
+                self.matching_block_ids
+                    .push(self.first_block_id_in_subtree(node_addr, output));
+            }
+            return;
         }
-        let first_edge = fst_node.transition(0);
-        fst_output = fst_output.cat(first_edge.out);
-        fst_node_addr = first_edge.addr;
+        let node = self.fst.node(node_addr);
+        if node.is_final() && self.block_matches_and_advance() {
+            self.matching_block_ids
+                .push(output.cat(node.final_output()).value());
+        }
+        for edge in node.transitions() {
+            let next_state = self.automaton.accept(&state, edge.inp);
+            self.current_key.push(edge.inp);
+            self.visit(edge.addr, output.cat(edge.out), next_state);
+            self.current_key.pop();
+        }
+    }
+
+    fn first_block_id_in_subtree(&self, mut node_addr: usize, mut output: Output) -> u64 {
+        loop {
+            let node = self.fst.node(node_addr);
+            if node.is_final() {
+                return output.cat(node.final_output()).value();
+            }
+            let first_edge = node.transition(0);
+            output = output.cat(first_edge.out);
+            node_addr = first_edge.addr;
+        }
     }
 }
 
