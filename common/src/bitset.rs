@@ -269,6 +269,8 @@ impl BitSet {
     /// Intersect with tinysets
     fn intersect_update_with_iter(&mut self, other: impl Iterator<Item = TinySet>) {
         self.len = 0;
+        // Buckets missing from `other` are empty, so they must be cleared too.
+        let other = other.chain(std::iter::repeat(TinySet::empty()));
         for (left, right) in self.tinysets.iter_mut().zip(other) {
             *left = left.intersect(right);
             self.len += left.len() as u64;
@@ -737,5 +739,17 @@ mod tests {
         assert_eq!(bitset.len(), 0);
         bitset.insert(3);
         assert_eq!(bitset.len(), 1);
+    }
+
+    #[test]
+    fn test_intersect_update_with_shorter_bitset() {
+        let mut left = BitSet::with_max_value_and_full(200);
+        let right = BitSet::with_max_value(64);
+        let mut bytes = Vec::new();
+        right.serialize(&mut bytes).unwrap();
+        let right = ReadOnlyBitSet::open(OwnedBytes::new(bytes));
+        left.intersect_update(&right);
+        assert_eq!(left.len(), 0);
+        assert!(!left.contains(100));
     }
 }
