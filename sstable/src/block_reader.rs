@@ -1,9 +1,16 @@
+#[cfg(feature = "zstd-compression")]
+use std::cell::RefCell;
 use std::io;
 use std::ops::Range;
 
 use common::OwnedBytes;
 #[cfg(feature = "zstd-compression")]
 use zstd::bulk::Decompressor;
+
+#[cfg(feature = "zstd-compression")]
+thread_local! {
+    static ZSTD_DECOMPRESSOR: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
+}
 
 pub struct BlockReader {
     buffer: OwnedBytes,
@@ -110,11 +117,17 @@ impl BlockReader {
             if compress == 1 {
                 #[cfg(feature = "zstd-compression")]
                 {
+                    let compressed = &self.reader[..block_len];
                     let required_capacity =
-                        Decompressor::upper_bound(&self.reader[..block_len]).unwrap_or(1024 * 1024);
+                        Decompressor::upper_bound(compressed).unwrap_or(1024 * 1024);
                     let mut decompressed = Vec::with_capacity(required_capacity);
-                    Decompressor::new()?
-                        .decompress_to_buffer(&self.reader[..block_len], &mut decompressed)?;
+                    ZSTD_DECOMPRESSOR.with_borrow_mut(|cached_decompressor| {
+                        let decompressor = match cached_decompressor {
+                            Some(decompressor) => decompressor,
+                            None => cached_decompressor.insert(Decompressor::new()?),
+                        };
+                        decompressor.decompress_to_buffer(compressed, &mut decompressed)
+                    })?;
                     self.buffer = OwnedBytes::new(decompressed);
 
                     self.reader.advance(block_len);

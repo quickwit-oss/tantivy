@@ -5,8 +5,8 @@ mod merger;
 use std::iter::ExactSizeIterator;
 
 use common::VInt;
-use sstable::SSTable;
 use sstable::value::{ValueReader, ValueWriter};
+use sstable::SSTable;
 use tantivy_fst::automaton::AlwaysMatch;
 
 pub use self::merger::TermMerger;
@@ -268,10 +268,8 @@ mod tests {
                 Some(exp.clone())
             );
         }
-        assert!(
-            reader
-                .load_single(&buffer[..value_len], expected.len())
-                .is_err()
-        );
+        assert!(reader
+            .load_single(&buffer[..value_len], expected.len())
+            .is_err());
     }
 }
