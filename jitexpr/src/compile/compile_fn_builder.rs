@@ -22,18 +22,21 @@ pub(crate) struct CompileFnBuilder<'types, 'names> {
     input_vars: Vec<TypedVariable>,
 }
 
-struct LoweredFunction {
+pub(super) struct LoweredFunction {
     module: JITModule,
-    context: CodegenContext,
+    pub(super) context: CodegenContext,
     function_id: FuncId,
-    input_vars: Vec<TypedVariable>,
+    pub(super) input_vars: Vec<TypedVariable>,
     expression: Box<TypedExpr>,
 }
 
-fn make_jit_builder() -> Result<JITBuilder, CompileError> {
+fn make_jit_builder_with_options(
+    opt_level: &str,
+    regalloc_checker: bool,
+) -> Result<JITBuilder, CompileError> {
     let mut shared_flags = settings::builder();
     shared_flags
-        .set("opt_level", "speed")
+        .set("opt_level", opt_level)
         .map_err(ModuleError::from)?;
     shared_flags
         .set("use_colocated_libcalls", "false")
@@ -41,6 +44,14 @@ fn make_jit_builder() -> Result<JITBuilder, CompileError> {
     shared_flags
         .set("is_pic", "false")
         .map_err(ModuleError::from)?;
+    if regalloc_checker {
+        shared_flags
+            .set("enable_verifier", "true")
+            .map_err(ModuleError::from)?;
+        shared_flags
+            .set("regalloc_checker", "true")
+            .map_err(ModuleError::from)?;
+    }
 
     let isa_builder = cranelift_native::builder().unwrap_or_else(|message| {
         panic!("host machine is not supported: {message}");
@@ -232,10 +243,19 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
     }
 
     fn lower_typed_expr(self, expression: TypedExpr) -> Result<LoweredFunction, CompileError> {
+        self.lower_typed_expr_with_options(expression, "speed", false)
+    }
+
+    pub(super) fn lower_typed_expr_with_options(
+        self,
+        expression: TypedExpr,
+        opt_level: &str,
+        regalloc_checker: bool,
+    ) -> Result<LoweredFunction, CompileError> {
         let CompileFnBuilder { input_vars, .. } = self;
         let expression = Box::new(expression);
 
-        let mut jit_builder = make_jit_builder()?;
+        let mut jit_builder = make_jit_builder_with_options(opt_level, regalloc_checker)?;
         register_jit_symbols(&mut jit_builder);
         let mut module = JITModule::new(jit_builder);
         let target_config = module.target_config();
@@ -335,7 +355,7 @@ fn coerce_fn_result(typed_expr: TypedExpr, target_type_set: InferredTypeSet) -> 
 }
 
 impl LoweredFunction {
-    fn into_compiled_fn(self) -> Result<CompiledFn, CompileError> {
+    pub(super) fn into_compiled_fn(self) -> Result<CompiledFn, CompileError> {
         let LoweredFunction {
             mut module,
             mut context,
