@@ -1,8 +1,6 @@
 mod cache;
 mod compile_fn_builder;
 mod compiled_fn;
-#[cfg(test)]
-mod cranelift_proptests;
 mod error;
 mod eval_context;
 mod str_to_f64;
@@ -272,6 +270,8 @@ fn cranelift_type(var_type: VarType, pointer_type: Type) -> Type {
 
 #[cfg(test)]
 mod tests {
+    mod cranelift_proptests;
+
     use std::collections::HashMap;
 
     use super::*;
