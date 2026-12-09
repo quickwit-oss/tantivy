@@ -34,6 +34,14 @@ impl StringArena {
     pub(crate) fn used_bytes(&self) -> usize {
         self.cursor
     }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_range(&self) -> (*const u8, *const u8) {
+        let start = self.buffer.as_ptr();
+        // SAFETY: `start` points to an array of `STRING_ARENA_CAPACITY` bytes.
+        let end = unsafe { start.add(STRING_ARENA_CAPACITY) };
+        (start, end)
+    }
 }
 
 impl Default for StringArena {
