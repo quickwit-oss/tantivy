@@ -1,6 +1,8 @@
 mod cache;
 mod compile_fn_builder;
 mod compiled_fn;
+#[cfg(test)]
+mod cranelift_proptests;
 mod error;
 mod eval_context;
 mod str_to_f64;

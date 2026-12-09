@@ -1,516 +1,41 @@
 //! Property-based tests for `jitexpr` using `ephyra`.
 //!
 //! Verifies:
-//! 1. Generator & shrinker invariants via `ephyra::check_generator` / `check_shrinker`.
-//! 2. AST serialization / deserialization round-trips across all 38 functions and edge-case atoms.
-//! 3. Compiler & Cranelift verifier soundness across matching, missing, and mismatched column types
-//!    (including `coerce_result_to_f64` consistency).
-//! 4. Soundness of `required_presence_for_true` against compiled evaluation.
-//! 5. Differential equivalence against a pure-Rust reference evaluator.
+//! 1. Exhaustive `Function` registry, generator/shrinker invariants (`check_generator` /
+//!    `check_shrinker`), and generator coverage gates (all 38 functions, deep nesting, coercions).
+//! 2. Deterministic exhaustive matrix across all 38 functions and all 11 string-function coercion
+//!    paths.
+//! 3. AST serialization / deserialization round-trips across all 38 functions and edge-case atoms
+//!    (including escaped characters, UTF-8, `Literal::None`, and deep trees).
+//! 4. Multi-row compiler & runtime soundness across matching, missing, and mismatched column types
+//!    (shared `StringArena`, poisoned absent inputs, raw ABI invariants, and `coerce_result_to_f64`
+//!    consistency).
+//! 5. Soundness of `required_presence_for_true` against compiled evaluation.
+//! 6. Full 38-function differential equivalence against a pure-Rust reference evaluator, plus
+//!    dedicated integer / mixed `i64`/`u64`/`f64` comparison differential testing.
 
+#[allow(clippy::single_component_path_imports)]
+use jitexpr;
+
+mod common;
+
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use common::{
+    ALL_FUNCTIONS, ALL_VARS, BOOL_FUNCTIONS, CONCRETE_STR_FUNCTIONS, EDGE_F64_RUNTIME, EDGE_I64,
+    EDGE_STR, EDGE_U64, EvalBatch, ExprKind, NUM_FUNCTIONS, OwnedValue, STR_FUNCTIONS,
+    collect_functions, eval_compiled_checked, expr_depth, expr_size, function_return_kind,
+    gen_eval_batch, gen_valid_expr, shrink_eval_batch, shrink_expr_full, shrink_expr_size,
+    values_bit_equal,
+};
 use ephyra::{Config, GenExt, Source, check, check_generator, check_shrinker, classify};
 use jitexpr::ast::{
     Function, Literal, UntypedExpr, VariablePresenceCondition, deserialize, infer_types,
     required_presence_for_true, serialize,
 };
 use jitexpr::compile::{StringArena, compile};
-use jitexpr::types::{SafeF64, VarType, VariableValue};
-
-/// Target kind used to generate well-typed expressions by construction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExprKind {
-    Bool,
-    Num,
-    Str,
-}
-
-const VARS_BOOL: &[&str] = &["b0", "b1"];
-const VARS_NUM: &[&str] = &["n0", "n1", "n2"];
-const VARS_STR: &[&str] = &["s0", "s1"];
-const ALL_VARS: &[&str] = &["b0", "b1", "n0", "n1", "n2", "s0", "s1"];
-
-const EDGE_I64: &[i64] = &[0, 1, -1, 2, -2, 7, -42, 100, i64::MIN, i64::MAX];
-const EDGE_U64: &[u64] = &[0, 1, 2, 10, 100, i64::MAX as u64, u64::MAX];
-const EDGE_F64: &[f64] = &[0.0, 1.0, -1.0, 0.5, -2.5, 10.0, 1e10, -1e10, 1e-5];
-const EDGE_STR: &[&str] = &[
-    "",
-    "a",
-    "ABC",
-    "abc",
-    "12",
-    "-3.5",
-    "-0.0",
-    "NaN",
-    "inf",
-    "latency=42",
-    "a.b.c",
-    "  x  ",
-    "café",
-];
-const EDGE_REGEXES: &[&str] = &["([a-z]+)", "(\\d+)", "latency=(\\w+)", "^a", "z+"];
-const EDGE_DELIMS: &[&str] = &[".", " ", "=", "", "x"];
-
-fn gen_literal(g: &mut Source, kind: ExprKind) -> UntypedExpr {
-    if g.bool_with(0.1) {
-        return UntypedExpr::literal(Literal::None);
-    }
-    match kind {
-        ExprKind::Bool => UntypedExpr::literal(g.bool()),
-        ExprKind::Num => match g.index(3) {
-            0 => UntypedExpr::literal(*g.pick(EDGE_I64)),
-            1 => UntypedExpr::literal(*g.pick(EDGE_U64)),
-            _ => UntypedExpr::literal(Literal::try_from(*g.pick(EDGE_F64)).unwrap()),
-        },
-        ExprKind::Str => UntypedExpr::literal(*g.pick(EDGE_STR)),
-    }
-}
-
-fn gen_variable(g: &mut Source, kind: ExprKind) -> UntypedExpr {
-    match kind {
-        ExprKind::Bool => UntypedExpr::variable(*g.pick(VARS_BOOL)),
-        ExprKind::Num => UntypedExpr::variable(*g.pick(VARS_NUM)),
-        ExprKind::Str => UntypedExpr::variable(*g.pick(VARS_STR)),
-    }
-}
-
-fn gen_expr_of_kind(g: &mut Source, kind: ExprKind, depth: usize) -> UntypedExpr {
-    if depth == 0 || g.bool_with(0.35) {
-        return if g.bool_with(0.55) {
-            gen_variable(g, kind)
-        } else {
-            gen_literal(g, kind)
-        };
-    }
-    let d = depth - 1;
-    let res = match kind {
-        ExprKind::Bool => match g.index(12) {
-            0 => {
-                let n = g.int(1usize..=3);
-                let args = (0..n)
-                    .map(|_| gen_expr_of_kind(g, ExprKind::Bool, d))
-                    .collect();
-                UntypedExpr::new_fn_call(Function::And, args)
-            }
-            1 => {
-                let n = g.int(1usize..=3);
-                let args = (0..n)
-                    .map(|_| gen_expr_of_kind(g, ExprKind::Bool, d))
-                    .collect();
-                UntypedExpr::new_fn_call(Function::Or, args)
-            }
-            2 => UntypedExpr::new_fn_call(
-                Function::Not,
-                vec![gen_expr_of_kind(g, ExprKind::Bool, d)],
-            ),
-            3 => {
-                let k = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-                UntypedExpr::new_fn_call(Function::IsNull, vec![gen_expr_of_kind(g, k, d)])
-            }
-            4 => {
-                let k = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-                UntypedExpr::new_fn_call(Function::IsNotNull, vec![gen_expr_of_kind(g, k, d)])
-            }
-            5 => {
-                let k1 = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-                let k2 = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-                UntypedExpr::new_fn_call(
-                    Function::Eq,
-                    vec![gen_expr_of_kind(g, k1, d), gen_expr_of_kind(g, k2, d)],
-                )
-            }
-            6 => {
-                let k1 = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-                let k2 = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-                UntypedExpr::new_fn_call(
-                    Function::Neq,
-                    vec![gen_expr_of_kind(g, k1, d), gen_expr_of_kind(g, k2, d)],
-                )
-            }
-            7..=10 => {
-                let func = match g.index(4) {
-                    0 => Function::Gt,
-                    1 => Function::GtEq,
-                    2 => Function::Lt,
-                    _ => Function::LtEq,
-                };
-                let k = *g.pick(&[ExprKind::Num, ExprKind::Str]);
-                UntypedExpr::new_fn_call(
-                    func,
-                    vec![gen_expr_of_kind(g, k, d), gen_expr_of_kind(g, k, d)],
-                )
-            }
-            11 => UntypedExpr::new_fn_call(
-                Function::RegexpLike,
-                vec![
-                    gen_expr_of_kind(g, ExprKind::Str, d),
-                    UntypedExpr::literal(*g.pick(EDGE_REGEXES)),
-                ],
-            ),
-            _ => unreachable!(),
-        },
-        ExprKind::Num => match g.index(15) {
-            0 => {
-                let n = g.int(0usize..=3);
-                let args = (0..n).map(|_| gen_num_arg(g, d)).collect();
-                UntypedExpr::new_fn_call(Function::Add, args)
-            }
-            1 => UntypedExpr::new_fn_call(
-                Function::Subtract,
-                vec![gen_num_arg(g, d), gen_num_arg(g, d)],
-            ),
-            2 => UntypedExpr::new_fn_call(
-                Function::Multiply,
-                vec![gen_num_arg(g, d), gen_num_arg(g, d)],
-            ),
-            3 => UntypedExpr::new_fn_call(
-                Function::Divide,
-                vec![gen_num_arg(g, d), gen_num_arg(g, d)],
-            ),
-            4 => UntypedExpr::new_fn_call(
-                Function::IntMod,
-                vec![gen_num_arg(g, d), gen_num_arg(g, d)],
-            ),
-            5 => UntypedExpr::new_fn_call(Function::Abs, vec![gen_num_arg(g, d)]),
-            6 => UntypedExpr::new_fn_call(Function::Ceil, vec![gen_num_arg(g, d)]),
-            7 => UntypedExpr::new_fn_call(Function::Floor, vec![gen_num_arg(g, d)]),
-            8 => {
-                let mut args = vec![gen_num_arg(g, d)];
-                if g.bool() {
-                    args.push(UntypedExpr::literal(g.int(-2i64..=3)));
-                }
-                UntypedExpr::new_fn_call(Function::Round, args)
-            }
-            9 => {
-                UntypedExpr::new_fn_call(Function::Pow, vec![gen_num_arg(g, d), gen_num_arg(g, d)])
-            }
-            10 => UntypedExpr::new_fn_call(Function::Sqrt, vec![gen_num_arg(g, d)]),
-            11 => {
-                let n = g.int(1usize..=3);
-                let args = (0..n).map(|_| gen_num_arg(g, d)).collect();
-                UntypedExpr::new_fn_call(Function::Min, args)
-            }
-            12 => {
-                let n = g.int(1usize..=3);
-                let args = (0..n).map(|_| gen_num_arg(g, d)).collect();
-                UntypedExpr::new_fn_call(Function::Max, args)
-            }
-            13 => UntypedExpr::new_fn_call(
-                Function::SubstringCount,
-                vec![
-                    gen_expr_of_kind(g, ExprKind::Str, d),
-                    gen_expr_of_kind(g, ExprKind::Str, d),
-                ],
-            ),
-            _ => UntypedExpr::new_fn_call(
-                Function::If,
-                vec![
-                    gen_expr_of_kind(g, ExprKind::Bool, d),
-                    gen_expr_of_kind(g, ExprKind::Num, d),
-                    gen_expr_of_kind(g, ExprKind::Num, d),
-                ],
-            ),
-        },
-        ExprKind::Str => match g.index(12) {
-            0 => UntypedExpr::new_fn_call(
-                Function::Lower,
-                vec![gen_expr_of_kind(g, ExprKind::Str, d)],
-            ),
-            1 => UntypedExpr::new_fn_call(
-                Function::Upper,
-                vec![gen_expr_of_kind(g, ExprKind::Str, d)],
-            ),
-            2 => UntypedExpr::new_fn_call(
-                Function::Trim,
-                vec![
-                    gen_expr_of_kind(g, ExprKind::Str, d),
-                    UntypedExpr::literal(*g.pick(EDGE_DELIMS)),
-                    UntypedExpr::literal(*g.pick(&["leading", "trailing", "both"])),
-                ],
-            ),
-            3 => UntypedExpr::new_fn_call(
-                Function::Left,
-                vec![
-                    gen_expr_of_kind(g, ExprKind::Str, d),
-                    UntypedExpr::literal(g.int(0i64..=8)),
-                ],
-            ),
-            4 => UntypedExpr::new_fn_call(
-                Function::Right,
-                vec![
-                    gen_expr_of_kind(g, ExprKind::Str, d),
-                    UntypedExpr::literal(g.int(0i64..=8)),
-                ],
-            ),
-            5 => UntypedExpr::new_fn_call(
-                Function::Substring,
-                vec![
-                    gen_expr_of_kind(g, ExprKind::Str, d),
-                    UntypedExpr::literal(g.int(0i64..=5)),
-                    UntypedExpr::literal(g.int(0i64..=5)),
-                ],
-            ),
-            6 | 7 => {
-                let func = if g.bool() {
-                    Function::SplitAfter
-                } else {
-                    Function::SplitBefore
-                };
-                let mut args = vec![
-                    gen_expr_of_kind(g, ExprKind::Str, d),
-                    UntypedExpr::literal(*g.pick(EDGE_DELIMS)),
-                ];
-                if g.bool() {
-                    args.push(UntypedExpr::literal(g.int(0i64..=3)));
-                }
-                UntypedExpr::new_fn_call(func, args)
-            }
-            8 | 9 => {
-                let func = if g.bool() {
-                    Function::Concat
-                } else {
-                    Function::TextJoin
-                };
-                let mut args = vec![
-                    UntypedExpr::literal(*g.pick(EDGE_DELIMS)),
-                    UntypedExpr::literal(*g.pick(&["true", "false"])),
-                ];
-                let n = g.int(2usize..=3);
-                for _ in 0..n {
-                    args.push(gen_expr_of_kind(g, ExprKind::Str, d));
-                }
-                UntypedExpr::new_fn_call(func, args)
-            }
-            10 => {
-                let mut args = vec![
-                    gen_expr_of_kind(g, ExprKind::Str, d),
-                    UntypedExpr::literal(*g.pick(EDGE_REGEXES)),
-                ];
-                if g.bool() {
-                    args.push(UntypedExpr::literal(g.int(0u64..=2)));
-                }
-                UntypedExpr::new_fn_call(Function::RegexpExtract, args)
-            }
-            _ => UntypedExpr::new_fn_call(
-                Function::If,
-                vec![
-                    gen_expr_of_kind(g, ExprKind::Bool, d),
-                    gen_expr_of_kind(g, ExprKind::Str, d),
-                    gen_expr_of_kind(g, ExprKind::Str, d),
-                ],
-            ),
-        },
-    };
-    res.expect("generator always builds valid FnCall arguments")
-}
-
-fn gen_num_arg(g: &mut Source, depth: usize) -> UntypedExpr {
-    if g.bool_with(0.25) {
-        let s_expr = gen_expr_of_kind(g, ExprKind::Str, depth.max(1));
-        if matches!(s_expr, UntypedExpr::FnCall { function, .. } if function != Function::If) {
-            return s_expr;
-        }
-        return UntypedExpr::new_fn_call(
-            Function::RegexpExtract,
-            vec![
-                gen_expr_of_kind(g, ExprKind::Str, depth),
-                UntypedExpr::literal(*g.pick(EDGE_REGEXES)),
-                UntypedExpr::literal(g.int(0u64..=1)),
-            ],
-        )
-        .unwrap();
-    }
-    gen_expr_of_kind(g, ExprKind::Num, depth)
-}
-
-fn expr_size(expr: &UntypedExpr) -> u64 {
-    match expr {
-        UntypedExpr::Literal(_) | UntypedExpr::Variable(_) => 1,
-        UntypedExpr::FnCall { args, .. } => 1 + args.iter().map(expr_size).sum::<u64>(),
-    }
-}
-
-/// Shrinks an `UntypedExpr` while keeping every candidate strictly smaller and well-typed.
-fn shrink_expr(
-    expr: &UntypedExpr,
-    visitor: &mut dyn FnMut(UntypedExpr) -> std::ops::ControlFlow<()>,
-) -> std::ops::ControlFlow<()> {
-    match expr {
-        UntypedExpr::Literal(_) | UntypedExpr::Variable(_) => std::ops::ControlFlow::Continue(()),
-        UntypedExpr::FnCall { function, args } => {
-            // Try replacing the whole call with one of its well-typed sub-expressions.
-            for arg in args {
-                if infer_types(arg).is_ok() {
-                    visitor(arg.clone())?;
-                }
-            }
-            // Try shrinking individual arguments in place.
-            for (idx, arg) in args.iter().enumerate() {
-                shrink_expr(arg, &mut |shrunk_arg| {
-                    let mut new_args = args.clone();
-                    new_args[idx] = shrunk_arg;
-                    if let Ok(candidate) = UntypedExpr::new_fn_call(*function, new_args)
-                        && infer_types(&candidate).is_ok()
-                    {
-                        return visitor(candidate);
-                    }
-                    std::ops::ControlFlow::Continue(())
-                })?;
-            }
-            std::ops::ControlFlow::Continue(())
-        }
-    }
-}
-
-fn gen_valid_expr(g: &mut Source) -> UntypedExpr {
-    let kind = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-    let max_depth = g.size().min(3);
-    gen_expr_of_kind(g, kind, max_depth)
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum OwnedValue {
-    None,
-    Bool(bool),
-    I64(i64),
-    U64(u64),
-    F64(f64),
-    Str(String),
-}
-
-impl OwnedValue {
-    fn as_var_value(&self) -> VariableValue<'_> {
-        match self {
-            OwnedValue::None => VariableValue::none(),
-            OwnedValue::Bool(v) => VariableValue::some(*v),
-            OwnedValue::I64(v) => VariableValue::some(*v),
-            OwnedValue::U64(v) => VariableValue::some(*v),
-            OwnedValue::F64(v) => VariableValue::some(*v),
-            OwnedValue::Str(v) => VariableValue::some(v.as_str()),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct EvalCase {
-    expr: UntypedExpr,
-    /// Variable -> (declared column type, runtime value matching that type or None).
-    bindings: Vec<(String, VarType, OwnedValue)>,
-}
-
-fn gen_value_for_type(g: &mut Source, var_type: VarType) -> OwnedValue {
-    if g.bool_with(0.25) {
-        return OwnedValue::None;
-    }
-    match var_type {
-        VarType::Bool => OwnedValue::Bool(g.bool()),
-        VarType::I64 => OwnedValue::I64(*g.pick(EDGE_I64)),
-        VarType::U64 => OwnedValue::U64(*g.pick(EDGE_U64)),
-        VarType::F64 => OwnedValue::F64(*g.pick(EDGE_F64)),
-        VarType::Str => OwnedValue::Str((*g.pick(EDGE_STR)).to_string()),
-        VarType::None => OwnedValue::None,
-    }
-}
-
-fn default_type_for_var(g: &mut Source, name: &str) -> VarType {
-    if name.starts_with('b') {
-        VarType::Bool
-    } else if name.starts_with('s') {
-        VarType::Str
-    } else {
-        *g.pick(&[VarType::I64, VarType::U64, VarType::F64])
-    }
-}
-
-fn gen_eval_case(
-    g: &mut Source,
-    allow_mismatched_types: bool,
-    kind_opt: Option<ExprKind>,
-) -> EvalCase {
-    let kind = kind_opt.unwrap_or_else(|| *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]));
-    let max_depth = g.size().min(3);
-    let expr = gen_expr_of_kind(g, kind, max_depth);
-    let mut bindings = Vec::new();
-    for &var in ALL_VARS {
-        // Sometimes leave a variable unbound (missing column in a segment).
-        if g.bool_with(0.2) {
-            continue;
-        }
-        let var_type = if allow_mismatched_types && g.bool_with(0.2) {
-            *g.pick(&[
-                VarType::Bool,
-                VarType::I64,
-                VarType::U64,
-                VarType::F64,
-                VarType::Str,
-            ])
-        } else {
-            default_type_for_var(g, var)
-        };
-        let value = gen_value_for_type(g, var_type);
-        bindings.push((var.to_string(), var_type, value));
-    }
-    EvalCase { expr, bindings }
-}
-
-fn shrink_eval_case(
-    case: &EvalCase,
-    visitor: &mut dyn FnMut(EvalCase) -> std::ops::ControlFlow<()>,
-) -> std::ops::ControlFlow<()> {
-    // Drop bindings one at a time.
-    for idx in 0..case.bindings.len() {
-        let mut bindings = case.bindings.clone();
-        bindings.remove(idx);
-        visitor(EvalCase {
-            expr: case.expr.clone(),
-            bindings,
-        })?;
-    }
-    // Shrink expression AST.
-    shrink_expr(&case.expr, &mut |shrunk_expr| {
-        visitor(EvalCase {
-            expr: shrunk_expr,
-            bindings: case.bindings.clone(),
-        })
-    })
-}
-
-fn eval_compiled(
-    compiled: &jitexpr::compile::CompiledFn,
-    bindings: &[(String, VarType, OwnedValue)],
-    arena: &mut StringArena,
-) -> OwnedValue {
-    let value_map: HashMap<&str, &OwnedValue> = bindings
-        .iter()
-        .map(|(name, _, value)| (name.as_str(), value))
-        .collect();
-    let args: Vec<VariableValue<'_>> = compiled
-        .inputs()
-        .iter()
-        .map(|input| {
-            value_map
-                .get(input.variable_name.as_ref())
-                .map_or_else(VariableValue::none, |v| v.as_var_value())
-        })
-        .collect();
-    // SAFETY: Each slot in `args` matches `compiled.inputs()` by construction (same VarType or
-    // None).
-    let output = unsafe { compiled.call(&args, arena) };
-    // SAFETY: `output` matches `compiled.result_type()`.
-    unsafe {
-        match compiled.result_type() {
-            VarType::Bool => output.as_bool().map_or(OwnedValue::None, OwnedValue::Bool),
-            VarType::I64 => output.as_i64().map_or(OwnedValue::None, OwnedValue::I64),
-            VarType::U64 => output.as_u64().map_or(OwnedValue::None, OwnedValue::U64),
-            VarType::F64 => output.as_f64().map_or(OwnedValue::None, OwnedValue::F64),
-            VarType::Str => output
-                .as_str()
-                .map_or(OwnedValue::None, |s| OwnedValue::Str(s.to_string())),
-            VarType::None => OwnedValue::None,
-        }
-    }
-}
+use jitexpr::types::{SafeF64, VarType};
 
 fn presence_holds(cond: &VariablePresenceCondition, present: &HashSet<&str>) -> bool {
     match cond {
@@ -526,26 +51,611 @@ fn presence_holds(cond: &VariablePresenceCondition, present: &HashSet<&str>) -> 
     }
 }
 
+fn is_str_fn_expr(expr: &UntypedExpr) -> bool {
+    match expr {
+        UntypedExpr::FnCall {
+            function: Function::If,
+            args,
+        } => args.iter().skip(1).any(is_str_fn_expr),
+        UntypedExpr::FnCall { function, .. } => {
+            function_return_kind(*function) == Some(ExprKind::Str)
+        }
+        UntypedExpr::Literal(_) | UntypedExpr::Variable(_) => false,
+    }
+}
+
+fn is_num_expr(expr: &UntypedExpr) -> bool {
+    match expr {
+        UntypedExpr::Literal(Literal::I64(_) | Literal::U64(_) | Literal::F64(_)) => true,
+        UntypedExpr::Variable(v) => v.starts_with('n'),
+        UntypedExpr::FnCall {
+            function: Function::If,
+            args,
+        } => args.iter().skip(1).any(is_num_expr),
+        UntypedExpr::FnCall { function, .. } => {
+            function_return_kind(*function) == Some(ExprKind::Num)
+        }
+        _ => false,
+    }
+}
+
+fn is_bool_expr(expr: &UntypedExpr) -> bool {
+    match expr {
+        UntypedExpr::Literal(Literal::Bool(_)) => true,
+        UntypedExpr::Variable(v) => v.starts_with('b'),
+        UntypedExpr::FnCall { function, .. } => {
+            function_return_kind(*function) == Some(ExprKind::Bool)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct CoverageStats {
+    seen_funcs: HashSet<Function>,
+    saw_if_bridge: bool,
+    saw_if_bool: bool,
+    saw_str_in_ord_cmp: bool,
+    saw_str_in_eq_cmp: bool,
+    saw_str_in_num_op: bool,
+    saw_literal_none: bool,
+}
+
+fn scan_coverage(expr: &UntypedExpr, stats: &mut CoverageStats) {
+    match expr {
+        UntypedExpr::Literal(Literal::None) => stats.saw_literal_none = true,
+        UntypedExpr::Literal(_) | UntypedExpr::Variable(_) => {}
+        UntypedExpr::FnCall { function, args } => {
+            stats.seen_funcs.insert(*function);
+            match function {
+                Function::If if args.len() == 3 => {
+                    if (is_str_fn_expr(&args[1]) && is_num_expr(&args[2]))
+                        || (is_str_fn_expr(&args[2]) && is_num_expr(&args[1]))
+                    {
+                        stats.saw_if_bridge = true;
+                    }
+                    if is_bool_expr(&args[1]) && is_bool_expr(&args[2]) {
+                        stats.saw_if_bool = true;
+                    }
+                }
+                Function::Gt | Function::GtEq | Function::Lt | Function::LtEq
+                    if args.len() == 2 =>
+                {
+                    if (is_str_fn_expr(&args[0]) && is_num_expr(&args[1]))
+                        || (is_str_fn_expr(&args[1]) && is_num_expr(&args[0]))
+                    {
+                        stats.saw_str_in_ord_cmp = true;
+                    }
+                }
+                Function::Eq | Function::Neq if args.len() == 2 => {
+                    if (is_str_fn_expr(&args[0]) && is_num_expr(&args[1]))
+                        || (is_str_fn_expr(&args[1]) && is_num_expr(&args[0]))
+                    {
+                        stats.saw_str_in_eq_cmp = true;
+                    }
+                }
+                f if function_return_kind(*f) == Some(ExprKind::Num)
+                    && *f != Function::SubstringCount
+                    && args.iter().any(is_str_fn_expr) =>
+                {
+                    stats.saw_str_in_num_op = true;
+                }
+                _ => {}
+            }
+            for arg in args {
+                scan_coverage(arg, stats);
+            }
+        }
+    }
+}
+
 #[test]
-fn test_generator_and_shrinker_valid() {
-    let generator = (|g: &mut Source| gen_valid_expr(g))
-        .with_shrink(shrink_expr)
+fn test_generator_coverage_and_shrinker_valid() {
+    // Verify registry consistency with the exhaustive `function_return_kind` match.
+    let all_set: HashSet<Function> = ALL_FUNCTIONS.iter().copied().collect();
+    assert_eq!(
+        all_set.len(),
+        ALL_FUNCTIONS.len(),
+        "duplicate in ALL_FUNCTIONS"
+    );
+    let covered_by_lists: HashSet<Function> = BOOL_FUNCTIONS
+        .iter()
+        .chain(NUM_FUNCTIONS)
+        .chain(STR_FUNCTIONS)
+        .copied()
+        .collect();
+    assert_eq!(all_set, covered_by_lists);
+    for &f in CONCRETE_STR_FUNCTIONS {
+        assert_eq!(function_return_kind(f), Some(ExprKind::Str));
+    }
+
+    let expr_gen = (|g: &mut Source| gen_valid_expr(g))
+        .with_shrink(shrink_expr_size)
         .boxed();
     let config = Config::default().tests(300).no_regressions();
-    check_generator(&config, generator.clone(), |expr| infer_types(expr).is_ok()).assert_passed();
+    check_generator(&config, expr_gen.clone(), |expr| infer_types(expr).is_ok()).assert_passed();
     check_shrinker(
         &config,
-        generator,
+        expr_gen,
         |expr| infer_types(expr).is_ok(),
         expr_size,
     )
     .assert_passed();
+
+    let batch_gen = (|g: &mut Source| gen_eval_batch(g, true, None, 4))
+        .with_shrink(shrink_eval_batch)
+        .boxed();
+    check_generator(
+        &Config::default().tests(200).no_regressions(),
+        batch_gen,
+        |b| {
+            if infer_types(&b.expr).is_err() {
+                return false;
+            }
+            let type_map: HashMap<&str, VarType> =
+                b.var_types.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+            if type_map.len() != b.var_types.len() {
+                return false;
+            }
+            b.rows.iter().all(|row| {
+                row.iter()
+                    .all(|(name, val)| match (type_map.get(name.as_str()), val) {
+                        (Some(_), OwnedValue::None) => true,
+                        (Some(VarType::Bool), OwnedValue::Bool(_)) => true,
+                        (Some(VarType::I64), OwnedValue::I64(_)) => true,
+                        (Some(VarType::U64), OwnedValue::U64(_)) => true,
+                        (Some(VarType::F64), OwnedValue::F64(f)) => f.is_finite(),
+                        (Some(VarType::Str), OwnedValue::Str(_)) => true,
+                        _ => false,
+                    })
+            })
+        },
+    )
+    .assert_passed();
+
+    // Distribution / coverage gate across 1,000 generated expressions.
+    let mut stats = CoverageStats::default();
+    let mut max_depth = 0usize;
+
+    let mut collected = Vec::new();
+    let cov_gen = (|g: &mut Source| gen_valid_expr(g)).boxed();
+    check(
+        &Config::default()
+            .tests(1000)
+            .seed(0xC0DE_5EED)
+            .no_regressions(),
+        cov_gen,
+        |expr| {
+            collected.push(expr);
+            true
+        },
+    )
+    .assert_passed();
+
+    for expr in &collected {
+        max_depth = max_depth.max(expr_depth(expr));
+        scan_coverage(expr, &mut stats);
+    }
+
+    let missing_funcs: Vec<Function> = ALL_FUNCTIONS
+        .iter()
+        .copied()
+        .filter(|f| !stats.seen_funcs.contains(f))
+        .collect();
+    assert!(
+        missing_funcs.is_empty(),
+        "generator missed functions: {missing_funcs:?}"
+    );
+    assert!(
+        max_depth >= 6,
+        "expected deep skewed expressions (depth >= 6), got max_depth={max_depth}"
+    );
+    assert!(
+        stats.saw_if_bridge,
+        "generator never produced IF(str_fn, num)"
+    );
+    assert!(stats.saw_if_bool, "generator never produced IF over Bool");
+    assert!(
+        stats.saw_str_in_ord_cmp,
+        "generator never produced ordered comparison mixing str_fn and num"
+    );
+    assert!(
+        stats.saw_str_in_eq_cmp,
+        "generator never produced EQ/NEQ mixing str_fn and num"
+    );
+    assert!(
+        stats.saw_str_in_num_op,
+        "generator never produced str_fn inside numeric op"
+    );
+    assert!(
+        stats.saw_literal_none,
+        "generator never produced Literal::None"
+    );
+}
+
+fn sample_call_for_function(func: Function) -> UntypedExpr {
+    let res = match func {
+        Function::And => UntypedExpr::new_fn_call(
+            Function::And,
+            vec![UntypedExpr::variable("b0"), UntypedExpr::variable("b1")],
+        ),
+        Function::Or => UntypedExpr::new_fn_call(
+            Function::Or,
+            vec![UntypedExpr::variable("b0"), UntypedExpr::variable("b1")],
+        ),
+        Function::Not => UntypedExpr::new_fn_call(Function::Not, vec![UntypedExpr::variable("b0")]),
+        Function::IsNull => {
+            UntypedExpr::new_fn_call(Function::IsNull, vec![UntypedExpr::variable("n0")])
+        }
+        Function::IsNotNull => {
+            UntypedExpr::new_fn_call(Function::IsNotNull, vec![UntypedExpr::variable("s0")])
+        }
+        Function::Eq => UntypedExpr::new_fn_call(
+            Function::Eq,
+            vec![UntypedExpr::variable("n0"), UntypedExpr::variable("n1")],
+        ),
+        Function::Neq => UntypedExpr::new_fn_call(
+            Function::Neq,
+            vec![UntypedExpr::variable("s0"), UntypedExpr::variable("s1")],
+        ),
+        Function::Gt => UntypedExpr::new_fn_call(
+            Function::Gt,
+            vec![UntypedExpr::variable("n0"), UntypedExpr::variable("n2")],
+        ),
+        Function::GtEq => UntypedExpr::new_fn_call(
+            Function::GtEq,
+            vec![UntypedExpr::variable("n1"), UntypedExpr::variable("n0")],
+        ),
+        Function::Lt => UntypedExpr::new_fn_call(
+            Function::Lt,
+            vec![UntypedExpr::variable("s0"), UntypedExpr::variable("s1")],
+        ),
+        Function::LtEq => UntypedExpr::new_fn_call(
+            Function::LtEq,
+            vec![UntypedExpr::variable("n2"), UntypedExpr::variable("n0")],
+        ),
+        Function::RegexpLike => UntypedExpr::new_fn_call(
+            Function::RegexpLike,
+            vec![UntypedExpr::variable("s0"), UntypedExpr::literal("(\\d+)")],
+        ),
+        Function::Add => UntypedExpr::new_fn_call(
+            Function::Add,
+            vec![
+                UntypedExpr::variable("n0"),
+                UntypedExpr::variable("n1"),
+                UntypedExpr::variable("n2"),
+            ],
+        ),
+        Function::Subtract => UntypedExpr::new_fn_call(
+            Function::Subtract,
+            vec![UntypedExpr::variable("n0"), UntypedExpr::variable("n2")],
+        ),
+        Function::Multiply => UntypedExpr::new_fn_call(
+            Function::Multiply,
+            vec![UntypedExpr::variable("n0"), UntypedExpr::variable("n1")],
+        ),
+        Function::Divide => UntypedExpr::new_fn_call(
+            Function::Divide,
+            vec![UntypedExpr::variable("n0"), UntypedExpr::variable("n2")],
+        ),
+        Function::IntMod => UntypedExpr::new_fn_call(
+            Function::IntMod,
+            vec![UntypedExpr::variable("n0"), UntypedExpr::variable("n2")],
+        ),
+        Function::Abs => UntypedExpr::new_fn_call(Function::Abs, vec![UntypedExpr::variable("n0")]),
+        Function::Ceil => {
+            UntypedExpr::new_fn_call(Function::Ceil, vec![UntypedExpr::variable("n2")])
+        }
+        Function::Floor => {
+            UntypedExpr::new_fn_call(Function::Floor, vec![UntypedExpr::variable("n2")])
+        }
+        Function::Round => UntypedExpr::new_fn_call(
+            Function::Round,
+            vec![UntypedExpr::variable("n2"), UntypedExpr::literal(1i64)],
+        ),
+        Function::Pow => UntypedExpr::new_fn_call(
+            Function::Pow,
+            vec![UntypedExpr::variable("n0"), UntypedExpr::variable("n2")],
+        ),
+        Function::Sqrt => {
+            UntypedExpr::new_fn_call(Function::Sqrt, vec![UntypedExpr::variable("n2")])
+        }
+        Function::Min => UntypedExpr::new_fn_call(
+            Function::Min,
+            vec![UntypedExpr::variable("n0"), UntypedExpr::variable("n1")],
+        ),
+        Function::Max => UntypedExpr::new_fn_call(
+            Function::Max,
+            vec![UntypedExpr::variable("n1"), UntypedExpr::variable("n2")],
+        ),
+        Function::SubstringCount => UntypedExpr::new_fn_call(
+            Function::SubstringCount,
+            vec![UntypedExpr::variable("s0"), UntypedExpr::literal("1")],
+        ),
+        Function::Lower => {
+            UntypedExpr::new_fn_call(Function::Lower, vec![UntypedExpr::variable("s0")])
+        }
+        Function::Upper => {
+            UntypedExpr::new_fn_call(Function::Upper, vec![UntypedExpr::variable("s0")])
+        }
+        Function::Trim => UntypedExpr::new_fn_call(
+            Function::Trim,
+            vec![
+                UntypedExpr::variable("s0"),
+                UntypedExpr::literal(" "),
+                UntypedExpr::literal("both"),
+            ],
+        ),
+        Function::Left => UntypedExpr::new_fn_call(
+            Function::Left,
+            vec![UntypedExpr::variable("s0"), UntypedExpr::literal(2i64)],
+        ),
+        Function::Right => UntypedExpr::new_fn_call(
+            Function::Right,
+            vec![UntypedExpr::variable("s0"), UntypedExpr::literal(2i64)],
+        ),
+        Function::Substring => UntypedExpr::new_fn_call(
+            Function::Substring,
+            vec![
+                UntypedExpr::variable("s0"),
+                UntypedExpr::literal(0i64),
+                UntypedExpr::literal(2i64),
+            ],
+        ),
+        Function::SplitAfter => UntypedExpr::new_fn_call(
+            Function::SplitAfter,
+            vec![UntypedExpr::variable("s0"), UntypedExpr::literal("=")],
+        ),
+        Function::SplitBefore => UntypedExpr::new_fn_call(
+            Function::SplitBefore,
+            vec![UntypedExpr::variable("s0"), UntypedExpr::literal(".")],
+        ),
+        Function::Concat => UntypedExpr::new_fn_call(
+            Function::Concat,
+            vec![
+                UntypedExpr::literal(""),
+                UntypedExpr::literal("false"),
+                UntypedExpr::variable("s0"),
+                UntypedExpr::variable("s1"),
+            ],
+        ),
+        Function::TextJoin => UntypedExpr::new_fn_call(
+            Function::TextJoin,
+            vec![
+                UntypedExpr::literal(""),
+                UntypedExpr::literal("true"),
+                UntypedExpr::variable("s0"),
+                UntypedExpr::variable("s1"),
+            ],
+        ),
+        Function::RegexpExtract => UntypedExpr::new_fn_call(
+            Function::RegexpExtract,
+            vec![
+                UntypedExpr::variable("s0"),
+                UntypedExpr::literal("(\\d+)"),
+                UntypedExpr::literal(1u64),
+            ],
+        ),
+        Function::If => UntypedExpr::new_fn_call(
+            Function::If,
+            vec![
+                UntypedExpr::variable("b0"),
+                UntypedExpr::variable("n0"),
+                UntypedExpr::variable("n2"),
+            ],
+        ),
+    };
+    res.expect("sample call must be valid")
+}
+
+/// Deterministic exhaustive matrix: guarantees every one of the 38 functions and all 11 string
+/// coercion sites compile, pass ABI checks, and handle absent / poisoned rows cleanly.
+#[test]
+fn test_exhaustive_function_and_coercion_matrix() {
+    let var_types = HashMap::from([
+        ("b0", VarType::Bool),
+        ("b1", VarType::Bool),
+        ("n0", VarType::I64),
+        ("n1", VarType::U64),
+        ("n2", VarType::F64),
+        ("s0", VarType::Str),
+        ("s1", VarType::Str),
+    ]);
+    let rows: Vec<Vec<(String, OwnedValue)>> = vec![
+        vec![
+            ("b0".into(), OwnedValue::Bool(true)),
+            ("b1".into(), OwnedValue::Bool(false)),
+            ("n0".into(), OwnedValue::I64(-7)),
+            ("n1".into(), OwnedValue::U64(42)),
+            ("n2".into(), OwnedValue::F64(2.5)),
+            ("s0".into(), OwnedValue::Str("12".into())),
+            ("s1".into(), OwnedValue::Str("34".into())),
+        ],
+        vec![
+            ("b0".into(), OwnedValue::Bool(false)),
+            ("b1".into(), OwnedValue::None),
+            ("n0".into(), OwnedValue::None),
+            ("n1".into(), OwnedValue::None),
+            ("n2".into(), OwnedValue::F64(-0.0)),
+            ("s0".into(), OwnedValue::Str("latency=42".into())),
+            ("s1".into(), OwnedValue::None),
+        ],
+        vec![
+            ("b0".into(), OwnedValue::None),
+            ("b1".into(), OwnedValue::None),
+            ("n0".into(), OwnedValue::None),
+            ("n1".into(), OwnedValue::None),
+            ("n2".into(), OwnedValue::None),
+            ("s0".into(), OwnedValue::None),
+            ("s1".into(), OwnedValue::None),
+        ],
+    ];
+
+    let check_expr = |expr: &UntypedExpr| {
+        assert!(
+            infer_types(expr).is_ok(),
+            "matrix expr failed infer_types: `{expr}`"
+        );
+        let serialized = serialize(expr);
+        assert_eq!(deserialize(&serialized).unwrap(), *expr);
+
+        let compiled = compile(expr, &var_types)
+            .unwrap_or_else(|e| panic!("matrix expr failed compile: `{expr}`: {e}"));
+        let mut arena_clean = StringArena::new();
+        let mut arena_poison = StringArena::new();
+        for row in &rows {
+            let (v1, _) = eval_compiled_checked(&compiled, row, &mut arena_clean, false);
+            let (v2, _) = eval_compiled_checked(&compiled, row, &mut arena_poison, true);
+            assert!(
+                values_bit_equal(&v1, &v2),
+                "poison mismatch for `{expr}`: {v1:?} vs {v2:?}"
+            );
+        }
+        if matches!(
+            compiled.result_type(),
+            VarType::I64 | VarType::U64 | VarType::F64 | VarType::Str
+        ) {
+            let coerced = compiled.coerce_result_to_f64().unwrap();
+            let mut arena = StringArena::new();
+            for row in &rows {
+                let _ = eval_compiled_checked(&coerced, row, &mut arena, true);
+            }
+        }
+    };
+
+    // 1. Every one of the 38 functions: root, IF with present & absent sibling, EQ/NEQ/IS_NULL.
+    let mut covered = HashSet::new();
+    for &func in ALL_FUNCTIONS {
+        let call = sample_call_for_function(func);
+        collect_functions(&call, &mut covered);
+        check_expr(&call);
+
+        // IF with missing/absent sibling.
+        let if_missing = UntypedExpr::new_fn_call(
+            Function::If,
+            vec![
+                UntypedExpr::variable("b0"),
+                call.clone(),
+                UntypedExpr::variable("missing_col"),
+            ],
+        )
+        .unwrap();
+        check_expr(&if_missing);
+
+        // EQ / NEQ / IS_NULL / IS_NOT_NULL.
+        for unary in [Function::IsNull, Function::IsNotNull] {
+            check_expr(&UntypedExpr::new_fn_call(unary, vec![call.clone()]).unwrap());
+        }
+        for eq_fn in [Function::Eq, Function::Neq] {
+            check_expr(&UntypedExpr::new_fn_call(eq_fn, vec![call.clone(), call.clone()]).unwrap());
+        }
+    }
+    assert_eq!(covered.len(), ALL_FUNCTIONS.len());
+
+    // 2. Every one of the 11 concrete string functions in every numeric/coercion context.
+    for &str_fn in CONCRETE_STR_FUNCTIONS {
+        let call = sample_call_for_function(str_fn);
+        let numeric_contexts = vec![
+            UntypedExpr::new_fn_call(
+                Function::Add,
+                vec![call.clone(), UntypedExpr::literal(1i64)],
+            )
+            .unwrap(),
+            UntypedExpr::new_fn_call(
+                Function::Divide,
+                vec![
+                    call.clone(),
+                    UntypedExpr::literal(Literal::try_from(2.0f64).unwrap()),
+                ],
+            )
+            .unwrap(),
+            UntypedExpr::new_fn_call(
+                Function::Min,
+                vec![call.clone(), UntypedExpr::variable("n1")],
+            )
+            .unwrap(),
+            UntypedExpr::new_fn_call(Function::Abs, vec![call.clone()]).unwrap(),
+            UntypedExpr::new_fn_call(Function::Ceil, vec![call.clone()]).unwrap(),
+            UntypedExpr::new_fn_call(Function::Floor, vec![call.clone()]).unwrap(),
+            UntypedExpr::new_fn_call(Function::Round, vec![call.clone()]).unwrap(),
+            UntypedExpr::new_fn_call(
+                Function::Pow,
+                vec![
+                    call.clone(),
+                    UntypedExpr::literal(Literal::try_from(2.0f64).unwrap()),
+                ],
+            )
+            .unwrap(),
+            UntypedExpr::new_fn_call(Function::Sqrt, vec![call.clone()]).unwrap(),
+            UntypedExpr::new_fn_call(
+                Function::IntMod,
+                vec![call.clone(), UntypedExpr::literal(5i64)],
+            )
+            .unwrap(),
+            // IF bridging with i64, u64 variable, f64, and CEIL.
+            UntypedExpr::new_fn_call(
+                Function::If,
+                vec![
+                    UntypedExpr::variable("b0"),
+                    call.clone(),
+                    UntypedExpr::literal(0i64),
+                ],
+            )
+            .unwrap(),
+            UntypedExpr::new_fn_call(
+                Function::If,
+                vec![
+                    UntypedExpr::variable("b0"),
+                    call.clone(),
+                    UntypedExpr::variable("n1"),
+                ],
+            )
+            .unwrap(),
+            UntypedExpr::new_fn_call(
+                Function::If,
+                vec![
+                    UntypedExpr::variable("b0"),
+                    call.clone(),
+                    UntypedExpr::new_fn_call(Function::Ceil, vec![UntypedExpr::variable("n2")])
+                        .unwrap(),
+                ],
+            )
+            .unwrap(),
+            // Numeric comparisons (GT, LT, EQ, NEQ).
+            UntypedExpr::new_fn_call(
+                Function::Gt,
+                vec![call.clone(), UntypedExpr::literal(10i64)],
+            )
+            .unwrap(),
+            UntypedExpr::new_fn_call(
+                Function::Lt,
+                vec![
+                    UntypedExpr::literal(Literal::try_from(10.0f64).unwrap()),
+                    call.clone(),
+                ],
+            )
+            .unwrap(),
+            UntypedExpr::new_fn_call(
+                Function::Eq,
+                vec![call.clone(), UntypedExpr::literal(12u64)],
+            )
+            .unwrap(),
+            UntypedExpr::new_fn_call(
+                Function::Neq,
+                vec![call.clone(), UntypedExpr::literal(12i64)],
+            )
+            .unwrap(),
+        ];
+        for ctx_expr in &numeric_contexts {
+            check_expr(ctx_expr);
+        }
+    }
 }
 
 #[test]
 fn prop_ast_serde_roundtrip() {
     let generator = (|g: &mut Source| gen_valid_expr(g))
-        .with_shrink(shrink_expr)
+        .with_shrink(shrink_expr_full)
         .boxed();
     check(
         &Config::default().tests(500).no_regressions(),
@@ -562,36 +672,63 @@ fn prop_ast_serde_roundtrip() {
 
 #[test]
 fn prop_compile_and_eval_sound_matching_types() {
-    let generator = (|g: &mut Source| gen_eval_case(g, false, None))
-        .with_shrink(shrink_eval_case)
+    let generator = (|g: &mut Source| gen_eval_batch(g, false, None, 8))
+        .with_shrink(shrink_eval_batch)
         .boxed();
     check(
         &Config::default().tests(250).no_regressions(),
         generator,
-        |case| {
-            let var_types: HashMap<&str, VarType> = case
-                .bindings
+        |batch: EvalBatch| {
+            let var_types: HashMap<&str, VarType> = batch
+                .var_types
                 .iter()
-                .map(|(name, ty, _)| (name.as_str(), *ty))
+                .map(|(name, ty)| (name.as_str(), *ty))
                 .collect();
-            let compiled = compile(&case.expr, &var_types).expect("valid expr must compile");
+            let compiled = compile(&batch.expr, &var_types).expect("valid expr must compile");
             classify(compiled.result_type() == VarType::None, "result_none");
             let mut arena = StringArena::new();
-            let result = eval_compiled(&compiled, &case.bindings, &mut arena);
+            let mut poisoned_arena = StringArena::new();
+            let mut coerced_arena = StringArena::new();
 
-            // Verify `coerce_result_to_f64` contract matches the uncoerced result.
+            let coerced_res = compiled.coerce_result_to_f64();
             match compiled.result_type() {
                 VarType::I64 | VarType::U64 | VarType::F64 | VarType::Str => {
-                    let coerced = compiled
-                        .coerce_result_to_f64()
-                        .expect("numeric or string result must coerce to f64");
-                    let coerced_result = eval_compiled(&coerced, &case.bindings, &mut arena);
+                    assert!(
+                        coerced_res.is_ok(),
+                        "numeric or string result must coerce to f64"
+                    );
+                }
+                VarType::Bool | VarType::None => {
+                    assert!(coerced_res.is_err());
+                }
+            }
+
+            for row in &batch.rows {
+                let (result, _) = eval_compiled_checked(&compiled, row, &mut arena, false);
+                let (poisoned, _) =
+                    eval_compiled_checked(&compiled, row, &mut poisoned_arena, true);
+                assert!(
+                    values_bit_equal(&result, &poisoned),
+                    "poisoned absent inputs diverged for `{}`: {result:?} vs {poisoned:?}",
+                    batch.expr
+                );
+
+                if let Ok(ref coerced) = coerced_res {
+                    let (coerced_result, _) =
+                        eval_compiled_checked(coerced, row, &mut coerced_arena, true);
                     match (&result, &coerced_result) {
                         (OwnedValue::None, OwnedValue::None) => {}
-                        (OwnedValue::I64(v), OwnedValue::F64(f)) => assert_eq!(*v as f64, *f),
-                        (OwnedValue::U64(v), OwnedValue::F64(f)) => assert_eq!(*v as f64, *f),
+                        (OwnedValue::I64(v), OwnedValue::F64(f)) => {
+                            assert_eq!((*v as f64).to_bits(), f.to_bits());
+                        }
+                        (OwnedValue::U64(v), OwnedValue::F64(f)) => {
+                            assert_eq!((*v as f64).to_bits(), f.to_bits());
+                        }
                         (OwnedValue::F64(a), OwnedValue::F64(b)) => {
-                            assert_eq!(a.to_bits(), b.to_bits());
+                            assert!(
+                                (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits(),
+                                "f64 coercion mismatch: {a:?} vs {b:?}"
+                            );
                         }
                         (OwnedValue::Str(s), coerced_val) => {
                             let expected = s
@@ -613,9 +750,6 @@ fn prop_compile_and_eval_sound_matching_types() {
                         _ => panic!("unexpected coerced pair: {result:?} vs {coerced_result:?}"),
                     }
                 }
-                VarType::Bool | VarType::None => {
-                    assert!(compiled.coerce_result_to_f64().is_err());
-                }
             }
         },
     )
@@ -624,21 +758,37 @@ fn prop_compile_and_eval_sound_matching_types() {
 
 #[test]
 fn prop_compile_and_eval_sound_mismatched_types() {
-    let generator = (|g: &mut Source| gen_eval_case(g, true, None))
-        .with_shrink(shrink_eval_case)
+    let generator = (|g: &mut Source| gen_eval_batch(g, true, None, 8))
+        .with_shrink(shrink_eval_batch)
         .boxed();
     check(
         &Config::default().tests(250).no_regressions(),
         generator,
-        |case| {
-            let var_types: HashMap<&str, VarType> = case
-                .bindings
+        |batch: EvalBatch| {
+            let var_types: HashMap<&str, VarType> = batch
+                .var_types
                 .iter()
-                .map(|(name, ty, _)| (name.as_str(), *ty))
+                .map(|(name, ty)| (name.as_str(), *ty))
                 .collect();
-            if let Ok(compiled) = compile(&case.expr, &var_types) {
-                let mut arena = StringArena::new();
-                let _ = eval_compiled(&compiled, &case.bindings, &mut arena);
+            // Valid expressions with mismatched column types must still compile (degrading
+            // incompatible columns to absent rather than failing compilation).
+            let compiled = compile(&batch.expr, &var_types).unwrap_or_else(|err| {
+                panic!(
+                    "mismatched-column compile unexpectedly failed for `{}` with {:?}: {err}",
+                    batch.expr, batch.var_types
+                )
+            });
+            let mut arena = StringArena::new();
+            let mut poisoned_arena = StringArena::new();
+            for row in &batch.rows {
+                let (v1, _) = eval_compiled_checked(&compiled, row, &mut arena, false);
+                let (v2, _) = eval_compiled_checked(&compiled, row, &mut poisoned_arena, true);
+                assert!(
+                    values_bit_equal(&v1, &v2),
+                    "poisoned absent inputs diverged on mismatched types for `{}`: {v1:?} vs \
+                     {v2:?}",
+                    batch.expr
+                );
             }
         },
     )
@@ -647,165 +797,51 @@ fn prop_compile_and_eval_sound_mismatched_types() {
 
 #[test]
 fn prop_required_presence_for_true_sound() {
-    let generator = (|g: &mut Source| gen_eval_case(g, false, Some(ExprKind::Bool)))
-        .with_shrink(shrink_eval_case)
+    let generator = (|g: &mut Source| gen_eval_batch(g, false, Some(ExprKind::Bool), 8))
+        .with_shrink(shrink_eval_batch)
         .boxed();
     check(
         &Config::default().tests(250).no_regressions(),
         generator,
-        |case| {
-            let var_types: HashMap<&str, VarType> = case
-                .bindings
+        |batch: EvalBatch| {
+            let var_types: HashMap<&str, VarType> = batch
+                .var_types
                 .iter()
-                .map(|(name, ty, _)| (name.as_str(), *ty))
+                .map(|(name, ty)| (name.as_str(), *ty))
                 .collect();
-            let compiled = compile(&case.expr, &var_types).expect("bool expr must compile");
+            let compiled = compile(&batch.expr, &var_types).expect("bool expr must compile");
+            let cond = required_presence_for_true(&batch.expr);
             let mut arena = StringArena::new();
-            let result = eval_compiled(&compiled, &case.bindings, &mut arena);
-            if result == OwnedValue::Bool(true) {
-                let present: HashSet<&str> = case
-                    .bindings
-                    .iter()
-                    .filter(|(_, _, v)| *v != OwnedValue::None)
-                    .map(|(name, _, _)| name.as_str())
-                    .collect();
-                let cond = required_presence_for_true(&case.expr);
-                assert!(
-                    presence_holds(&cond, &present),
-                    "expr `{}` returned true with present={present:?}, but \
-                     required_presence_for_true={cond:?}",
-                    case.expr
-                );
+            for row in &batch.rows {
+                let (result, _) = eval_compiled_checked(&compiled, row, &mut arena, false);
+                if result == OwnedValue::Bool(true) {
+                    let present: HashSet<&str> = row
+                        .iter()
+                        .filter(|(_, v)| *v != OwnedValue::None)
+                        .map(|(name, _)| name.as_str())
+                        .collect();
+                    assert!(
+                        presence_holds(&cond, &present),
+                        "expr `{}` returned true with present={present:?}, but \
+                         required_presence_for_true={cond:?}",
+                        batch.expr
+                    );
+                }
             }
         },
     )
     .assert_passed();
 }
 
-/// Generates expressions restricted to a subset with a straightforward pure-Rust reference
-/// evaluator (using `f64` numbers so integer overflow semantics don't diverge).
-fn gen_ref_expr(g: &mut Source, kind: ExprKind, depth: usize) -> UntypedExpr {
-    if depth == 0 || g.bool_with(0.35) {
-        if g.bool_with(0.55) {
-            return gen_variable(g, kind);
-        }
-        return match kind {
-            ExprKind::Bool => UntypedExpr::literal(g.bool()),
-            ExprKind::Num => UntypedExpr::literal(
-                Literal::try_from(*g.pick(&[-10.0, -2.5, 0.0, 1.5, 4.0, 10.0])).unwrap(),
-            ),
-            ExprKind::Str => UntypedExpr::literal(*g.pick(&["", "a", "ABC", "abc", "hello"])),
-        };
-    }
-    let d = depth - 1;
-    let res = match kind {
-        ExprKind::Bool => match g.index(8) {
-            0 => UntypedExpr::new_fn_call(
-                Function::And,
-                vec![
-                    gen_ref_expr(g, ExprKind::Bool, d),
-                    gen_ref_expr(g, ExprKind::Bool, d),
-                ],
-            ),
-            1 => UntypedExpr::new_fn_call(
-                Function::Or,
-                vec![
-                    gen_ref_expr(g, ExprKind::Bool, d),
-                    gen_ref_expr(g, ExprKind::Bool, d),
-                ],
-            ),
-            2 => UntypedExpr::new_fn_call(Function::Not, vec![gen_ref_expr(g, ExprKind::Bool, d)]),
-            3 => {
-                let k = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-                UntypedExpr::new_fn_call(Function::IsNull, vec![gen_ref_expr(g, k, d)])
-            }
-            4 => {
-                let k = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-                UntypedExpr::new_fn_call(Function::IsNotNull, vec![gen_ref_expr(g, k, d)])
-            }
-            5 => {
-                let k = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-                UntypedExpr::new_fn_call(
-                    Function::Eq,
-                    vec![gen_ref_expr(g, k, d), gen_ref_expr(g, k, d)],
-                )
-            }
-            6 => {
-                let k = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-                UntypedExpr::new_fn_call(
-                    Function::Neq,
-                    vec![gen_ref_expr(g, k, d), gen_ref_expr(g, k, d)],
-                )
-            }
-            _ => {
-                let func = *g.pick(&[Function::Gt, Function::GtEq, Function::Lt, Function::LtEq]);
-                let k = *g.pick(&[ExprKind::Num, ExprKind::Str]);
-                UntypedExpr::new_fn_call(func, vec![gen_ref_expr(g, k, d), gen_ref_expr(g, k, d)])
-            }
-        },
-        ExprKind::Num => match g.index(7) {
-            0 => UntypedExpr::new_fn_call(
-                Function::Add,
-                vec![gen_ref_num_arg(g, d), gen_ref_num_arg(g, d)],
-            ),
-            1 => UntypedExpr::new_fn_call(
-                Function::Subtract,
-                vec![gen_ref_num_arg(g, d), gen_ref_num_arg(g, d)],
-            ),
-            2 => UntypedExpr::new_fn_call(
-                Function::Multiply,
-                vec![gen_ref_num_arg(g, d), gen_ref_num_arg(g, d)],
-            ),
-            3 => UntypedExpr::new_fn_call(
-                Function::Divide,
-                vec![gen_ref_num_arg(g, d), gen_ref_num_arg(g, d)],
-            ),
-            4 => UntypedExpr::new_fn_call(Function::Abs, vec![gen_ref_num_arg(g, d)]),
-            5 => UntypedExpr::new_fn_call(
-                Function::Min,
-                vec![gen_ref_num_arg(g, d), gen_ref_num_arg(g, d)],
-            ),
-            _ => UntypedExpr::new_fn_call(
-                Function::If,
-                vec![
-                    gen_ref_expr(g, ExprKind::Bool, d),
-                    gen_ref_expr(g, ExprKind::Num, d),
-                    gen_ref_expr(g, ExprKind::Num, d),
-                ],
-            ),
-        },
-        ExprKind::Str => match g.index(3) {
-            0 => UntypedExpr::new_fn_call(Function::Lower, vec![gen_ref_expr(g, ExprKind::Str, d)]),
-            1 => UntypedExpr::new_fn_call(Function::Upper, vec![gen_ref_expr(g, ExprKind::Str, d)]),
-            _ => UntypedExpr::new_fn_call(
-                Function::If,
-                vec![
-                    gen_ref_expr(g, ExprKind::Bool, d),
-                    gen_ref_expr(g, ExprKind::Str, d),
-                    gen_ref_expr(g, ExprKind::Str, d),
-                ],
-            ),
-        },
-    };
-    res.unwrap()
-}
+// ---------------------------------------------------------------------------
+// Full 38-function reference evaluator (f64 numeric domain + exact Str & Bool)
+// ---------------------------------------------------------------------------
 
-fn gen_ref_num_arg(g: &mut Source, depth: usize) -> UntypedExpr {
-    if g.bool_with(0.3) {
-        let func = if g.bool() {
-            Function::Lower
-        } else {
-            Function::Upper
-        };
-        return UntypedExpr::new_fn_call(func, vec![gen_ref_expr(g, ExprKind::Str, depth)])
-            .unwrap();
-    }
-    gen_ref_expr(g, ExprKind::Num, depth)
-}
-
-fn as_f64(val: &OwnedValue) -> Option<f64> {
+fn ref_as_f64(val: &OwnedValue) -> Option<f64> {
     match val {
         OwnedValue::F64(v) => Some(*v),
+        OwnedValue::I64(v) => Some(*v as f64),
+        OwnedValue::U64(v) => Some(*v as f64),
         OwnedValue::Str(s) => s
             .parse::<f64>()
             .ok()
@@ -815,7 +851,62 @@ fn as_f64(val: &OwnedValue) -> Option<f64> {
     }
 }
 
-fn eval_ref(expr: &UntypedExpr, env: &HashMap<&str, OwnedValue>) -> OwnedValue {
+fn ref_round_f64(value: f64, precision: i64) -> f64 {
+    if !value.is_finite() {
+        return value;
+    }
+    if precision == 0 {
+        return value.round();
+    }
+    if precision > 0 {
+        if precision > 308 {
+            return value;
+        }
+        let factor = 10f64.powi(precision as i32);
+        let scaled = value * factor;
+        if scaled.is_finite() {
+            scaled.round() / factor
+        } else {
+            value
+        }
+    } else {
+        let abs_p = precision.unsigned_abs();
+        if abs_p > 308 {
+            return if value.is_sign_negative() { -0.0 } else { 0.0 };
+        }
+        let factor = 10f64.powi(abs_p as i32);
+        (value / factor).round() * factor
+    }
+}
+
+fn ref_f64_to_i64_checked(rounded: f64) -> Option<i64> {
+    if !rounded.is_finite() || rounded < i64::MIN as f64 || rounded >= -(i64::MIN as f64) {
+        None
+    } else {
+        Some(rounded as i64)
+    }
+}
+
+fn ref_eval_const_i64(expr: &UntypedExpr) -> Option<i64> {
+    match expr {
+        UntypedExpr::Literal(Literal::I64(v)) => Some(*v),
+        UntypedExpr::Literal(Literal::U64(v)) => i64::try_from(*v).ok(),
+        UntypedExpr::Literal(Literal::F64(v)) => {
+            let f = v.get();
+            if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < -(i64::MIN as f64) {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates any well-typed expression over an environment where numeric columns are `F64` (so
+/// numeric ops run in IEEE-754 `f64`, while `CEIL`/`FLOOR`/int-`ROUND`/`SUBSTRING_COUNT` return
+/// `I64`). Covers all 38 `Function` variants.
+fn eval_ref_all_38(expr: &UntypedExpr, env: &HashMap<&str, OwnedValue>) -> OwnedValue {
     match expr {
         UntypedExpr::Literal(lit) => match lit {
             Literal::None => OwnedValue::None,
@@ -827,8 +918,9 @@ fn eval_ref(expr: &UntypedExpr, env: &HashMap<&str, OwnedValue>) -> OwnedValue {
         },
         UntypedExpr::Variable(name) => env.get(name.as_ref()).cloned().unwrap_or(OwnedValue::None),
         UntypedExpr::FnCall { function, args } => {
-            let vals: Vec<OwnedValue> = args.iter().map(|a| eval_ref(a, env)).collect();
+            let vals: Vec<OwnedValue> = args.iter().map(|a| eval_ref_all_38(a, env)).collect();
             match function {
+                // ---- Boolean ----
                 Function::And => {
                     let mut acc = true;
                     for v in vals {
@@ -861,73 +953,88 @@ fn eval_ref(expr: &UntypedExpr, env: &HashMap<&str, OwnedValue>) -> OwnedValue {
                 },
                 Function::IsNull => OwnedValue::Bool(vals[0] == OwnedValue::None),
                 Function::IsNotNull => OwnedValue::Bool(vals[0] != OwnedValue::None),
-                Function::If => match vals[0] {
-                    OwnedValue::Bool(true) => vals[1].clone(),
-                    OwnedValue::Bool(false) => vals[2].clone(),
-                    _ => OwnedValue::None,
-                },
-                Function::Add => match (as_f64(&vals[0]), as_f64(&vals[1])) {
-                    (Some(a), Some(b)) => OwnedValue::F64(a + b),
-                    _ => OwnedValue::None,
-                },
-                Function::Subtract => match (as_f64(&vals[0]), as_f64(&vals[1])) {
-                    (Some(a), Some(b)) => OwnedValue::F64(a - b),
-                    _ => OwnedValue::None,
-                },
-                Function::Multiply => match (as_f64(&vals[0]), as_f64(&vals[1])) {
-                    (Some(a), Some(b)) => OwnedValue::F64(a * b),
-                    _ => OwnedValue::None,
-                },
-                Function::Divide => match (as_f64(&vals[0]), as_f64(&vals[1])) {
-                    (Some(_), Some(0.0)) => OwnedValue::None,
-                    (Some(a), Some(b)) => OwnedValue::F64(a / b),
-                    _ => OwnedValue::None,
-                },
-                Function::Abs => match as_f64(&vals[0]) {
-                    Some(a) => OwnedValue::F64(a.abs()),
-                    None => OwnedValue::None,
-                },
-                Function::Min => match (as_f64(&vals[0]), as_f64(&vals[1])) {
-                    (Some(a), Some(b)) => OwnedValue::F64(if a < b { a } else { b }),
-                    _ => OwnedValue::None,
-                },
-                Function::Lower => match &vals[0] {
-                    OwnedValue::Str(s) => OwnedValue::Str(s.to_lowercase()),
-                    _ => OwnedValue::None,
-                },
-                Function::Upper => match &vals[0] {
-                    OwnedValue::Str(s) => OwnedValue::Str(s.to_uppercase()),
-                    _ => OwnedValue::None,
-                },
-                Function::Eq => match (&vals[0], &vals[1]) {
-                    (OwnedValue::None, _) | (_, OwnedValue::None) => OwnedValue::None,
-                    (OwnedValue::Bool(a), OwnedValue::Bool(b)) => OwnedValue::Bool(a == b),
-                    (OwnedValue::F64(a), OwnedValue::F64(b)) => OwnedValue::Bool(a == b),
-                    (OwnedValue::Str(a), OwnedValue::Str(b)) => OwnedValue::Bool(a == b),
-                    _ => OwnedValue::Bool(false),
-                },
-                Function::Neq => {
-                    // `NEQ` uses `NOT(EQ(...))` semantics: an absent operand yields `true`.
-                    let eq = match (&vals[0], &vals[1]) {
-                        (OwnedValue::None, _) | (_, OwnedValue::None) => {
-                            return OwnedValue::Bool(true);
-                        }
-                        (OwnedValue::Bool(a), OwnedValue::Bool(b)) => a == b,
-                        (OwnedValue::F64(a), OwnedValue::F64(b)) => a == b,
-                        (OwnedValue::Str(a), OwnedValue::Str(b)) => a == b,
-                        _ => false,
+                Function::RegexpLike => {
+                    let UntypedExpr::Literal(Literal::String(pat)) = &args[1] else {
+                        return OwnedValue::Bool(false);
                     };
-                    OwnedValue::Bool(!eq)
+                    match &vals[0] {
+                        OwnedValue::Str(s) => {
+                            let re = regex::Regex::new(pat).unwrap();
+                            OwnedValue::Bool(re.is_match(s))
+                        }
+                        _ => OwnedValue::Bool(false),
+                    }
+                }
+
+                // ---- Comparisons (including str-fn vs num coercion) ----
+                Function::Eq | Function::Neq => {
+                    let lhs_str_fn = is_str_fn_expr(&args[0]);
+                    let rhs_str_fn = is_str_fn_expr(&args[1]);
+                    let lhs_is_num = is_num_expr(&args[0]);
+                    let rhs_is_num = is_num_expr(&args[1]);
+                    let lhs = if lhs_str_fn && rhs_is_num {
+                        ref_as_f64(&vals[0]).map_or(OwnedValue::None, OwnedValue::F64)
+                    } else {
+                        vals[0].clone()
+                    };
+                    let rhs = if rhs_str_fn && lhs_is_num {
+                        ref_as_f64(&vals[1]).map_or(OwnedValue::None, OwnedValue::F64)
+                    } else {
+                        vals[1].clone()
+                    };
+                    let eq_opt = match (&lhs, &rhs) {
+                        (OwnedValue::None, _) | (_, OwnedValue::None) => None,
+                        (OwnedValue::Bool(a), OwnedValue::Bool(b)) => Some(a == b),
+                        (OwnedValue::Str(a), OwnedValue::Str(b)) => Some(a == b),
+                        (a, b)
+                            if ref_as_f64_strict(a).is_some() && ref_as_f64_strict(b).is_some() =>
+                        {
+                            Some(ref_as_f64_strict(a).unwrap() == ref_as_f64_strict(b).unwrap())
+                        }
+                        _ => Some(false),
+                    };
+                    match (function, eq_opt) {
+                        (Function::Eq, None) => OwnedValue::None,
+                        (Function::Eq, Some(b)) => OwnedValue::Bool(b),
+                        (Function::Neq, None) => OwnedValue::Bool(true),
+                        (Function::Neq, Some(b)) => OwnedValue::Bool(!b),
+                        _ => unreachable!(),
+                    }
                 }
                 Function::Gt | Function::GtEq | Function::Lt | Function::LtEq => {
-                    let ord = match (&vals[0], &vals[1]) {
-                        (OwnedValue::None, _) | (_, OwnedValue::None) => return OwnedValue::None,
-                        (OwnedValue::F64(a), OwnedValue::F64(b)) => a.partial_cmp(b),
+                    let lhs_str_fn = is_str_fn_expr(&args[0]);
+                    let rhs_str_fn = is_str_fn_expr(&args[1]);
+                    let lhs_is_num = is_num_expr(&args[0]);
+                    let rhs_is_num = is_num_expr(&args[1]);
+                    let lhs = if lhs_str_fn && rhs_is_num {
+                        ref_as_f64(&vals[0]).map_or(OwnedValue::None, OwnedValue::F64)
+                    } else {
+                        vals[0].clone()
+                    };
+                    let rhs = if rhs_str_fn && lhs_is_num {
+                        ref_as_f64(&vals[1]).map_or(OwnedValue::None, OwnedValue::F64)
+                    } else {
+                        vals[1].clone()
+                    };
+                    let ord = match (&lhs, &rhs) {
+                        // Ordered comparisons type operands against `ORDERED_TYPES` (excludes
+                        // `Bool`), so a `Bool` variable degrades to `None`.
+                        (OwnedValue::None, _)
+                        | (_, OwnedValue::None)
+                        | (OwnedValue::Bool(_), _)
+                        | (_, OwnedValue::Bool(_)) => return OwnedValue::None,
                         (OwnedValue::Str(a), OwnedValue::Str(b)) => Some(a.cmp(b)),
+                        (a, b)
+                            if ref_as_f64_strict(a).is_some() && ref_as_f64_strict(b).is_some() =>
+                        {
+                            ref_as_f64_strict(a)
+                                .unwrap()
+                                .partial_cmp(&ref_as_f64_strict(b).unwrap())
+                        }
                         _ => return OwnedValue::Bool(false),
                     };
                     let Some(ord) = ord else {
-                        return OwnedValue::None;
+                        return OwnedValue::Bool(false);
                     };
                     let res = match function {
                         Function::Gt => ord.is_gt(),
@@ -938,91 +1045,636 @@ fn eval_ref(expr: &UntypedExpr, env: &HashMap<&str, OwnedValue>) -> OwnedValue {
                     };
                     OwnedValue::Bool(res)
                 }
-                _ => unreachable!("unexpected function in ref generator: {function:?}"),
+
+                // ---- Conditional ----
+                Function::If => {
+                    let branch_is_bridged = (is_str_fn_expr(&args[1]) && is_num_expr(&args[2]))
+                        || (is_str_fn_expr(&args[2]) && is_num_expr(&args[1]));
+                    let chosen = match vals[0] {
+                        OwnedValue::Bool(true) => &vals[1],
+                        OwnedValue::Bool(false) => &vals[2],
+                        _ => return OwnedValue::None,
+                    };
+                    if branch_is_bridged {
+                        ref_as_f64(chosen).map_or(OwnedValue::None, OwnedValue::F64)
+                    } else {
+                        chosen.clone()
+                    }
+                }
+
+                // ---- Arithmetic ----
+                Function::Add => {
+                    if vals.is_empty() {
+                        return OwnedValue::F64(0.0);
+                    }
+                    let mut sum = 0.0f64;
+                    for v in &vals {
+                        let Some(x) = ref_as_f64(v) else {
+                            return OwnedValue::None;
+                        };
+                        sum += x;
+                    }
+                    OwnedValue::F64(sum)
+                }
+                Function::Subtract => match (ref_as_f64(&vals[0]), ref_as_f64(&vals[1])) {
+                    (Some(a), Some(b)) => OwnedValue::F64(a - b),
+                    _ => OwnedValue::None,
+                },
+                Function::Multiply => match (ref_as_f64(&vals[0]), ref_as_f64(&vals[1])) {
+                    (Some(a), Some(b)) => OwnedValue::F64(a * b),
+                    _ => OwnedValue::None,
+                },
+                Function::Divide => match (ref_as_f64(&vals[0]), ref_as_f64(&vals[1])) {
+                    (Some(_), Some(0.0)) => OwnedValue::None,
+                    (Some(a), Some(b)) => OwnedValue::F64(a / b),
+                    _ => OwnedValue::None,
+                },
+                Function::IntMod => match (ref_as_f64(&vals[0]), ref_as_f64(&vals[1])) {
+                    (Some(_), Some(0.0)) => OwnedValue::None,
+                    (Some(a), Some(b)) => {
+                        let rem = a % b;
+                        let adj = if (b > 0.0 && rem < 0.0) || (b < 0.0 && rem > 0.0) {
+                            rem + b
+                        } else {
+                            rem
+                        };
+                        OwnedValue::F64(adj)
+                    }
+                    _ => OwnedValue::None,
+                },
+                Function::Abs => match ref_as_f64(&vals[0]) {
+                    // `ABS` on `f64` uses `x < 0.0 ? -x : x`, preserving `-0.0` and NaN payload
+                    // bits (see `abs::tests::test_float_preserves_negative_zero_and_nan_bits`).
+                    Some(a) => OwnedValue::F64(if a < 0.0 { -a } else { a }),
+                    None => OwnedValue::None,
+                },
+                Function::Ceil => match ref_as_f64(&vals[0]) {
+                    Some(a) => {
+                        ref_f64_to_i64_checked(a.ceil()).map_or(OwnedValue::None, OwnedValue::I64)
+                    }
+                    None => OwnedValue::None,
+                },
+                Function::Floor => match ref_as_f64(&vals[0]) {
+                    Some(a) => {
+                        ref_f64_to_i64_checked(a.floor()).map_or(OwnedValue::None, OwnedValue::I64)
+                    }
+                    None => OwnedValue::None,
+                },
+                Function::Round => {
+                    let precision = if args.len() == 2 {
+                        let Some(p) = ref_eval_const_i64(&args[1]) else {
+                            return OwnedValue::None;
+                        };
+                        p
+                    } else {
+                        0
+                    };
+                    let Some(a) = ref_as_f64(&vals[0]) else {
+                        return OwnedValue::None;
+                    };
+                    let rounded = ref_round_f64(a, precision);
+                    if precision > 0 {
+                        OwnedValue::F64(rounded)
+                    } else {
+                        ref_f64_to_i64_checked(rounded).map_or(OwnedValue::None, OwnedValue::I64)
+                    }
+                }
+                Function::Pow => match (ref_as_f64(&vals[0]), ref_as_f64(&vals[1])) {
+                    (Some(a), Some(b)) => {
+                        if a < 0.0 && b.is_finite() && b.fract() != 0.0 {
+                            OwnedValue::None
+                        } else {
+                            OwnedValue::F64(a.powf(b))
+                        }
+                    }
+                    _ => OwnedValue::None,
+                },
+                Function::Sqrt => match ref_as_f64(&vals[0]) {
+                    Some(a) => {
+                        let r = a.sqrt();
+                        if r.is_nan() {
+                            OwnedValue::None
+                        } else {
+                            OwnedValue::F64(r)
+                        }
+                    }
+                    None => OwnedValue::None,
+                },
+                Function::Min => {
+                    let mut best = f64::INFINITY;
+                    for v in &vals {
+                        let Some(x) = ref_as_f64(v) else {
+                            return OwnedValue::None;
+                        };
+                        if x < best {
+                            best = x;
+                        }
+                    }
+                    OwnedValue::F64(best)
+                }
+                Function::Max => {
+                    let mut best = f64::NEG_INFINITY;
+                    for v in &vals {
+                        let Some(x) = ref_as_f64(v) else {
+                            return OwnedValue::None;
+                        };
+                        if x > best {
+                            best = x;
+                        }
+                    }
+                    OwnedValue::F64(best)
+                }
+                Function::SubstringCount => match (&vals[0], &vals[1]) {
+                    (OwnedValue::Str(hay), OwnedValue::Str(needle)) => {
+                        if needle.is_empty() {
+                            OwnedValue::I64(0)
+                        } else {
+                            OwnedValue::I64(hay.matches(needle.as_str()).count() as i64)
+                        }
+                    }
+                    _ => OwnedValue::None,
+                },
+
+                // ---- String ----
+                Function::Lower => match &vals[0] {
+                    OwnedValue::Str(s) => OwnedValue::Str(s.to_lowercase()),
+                    _ => OwnedValue::None,
+                },
+                Function::Upper => match &vals[0] {
+                    OwnedValue::Str(s) => OwnedValue::Str(s.to_uppercase()),
+                    _ => OwnedValue::None,
+                },
+                Function::Trim => {
+                    let (
+                        OwnedValue::Str(s),
+                        UntypedExpr::Literal(Literal::String(delim)),
+                        UntypedExpr::Literal(Literal::String(mode)),
+                    ) = (&vals[0], &args[1], &args[2])
+                    else {
+                        return OwnedValue::None;
+                    };
+                    let mut out: &str = s.as_str();
+                    if !delim.is_empty() {
+                        if mode.eq_ignore_ascii_case("leading") || mode.eq_ignore_ascii_case("both")
+                        {
+                            out = out.strip_prefix(delim.as_ref()).unwrap_or(out);
+                        }
+                        if mode.eq_ignore_ascii_case("trailing")
+                            || mode.eq_ignore_ascii_case("both")
+                        {
+                            out = out.strip_suffix(delim.as_ref()).unwrap_or(out);
+                        }
+                    }
+                    OwnedValue::Str(out.to_string())
+                }
+                Function::Left => {
+                    let (OwnedValue::Str(s), Some(n)) = (&vals[0], ref_eval_const_i64(&args[1]))
+                    else {
+                        return OwnedValue::None;
+                    };
+                    if n < 0 {
+                        return OwnedValue::None;
+                    }
+                    let end = (n as usize).min(s.len());
+                    if !s.is_char_boundary(end) {
+                        OwnedValue::None
+                    } else {
+                        OwnedValue::Str(s[..end].to_string())
+                    }
+                }
+                Function::Right => {
+                    let (OwnedValue::Str(s), Some(n)) = (&vals[0], ref_eval_const_i64(&args[1]))
+                    else {
+                        return OwnedValue::None;
+                    };
+                    if n < 0 {
+                        return OwnedValue::None;
+                    }
+                    let start = s.len().saturating_sub(n as usize);
+                    if !s.is_char_boundary(start) {
+                        OwnedValue::None
+                    } else {
+                        OwnedValue::Str(s[start..].to_string())
+                    }
+                }
+                Function::Substring => {
+                    let (OwnedValue::Str(s), Some(start), Some(len)) = (
+                        &vals[0],
+                        ref_eval_const_i64(&args[1]),
+                        ref_eval_const_i64(&args[2]),
+                    ) else {
+                        return OwnedValue::None;
+                    };
+                    if start < 0 || len < 0 {
+                        return OwnedValue::None;
+                    }
+                    let start = start as usize;
+                    let len = len as usize;
+                    if start >= s.len() || len == 0 {
+                        return OwnedValue::Str(String::new());
+                    }
+                    let end = start.saturating_add(len).min(s.len());
+                    if !s.is_char_boundary(start) || !s.is_char_boundary(end) {
+                        OwnedValue::None
+                    } else {
+                        OwnedValue::Str(s[start..end].to_string())
+                    }
+                }
+                Function::SplitBefore | Function::SplitAfter => {
+                    let OwnedValue::Str(s) = &vals[0] else {
+                        return OwnedValue::None;
+                    };
+                    let UntypedExpr::Literal(Literal::String(sep)) = &args[1] else {
+                        return OwnedValue::None;
+                    };
+                    let occ = if args.len() == 3 {
+                        let Some(o) = ref_eval_const_i64(&args[2]) else {
+                            return OwnedValue::None;
+                        };
+                        if o < 0 {
+                            return OwnedValue::None;
+                        }
+                        o as usize
+                    } else {
+                        0
+                    };
+                    if sep.is_empty() {
+                        return if *function == Function::SplitBefore {
+                            OwnedValue::Str(String::new())
+                        } else {
+                            OwnedValue::Str(s.clone())
+                        };
+                    }
+                    match s.match_indices(sep.as_ref()).nth(occ) {
+                        Some((idx, matched)) => {
+                            if *function == Function::SplitBefore {
+                                OwnedValue::Str(s[..idx].to_string())
+                            } else {
+                                OwnedValue::Str(s[idx + matched.len()..].to_string())
+                            }
+                        }
+                        None => OwnedValue::Str(String::new()),
+                    }
+                }
+                Function::Concat | Function::TextJoin => {
+                    let (
+                        UntypedExpr::Literal(Literal::String(delim)),
+                        UntypedExpr::Literal(Literal::String(ignore_empty)),
+                    ) = (&args[0], &args[1])
+                    else {
+                        return OwnedValue::None;
+                    };
+                    let skip_empty = ignore_empty.eq_ignore_ascii_case("true");
+                    let mut out = String::new();
+                    for v in &vals[2..] {
+                        let OwnedValue::Str(part) = v else {
+                            return OwnedValue::None;
+                        };
+                        if skip_empty && part.is_empty() {
+                            continue;
+                        }
+                        if !out.is_empty() {
+                            out.push_str(delim);
+                        }
+                        out.push_str(part);
+                    }
+                    OwnedValue::Str(out)
+                }
+                Function::RegexpExtract => {
+                    let (OwnedValue::Str(s), UntypedExpr::Literal(Literal::String(pat))) =
+                        (&vals[0], &args[1])
+                    else {
+                        return OwnedValue::None;
+                    };
+                    let group = if args.len() == 3 {
+                        let UntypedExpr::Literal(Literal::U64(g)) = &args[2] else {
+                            return OwnedValue::None;
+                        };
+                        *g as usize
+                    } else {
+                        0
+                    };
+                    let re = regex::Regex::new(pat).unwrap();
+                    match re.captures(s).and_then(|c| c.get(group)) {
+                        Some(m) => OwnedValue::Str(m.as_str().to_string()),
+                        None => OwnedValue::None,
+                    }
+                }
             }
         }
     }
 }
 
-#[test]
-fn prop_compile_matches_reference_evaluator() {
-    let generator = (|g: &mut Source| {
-        let kind = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-        let expr = gen_ref_expr(g, kind, g.size().min(3));
-        let mut bindings = Vec::new();
-        for &var in ALL_VARS {
-            if g.bool_with(0.15) {
-                continue;
-            }
-            let (ty, val) = if var.starts_with('b') {
-                let v = if g.bool_with(0.25) {
-                    OwnedValue::None
-                } else {
-                    OwnedValue::Bool(g.bool())
-                };
-                (VarType::Bool, v)
-            } else if var.starts_with('s') {
-                let v = if g.bool_with(0.25) {
-                    OwnedValue::None
-                } else {
-                    OwnedValue::Str(
-                        (*g.pick(&["", "a", "12", "-3.5", "-0.0", "1e2", "NaN", "inf"]))
-                            .to_string(),
-                    )
-                };
-                (VarType::Str, v)
-            } else {
-                let v = if g.bool_with(0.25) {
-                    OwnedValue::None
-                } else {
-                    OwnedValue::F64(*g.pick(&[-10.0, -2.5, 0.0, 1.5, 4.0, 10.0]))
-                };
-                (VarType::F64, v)
-            };
-            bindings.push((var.to_string(), ty, val));
+fn ref_as_f64_strict(val: &OwnedValue) -> Option<f64> {
+    match val {
+        OwnedValue::F64(v) => Some(*v),
+        OwnedValue::I64(v) => Some(*v as f64),
+        OwnedValue::U64(v) => Some(*v as f64),
+        _ => None,
+    }
+}
+
+fn gen_ref_f64_batch(g: &mut Source) -> EvalBatch {
+    let kind = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
+    // Restrict numeric literals to f64 so `eval_ref_all_38` (which computes numeric ops in f64)
+    // matches compiled evaluation with exact bit-for-bit semantics across all 38 functions.
+    let expr = rewrite_num_literals_to_pure_f64(common::gen_valid_expr_of_kind(g, kind));
+    let mut var_types = Vec::new();
+    for &var in ALL_VARS {
+        if g.bool_with(0.15) {
+            continue;
         }
-        EvalCase { expr, bindings }
+        let ty = if var.starts_with('b') {
+            VarType::Bool
+        } else if var.starts_with('s') {
+            VarType::Str
+        } else {
+            VarType::F64
+        };
+        var_types.push((var.to_string(), ty));
+    }
+    let mut rows = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let row = var_types
+            .iter()
+            .map(|(name, ty)| {
+                let val = if g.bool_with(0.22) {
+                    OwnedValue::None
+                } else {
+                    match ty {
+                        VarType::Bool => OwnedValue::Bool(g.bool()),
+                        VarType::F64 => OwnedValue::F64(*g.pick(EDGE_F64_RUNTIME)),
+                        VarType::Str => OwnedValue::Str((*g.pick(EDGE_STR)).to_string()),
+                        _ => OwnedValue::None,
+                    }
+                };
+                (name.clone(), val)
+            })
+            .collect();
+        rows.push(row);
+    }
+    EvalBatch {
+        expr,
+        var_types,
+        rows,
+    }
+}
+
+/// Replaces non-constant-parameter numeric literals that could narrow to `I64`/`U64` (i.e. integer
+/// literals and integral `f64` literals like `0.0` or `10.0`) with pure-`F64` literals (fractional
+/// or outside integer range) so every arithmetic node compiles in `F64` (matching
+/// `eval_ref_all_38` without wrapping integer overflow), while keeping required integer-constant
+/// parameters (`LEFT`, `RIGHT`, `SUBSTRING`, `SPLIT_*`, `ROUND`, `REGEXP_EXTRACT`) intact.
+fn rewrite_num_literals_to_pure_f64(expr: UntypedExpr) -> UntypedExpr {
+    fn to_pure_f64(v: f64) -> UntypedExpr {
+        let pure = if !v.is_finite() {
+            0.5
+        } else if v.fract() != 0.0 || v.abs() >= (u64::MAX as f64) {
+            v
+        } else if v.abs() < 1e15 {
+            // Shift by 0.5 so `fract() != 0.0` -> `Literal::types() == {F64}` only.
+            v + 0.5
+        } else {
+            // Large integral float: scale into `> u64::MAX` pure-f64 range.
+            v.signum() * 1e20
+        };
+        UntypedExpr::literal(Literal::try_from(pure).unwrap())
+    }
+
+    match expr {
+        UntypedExpr::Literal(Literal::I64(v)) => to_pure_f64(v as f64),
+        UntypedExpr::Literal(Literal::U64(v)) => to_pure_f64(v as f64),
+        UntypedExpr::Literal(Literal::F64(v)) => to_pure_f64(v.get()),
+        UntypedExpr::FnCall { function, args } => {
+            let new_args: Vec<UntypedExpr> = args
+                .into_iter()
+                .enumerate()
+                .map(|(idx, arg)| {
+                    let keep_const = matches!(
+                        (function, idx),
+                        (Function::Left | Function::Right | Function::Round, 1)
+                            | (Function::Substring, 1 | 2)
+                            | (
+                                Function::SplitAfter
+                                    | Function::SplitBefore
+                                    | Function::RegexpExtract,
+                                2
+                            )
+                    );
+                    if keep_const {
+                        arg
+                    } else {
+                        rewrite_num_literals_to_pure_f64(arg)
+                    }
+                })
+                .collect();
+            UntypedExpr::new_fn_call(function, new_args).unwrap()
+        }
+        other => other,
+    }
+}
+
+#[test]
+fn prop_compile_matches_reference_evaluator_all_38_functions() {
+    let generator = (|g: &mut Source| gen_ref_f64_batch(g))
+        .with_shrink(shrink_eval_batch)
+        .boxed();
+
+    check(
+        &Config::default().tests(350).no_regressions(),
+        generator,
+        |batch: EvalBatch| {
+            let var_types: HashMap<&str, VarType> = batch
+                .var_types
+                .iter()
+                .map(|(name, ty)| (name.as_str(), *ty))
+                .collect();
+            let compiled = compile(&batch.expr, &var_types).expect("ref expr must compile");
+            let mut arena = StringArena::new();
+
+            for row in &batch.rows {
+                let (actual, _) = eval_compiled_checked(&compiled, row, &mut arena, true);
+                let env: HashMap<&str, OwnedValue> =
+                    row.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+                let expected = eval_ref_all_38(&batch.expr, &env);
+
+                // Normalize `I64` -> `F64` only when compiled result is `F64` (e.g. `ADD(CEIL(x),
+                // 1f64)` or `IF(flag, CEIL(x), 1f64)`).
+                let expected_norm = match (&actual, &expected) {
+                    (OwnedValue::F64(_), OwnedValue::I64(v)) => OwnedValue::F64(*v as f64),
+                    _ => expected,
+                };
+                let actual_norm = match (&actual, &expected_norm) {
+                    (OwnedValue::I64(v), OwnedValue::F64(_)) => OwnedValue::F64(*v as f64),
+                    _ => actual,
+                };
+
+                assert!(
+                    values_bit_equal(&actual_norm, &expected_norm),
+                    "mismatch for `{}` with var_types={:?}, row={:?}: actual={actual_norm:?} vs \
+                     expected={expected_norm:?}",
+                    batch.expr,
+                    batch.var_types,
+                    row
+                );
+            }
+        },
+    )
+    .assert_passed();
+}
+
+/// Exact comparison between any pair of (`i64`, `u64`, `f64`) matching IEEE-754 + exact integer
+/// ordering used by `jitexpr`'s `f64_i64_compare` and `f64_u64_compare`.
+fn exact_num_cmp(a: &OwnedValue, b: &OwnedValue) -> Option<Ordering> {
+    fn cmp_f64_i128(f: f64, i: i128) -> Option<Ordering> {
+        if f.is_nan() {
+            return None;
+        }
+        if f.is_infinite() {
+            return Some(if f.is_sign_positive() {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            });
+        }
+        // Any f64 with |f| >= 2^127 is strictly outside i64/u64 range.
+        const LIMIT: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0; // 2^127
+        if f >= LIMIT {
+            return Some(Ordering::Greater);
+        }
+        if f < -LIMIT {
+            return Some(Ordering::Less);
+        }
+        let trunc = f.trunc() as i128;
+        match trunc.cmp(&i) {
+            Ordering::Equal => {
+                let frac = f.fract();
+                if frac > 0.0 {
+                    Some(Ordering::Greater)
+                } else if frac < 0.0 {
+                    Some(Ordering::Less)
+                } else {
+                    Some(Ordering::Equal)
+                }
+            }
+            ord => Some(ord),
+        }
+    }
+
+    match (a, b) {
+        (OwnedValue::I64(x), OwnedValue::I64(y)) => Some(x.cmp(y)),
+        (OwnedValue::U64(x), OwnedValue::U64(y)) => Some(x.cmp(y)),
+        (OwnedValue::I64(x), OwnedValue::U64(y)) => Some(i128::from(*x).cmp(&i128::from(*y))),
+        (OwnedValue::U64(x), OwnedValue::I64(y)) => Some(i128::from(*x).cmp(&i128::from(*y))),
+        (OwnedValue::F64(x), OwnedValue::F64(y)) => x.partial_cmp(y),
+        (OwnedValue::F64(x), OwnedValue::I64(y)) => cmp_f64_i128(*x, i128::from(*y)),
+        (OwnedValue::I64(x), OwnedValue::F64(y)) => {
+            cmp_f64_i128(*y, i128::from(*x)).map(Ordering::reverse)
+        }
+        (OwnedValue::F64(x), OwnedValue::U64(y)) => cmp_f64_i128(*x, i128::from(*y)),
+        (OwnedValue::U64(x), OwnedValue::F64(y)) => {
+            cmp_f64_i128(*y, i128::from(*x)).map(Ordering::reverse)
+        }
+        _ => None,
+    }
+}
+
+/// Dedicated differential test for mixed `i64`/`u64`/`f64` boundary comparisons (`2^53 ± 1`,
+/// `i64::MIN`, `i64::MAX`, `u64::MAX`, `-0.0`, `1e308`), directly exercising `f64_i64_compare`,
+/// `f64_u64_compare`, and signed-vs-unsigned integer comparisons.
+#[test]
+fn prop_mixed_numeric_comparisons_exact() {
+    let cmp_funcs = [
+        Function::Eq,
+        Function::Neq,
+        Function::Gt,
+        Function::GtEq,
+        Function::Lt,
+        Function::LtEq,
+    ];
+    let generator = (move |g: &mut Source| {
+        let func = *g.pick(&cmp_funcs);
+        let t0 = *g.pick(&[VarType::I64, VarType::U64, VarType::F64]);
+        let t1 = *g.pick(&[VarType::I64, VarType::U64, VarType::F64]);
+        let expr = UntypedExpr::new_fn_call(
+            func,
+            vec![UntypedExpr::variable("n0"), UntypedExpr::variable("n1")],
+        )
+        .unwrap();
+        let var_types = vec![("n0".to_string(), t0), ("n1".to_string(), t1)];
+        let pick_val = |g: &mut Source, ty: VarType| -> OwnedValue {
+            if g.bool_with(0.15) {
+                return OwnedValue::None;
+            }
+            match ty {
+                VarType::I64 => OwnedValue::I64(*g.pick(EDGE_I64)),
+                VarType::U64 => OwnedValue::U64(*g.pick(EDGE_U64)),
+                VarType::F64 => OwnedValue::F64(*g.pick(EDGE_F64_RUNTIME)),
+                _ => unreachable!(),
+            }
+        };
+        let rows = (0..12)
+            .map(|_| {
+                vec![
+                    ("n0".to_string(), pick_val(g, t0)),
+                    ("n1".to_string(), pick_val(g, t1)),
+                ]
+            })
+            .collect();
+        EvalBatch {
+            expr,
+            var_types,
+            rows,
+        }
     })
-    .with_shrink(shrink_eval_case)
+    .with_shrink(shrink_eval_batch)
     .boxed();
 
     check(
-        &Config::default().tests(300).no_regressions(),
+        &Config::default().tests(250).no_regressions(),
         generator,
-        |case| {
-            let var_types: HashMap<&str, VarType> = case
-                .bindings
-                .iter()
-                .map(|(name, ty, _)| (name.as_str(), *ty))
-                .collect();
-            let compiled = compile(&case.expr, &var_types).expect("ref expr must compile");
-            let mut arena = StringArena::new();
-            let actual = eval_compiled(&compiled, &case.bindings, &mut arena);
-            let env: HashMap<&str, OwnedValue> = case
-                .bindings
-                .iter()
-                .map(|(name, _, val)| (name.as_str(), val.clone()))
-                .collect();
-            let expected = eval_ref(&case.expr, &env);
-            let actual_norm = match actual {
-                OwnedValue::I64(v) => OwnedValue::F64(v as f64),
-                OwnedValue::U64(v) => OwnedValue::F64(v as f64),
-                other => other,
+        |batch: EvalBatch| {
+            let UntypedExpr::FnCall { function, .. } = batch.expr else {
+                return;
             };
-            match (&actual_norm, &expected) {
-                (OwnedValue::F64(a), OwnedValue::F64(b)) if a.is_nan() && b.is_nan() => {}
-                (OwnedValue::F64(a), OwnedValue::F64(b)) => {
-                    assert_eq!(
-                        a, b,
-                        "mismatch for `{}` with bindings {:?}",
-                        case.expr, case.bindings
-                    );
-                }
-                _ => assert_eq!(
-                    actual_norm, expected,
-                    "mismatch for `{}` with bindings {:?}",
-                    case.expr, case.bindings
-                ),
+            let var_types: HashMap<&str, VarType> = batch
+                .var_types
+                .iter()
+                .map(|(name, ty)| (name.as_str(), *ty))
+                .collect();
+            let compiled = compile(&batch.expr, &var_types).unwrap();
+            let mut arena = StringArena::new();
+
+            for row in &batch.rows {
+                let (actual, _) = eval_compiled_checked(&compiled, row, &mut arena, true);
+                let a = &row[0].1;
+                let b = &row[1].1;
+                let expected = if *a == OwnedValue::None || *b == OwnedValue::None {
+                    if function == Function::Neq {
+                        OwnedValue::Bool(true)
+                    } else {
+                        OwnedValue::None
+                    }
+                } else {
+                    let ord = exact_num_cmp(a, b);
+                    let res = match (function, ord) {
+                        (Function::Eq, Some(o)) => o.is_eq(),
+                        (Function::Neq, Some(o)) => o.is_ne(),
+                        (Function::Gt, Some(o)) => o.is_gt(),
+                        (Function::GtEq, Some(o)) => o.is_ge(),
+                        (Function::Lt, Some(o)) => o.is_lt(),
+                        (Function::LtEq, Some(o)) => o.is_le(),
+                        (Function::Neq, None) => true,
+                        (_, None) => false,
+                        _ => unreachable!(),
+                    };
+                    OwnedValue::Bool(res)
+                };
+                assert_eq!(
+                    actual, expected,
+                    "mixed numeric cmp mismatch for `{}` ({:?}) on {a:?} vs {b:?}",
+                    batch.expr, batch.var_types
+                );
             }
         },
     )
