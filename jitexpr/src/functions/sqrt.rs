@@ -46,7 +46,7 @@ impl FnCall for SqrtFnCall {
 
     fn build_typed(mut args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
         let arg = args.pop().unwrap();
-        if !arg.return_type.is_numerical() {
+        if !arg.is_numeric_or_str_fn() {
             return Ok(TypedExpr::none());
         }
         let arg = arg.coerce(VarType::F64);

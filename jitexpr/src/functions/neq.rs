@@ -52,11 +52,14 @@ impl FnCall for NeqFnCall {
     }
 
     fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let lhs = iter.next().unwrap();
+        let rhs = iter.next().unwrap();
         Ok(TypedExpr {
             return_type: VarType::Bool,
             ast: TypedExprAst::from_fn_call(NeqFnCall {
                 eq: EqFnCall {
-                    args: args.into_boxed_slice(),
+                    args: super::comparison::coerce_str_fn_against_number(lhs, rhs),
                 },
             }),
         })

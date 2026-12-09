@@ -48,13 +48,7 @@ impl FnCall for LeftFnCall {
         target_type: InferredTypeSet,
         inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        if target_type.intersect(InferredTypeSet::STRING).is_none() {
-            return Err(TypeError::WrongFunctionReturnType {
-                function: Function::Left,
-                expected: target_type,
-                got: InferredTypeSet::STRING,
-            });
-        }
+        let return_type = super::infer_str_return_type(Function::Left, target_type)?;
         if args.len() != 2 {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::Left,
@@ -64,7 +58,7 @@ impl FnCall for LeftFnCall {
         }
         crate::ast::infer_types_aux(&args[0], InferredTypeSet::STRING, inferred_types)?;
         crate::ast::infer_types_aux(&args[1], InferredTypeSet::I64, inferred_types)?;
-        Ok(InferredTypeSet::STRING)
+        Ok(return_type)
     }
 
     fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {

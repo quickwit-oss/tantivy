@@ -63,6 +63,33 @@ pub(super) fn infer_types<'a>(
     Ok(InferredTypeSet::BOOLEAN)
 }
 
+/// Returns `true` if `expr` is a string-returning function call (including an `IF` with a
+/// string-function branch), as opposed to a bare `Str` variable or string literal.
+pub(super) fn is_str_fn_expr(expr: &UntypedExpr) -> bool {
+    match expr {
+        UntypedExpr::FnCall {
+            function: Function::If,
+            args,
+        } => args.len() == 3 && (is_str_fn_expr(&args[1]) || is_str_fn_expr(&args[2])),
+        UntypedExpr::FnCall { .. } => true,
+        UntypedExpr::Literal(_) | UntypedExpr::Variable(_) => false,
+    }
+}
+
+/// Coerces a string-returning function operand to `F64` when compared against a numeric operand,
+/// so e.g. `(GT (REGEXP_EXTRACT msg ...) 20f64)` and `(EQ (REGEXP_EXTRACT msg ...) 30i64)` compare
+/// numerically. Bare `Str` variables and string literals are not coerced.
+pub(super) fn coerce_str_fn_against_number(lhs: TypedExpr, rhs: TypedExpr) -> Box<[TypedExpr]> {
+    let (lhs, rhs) = if lhs.is_str_fn() && rhs.return_type.is_numerical() {
+        (lhs.coerce(VarType::F64), rhs)
+    } else if rhs.is_str_fn() && lhs.return_type.is_numerical() {
+        (lhs, rhs.coerce(VarType::F64))
+    } else {
+        (lhs, rhs)
+    };
+    Box::new([lhs, rhs])
+}
+
 pub(super) fn lower(
     args: &[TypedExpr],
     comparison: OrderedComparison,

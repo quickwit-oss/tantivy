@@ -66,13 +66,7 @@ impl FnCall for RegexpExtractFnCall {
         target_type: InferredTypeSet,
         inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        if target_type.intersect(InferredTypeSet::STRING).is_none() {
-            return Err(TypeError::WrongFunctionReturnType {
-                function: Function::RegexpExtract,
-                expected: target_type,
-                got: InferredTypeSet::STRING,
-            });
-        }
+        let return_type = super::infer_str_return_type(Function::RegexpExtract, target_type)?;
         if !(2..=3).contains(&args.len()) {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::RegexpExtract,
@@ -85,7 +79,7 @@ impl FnCall for RegexpExtractFnCall {
         if let Some(capture_index) = args.get(2) {
             crate::ast::infer_types_aux(capture_index, InferredTypeSet::NUMERICAL, inferred_types)?;
         }
-        Ok(InferredTypeSet::STRING)
+        Ok(return_type)
     }
 
     fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {

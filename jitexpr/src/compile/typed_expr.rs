@@ -55,6 +55,12 @@ impl TypedExpr {
                 {
                     TypedExprAst::Literal(TypedLiteral::I64(value.get() as i64))
                 }
+                (TypedExprAst::Literal(TypedLiteral::String(value)), VarType::F64) => {
+                    match crate::compile::str_to_f64::parse_str_to_f64(&value) {
+                        Some(parsed) => TypedExprAst::Literal(TypedLiteral::F64(parsed)),
+                        None => TypedExprAst::Literal(TypedLiteral::None),
+                    }
+                }
                 (ast, target_type) => TypedExprAst::Coerce {
                     target_type,
                     expr: Box::new(TypedExpr { return_type, ast }),
@@ -82,12 +88,37 @@ impl TypedExpr {
         }
     }
 
+    /// Returns `true` if `self` is a string-returning function call (including an `IF` whose
+    /// selected branch can come from a string function), as opposed to a bare `Str` variable or
+    /// string literal.
+    pub(crate) fn is_str_fn(&self) -> bool {
+        if self.return_type != VarType::Str {
+            return false;
+        }
+        match &self.ast {
+            TypedExprAst::FnCall(FnCallEnum::If(if_call)) => {
+                if_call.args[1].is_str_fn() || if_call.args[2].is_str_fn()
+            }
+            TypedExprAst::FnCall(_) => true,
+            TypedExprAst::Literal(_) | TypedExprAst::Variable(_) | TypedExprAst::Coerce { .. } => {
+                false
+            }
+        }
+    }
+
+    pub(crate) fn is_numeric_or_str_fn(&self) -> bool {
+        self.return_type.is_numerical() || self.is_str_fn()
+    }
+
     /// Returns the numeric types this expression can represent without a runtime cast.
     ///
     /// Numeric literals report all numeric types that can represent their value losslessly (e.g.
-    /// `1i64` also fits `U64` and `F64`); variables and function calls report only their concrete
-    /// `return_type`.
+    /// `1i64` also fits `U64` and `F64`); string functions coerce to `F64`; variables and other
+    /// function calls report only their concrete `return_type`.
     pub(crate) fn compatible_numerical_types(&self) -> InferredTypeSet {
+        if self.is_str_fn() {
+            return InferredTypeSet::F64;
+        }
         match &self.ast {
             TypedExprAst::Literal(TypedLiteral::I64(value)) => InferredTypeSet {
                 i64: true,

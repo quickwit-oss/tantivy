@@ -405,6 +405,27 @@ pub(crate) enum FnCallEnum {
     Upper(UpperFnCall),
 }
 
+/// Returns the inferred return type for a string-producing function under `target_type`.
+///
+/// String functions return `STRING` when the parent accepts strings, or coerce to `F64` when the
+/// parent expects a numeric type (such as `ADD` or a numeric aggregation).
+pub(super) fn infer_str_return_type(
+    function: Function,
+    target_type: InferredTypeSet,
+) -> Result<InferredTypeSet, TypeError> {
+    if target_type.string {
+        Ok(InferredTypeSet::STRING)
+    } else if target_type.f64 {
+        Ok(InferredTypeSet::F64)
+    } else {
+        Err(TypeError::WrongFunctionReturnType {
+            function,
+            expected: target_type,
+            got: InferredTypeSet::STRING,
+        })
+    }
+}
+
 impl FnCallEnum {
     pub(crate) fn serialize(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
@@ -817,5 +838,29 @@ mod tests {
                 expected: VarType::Str,
             })
         ));
+    }
+
+    #[test]
+    fn test_str_fn_coerces_to_f64_for_numerical_target() {
+        let string_expr = crate::ast::deserialize(r#"(REGEXP_EXTRACT msg "(\\d+)" 1u64)"#).unwrap();
+        let vars =
+            crate::ast::infer_types_with_target(&string_expr, InferredTypeSet::NUMERICAL).unwrap();
+        assert_eq!(vars.get("msg"), Some(&InferredTypeSet::STRING));
+        // Not coerced for non-f64 targets.
+        assert!(
+            crate::ast::infer_types_with_target(&string_expr, InferredTypeSet::BOOLEAN).is_err()
+        );
+
+        // Bare variable is constrained to NUMERICAL, not STRING.
+        let variable_expr = UntypedExpr::variable("a");
+        let vars = crate::ast::infer_types_with_target(&variable_expr, InferredTypeSet::NUMERICAL)
+            .unwrap();
+        assert_eq!(vars.get("a"), Some(&InferredTypeSet::NUMERICAL));
+
+        // Mixed expression infers msg as STRING.
+        let mixed_expr =
+            crate::ast::deserialize(r#"(ADD (REGEXP_EXTRACT msg "(\\d+)" 1u64) 1i64)"#).unwrap();
+        let vars = crate::ast::infer_types(&mixed_expr).unwrap();
+        assert_eq!(vars.get("msg"), Some(&InferredTypeSet::STRING));
     }
 }

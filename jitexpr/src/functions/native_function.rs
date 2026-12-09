@@ -5,11 +5,12 @@ use super::{
     comparison, concat, eq, int_mod, lower, pow, regexp_extract, regexp_like, round, split_after,
     split_before, substring, substring_count, trim, upper,
 };
-use crate::compile::CompileError;
+use crate::compile::{CompileError, str_to_f64};
 
 /// References to native functions imported into the current Cranelift function.
 pub(crate) struct NativeFunctions {
     string_eq: FuncRef,
+    str_to_f64: FuncRef,
     string_lowercase: FuncRef,
     string_uppercase: FuncRef,
     string_trim: FuncRef,
@@ -33,6 +34,10 @@ pub(crate) struct NativeFunctions {
 impl NativeFunctions {
     pub(crate) fn string_eq(&self) -> FuncRef {
         self.string_eq
+    }
+
+    pub(crate) fn str_to_f64(&self) -> FuncRef {
+        self.str_to_f64
     }
 
     pub(crate) fn string_lowercase(&self) -> FuncRef {
@@ -109,6 +114,7 @@ impl NativeFunctions {
 /// Registers the process symbols that native calls may reference from generated code.
 pub(crate) fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     eq::register_jit_symbol(jit_builder);
+    str_to_f64::register_jit_symbol(jit_builder);
     comparison::register_jit_symbols(jit_builder);
     lower::register_jit_symbol(jit_builder);
     upper::register_jit_symbol(jit_builder);
@@ -135,6 +141,7 @@ pub(crate) fn declare_native_functions(
     let round = round::declare_native_functions(module, function)?;
     Ok(NativeFunctions {
         string_eq: eq::declare_native_function(module, function, pointer_type)?,
+        str_to_f64: str_to_f64::declare_native_function(module, function, pointer_type)?,
         string_lowercase: lower::declare_native_function(module, function, pointer_type)?,
         string_uppercase: upper::declare_native_function(module, function, pointer_type)?,
         string_trim: trim::declare_native_function(module, function, pointer_type)?,

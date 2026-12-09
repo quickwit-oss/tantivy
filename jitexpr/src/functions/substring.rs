@@ -63,13 +63,7 @@ impl FnCall for SubstringFnCall {
         target_type: InferredTypeSet,
         inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        if target_type.intersect(InferredTypeSet::STRING).is_none() {
-            return Err(TypeError::WrongFunctionReturnType {
-                function: Function::Substring,
-                expected: target_type,
-                got: InferredTypeSet::STRING,
-            });
-        }
+        let return_type = super::infer_str_return_type(Function::Substring, target_type)?;
         if args.len() != 3 {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::Substring,
@@ -80,7 +74,7 @@ impl FnCall for SubstringFnCall {
         crate::ast::infer_types_aux(&args[0], InferredTypeSet::STRING, inferred_types)?;
         crate::ast::infer_types_aux(&args[1], InferredTypeSet::I64, inferred_types)?;
         crate::ast::infer_types_aux(&args[2], InferredTypeSet::I64, inferred_types)?;
-        Ok(InferredTypeSet::STRING)
+        Ok(return_type)
     }
 
     fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {

@@ -57,7 +57,7 @@ impl FnCall for IntModFnCall {
     }
 
     fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
-        if args.iter().any(|arg| !arg.return_type.is_numerical()) {
+        if args.iter().any(|arg| !arg.is_numeric_or_str_fn()) {
             return Ok(TypedExpr::none());
         }
         let args = args

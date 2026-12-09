@@ -19,7 +19,7 @@ use crate::types::VarType;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct IfFnCall {
-    args: Box<[TypedExpr]>,
+    pub(crate) args: Box<[TypedExpr]>,
 }
 
 fn common_types(left: InferredTypeSet, right: InferredTypeSet) -> InferredTypeSet {
@@ -39,6 +39,31 @@ fn common_types(left: InferredTypeSet, right: InferredTypeSet) -> InferredTypeSe
         direct
     }
 }
+fn common_types_for_branches(
+    left_expr: &UntypedExpr,
+    left: InferredTypeSet,
+    right_expr: &UntypedExpr,
+    right: InferredTypeSet,
+    target: InferredTypeSet,
+) -> InferredTypeSet {
+    let common = common_types(left, right);
+    if !common.is_none() || !target.f64 {
+        return common;
+    }
+    // Bridge a string function with a numeric branch (e.g. IF(flag, REGEXP_EXTRACT(...), 0)).
+    let left_str_fn =
+        left == InferredTypeSet::STRING && super::comparison::is_str_fn_expr(left_expr);
+    let right_str_fn =
+        right == InferredTypeSet::STRING && super::comparison::is_str_fn_expr(right_expr);
+    if (left_str_fn && !right.intersect(InferredTypeSet::NUMERICAL).is_none())
+        || (right_str_fn && !left.intersect(InferredTypeSet::NUMERICAL).is_none())
+    {
+        InferredTypeSet::F64
+    } else {
+        InferredTypeSet::NONE
+    }
+}
+
 fn select_type(types: InferredTypeSet) -> VarType {
     if types.string {
         VarType::Str
@@ -69,12 +94,13 @@ impl FnCall for IfFnCall {
         crate::ast::infer_types_aux(&args[0], InferredTypeSet::BOOLEAN, inferred)?;
         let left = crate::ast::infer_types_aux(&args[1], target, inferred)?;
         let right = crate::ast::infer_types_aux(&args[2], target, inferred)?;
-        let result = common_types(left, right).intersect(target);
+        let combined = common_types_for_branches(&args[1], left, &args[2], right, target);
+        let result = combined.intersect(target);
         if result.is_none() {
             return Err(TypeError::WrongFunctionReturnType {
                 function: Function::If,
                 expected: target,
-                got: common_types(left, right),
+                got: combined,
             });
         }
         Ok(result)
@@ -88,8 +114,15 @@ impl FnCall for IfFnCall {
         if condition.return_type != VarType::Bool {
             return Ok(TypedExpr::none());
         }
-        let branch_types =
+        let mut branch_types =
             common_types(when_true.compatible_types(), when_false.compatible_types());
+        if branch_types.is_none()
+            && ((when_true.is_str_fn() && when_false.return_type.is_numerical())
+                || (when_false.is_str_fn() && when_true.return_type.is_numerical()))
+        {
+            // Bridge a string function with a numeric branch via Str -> F64 coercion.
+            branch_types = InferredTypeSet::F64;
+        }
         if branch_types.is_none() {
             return Ok(TypedExpr::none());
         }

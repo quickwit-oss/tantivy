@@ -62,9 +62,13 @@ impl FnCall for AbsFnCall {
 
     fn build_typed(mut args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
         let arg = args.pop().unwrap();
-        if !arg.return_type.is_numerical() {
+        let arg = if arg.is_str_fn() {
+            arg.coerce(VarType::F64)
+        } else if arg.return_type.is_numerical() {
+            arg
+        } else {
             return Ok(TypedExpr::none());
-        }
+        };
         let folded = match &arg.ast {
             TypedExprAst::Literal(TypedLiteral::I64(v)) => Some(TypedExpr::from_typed_literal(
                 TypedLiteral::I64(v.wrapping_abs()),

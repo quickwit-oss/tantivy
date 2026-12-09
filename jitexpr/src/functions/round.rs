@@ -134,9 +134,13 @@ impl FnCall for RoundFnCall {
                 }
             },
         };
-        if !arg.return_type.is_numerical() {
+        let arg = if arg.is_str_fn() {
+            arg.coerce(VarType::F64)
+        } else if arg.return_type.is_numerical() {
+            arg
+        } else {
             return Ok(TypedExpr::none());
-        }
+        };
         let return_type = return_type_for_precision(precision);
         Ok(TypedExpr {
             return_type,

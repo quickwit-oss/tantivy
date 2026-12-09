@@ -34,10 +34,13 @@ impl FnCall for GtEqFnCall {
     }
 
     fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let lhs = iter.next().unwrap();
+        let rhs = iter.next().unwrap();
         Ok(TypedExpr {
             return_type: VarType::Bool,
             ast: TypedExprAst::from_fn_call(GtEqFnCall {
-                args: args.into_boxed_slice(),
+                args: comparison::coerce_str_fn_against_number(lhs, rhs),
             }),
         })
     }

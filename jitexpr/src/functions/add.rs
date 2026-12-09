@@ -120,11 +120,11 @@ impl FnCall for AddFnCall {
     }
 }
 
-/// Checks that every argument is numeric, selects one common numeric `VarType` (preferring `I64`,
-/// then `U64`, then `F64`), and coerces each argument to that type. Returns `None` if any argument
-/// is absent or non-numeric.
+/// Checks that every argument is numeric (or a string function coercible to `F64`), selects one
+/// common numeric `VarType` (preferring `I64`, then `U64`, then `F64`), and coerces each argument
+/// to that type. Returns `None` if any argument is absent or non-numeric.
 pub(super) fn coerce_numerical_args(args: Vec<TypedExpr>) -> Option<(VarType, Vec<TypedExpr>)> {
-    if args.iter().any(|arg| !arg.return_type.is_numerical()) {
+    if args.iter().any(|arg| !arg.is_numeric_or_str_fn()) {
         return None;
     }
     let mut return_types = InferredTypeSet::NUMERICAL;
