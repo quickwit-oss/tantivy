@@ -137,16 +137,20 @@ impl FnCall for IfFnCall {
         } else {
             target
         };
-        let left = crate::ast::infer_type_with_variable_types(
-            &args[1],
+        // A nested `IF` whose column has a mismatched type on this segment can fail branch
+        // inference under a broad target (e.g. `ALL`); treat it as absent (`NONE`) on this
+        // segment, matching top-level `IF` degradation below.
+        let infer_branch = |branch: &UntypedExpr| match crate::ast::infer_type_with_variable_types(
+            branch,
             branch_target,
             context.variable_types(),
-        )?;
-        let right = crate::ast::infer_type_with_variable_types(
-            &args[2],
-            branch_target,
-            context.variable_types(),
-        )?;
+        ) {
+            Ok(types) => Ok(types),
+            Err(TypeError::WrongFunctionReturnType { .. }) => Ok(InferredTypeSet::NONE),
+            Err(err) => Err(err),
+        };
+        let left = infer_branch(&args[1])?;
+        let right = infer_branch(&args[2])?;
         let combined = common_types_for_branches(&args[1], left, &args[2], right, target);
         let return_types = if !combined.intersect(target).is_none() {
             combined.intersect(target)
@@ -286,5 +290,13 @@ mod tests {
             },
             None
         );
+    }
+
+    #[test]
+    fn test_nested_if_with_mismatched_column_degrades_to_none() {
+        let expression = deserialize(r#"(IF false (IF flag s0 "abc") "")"#).unwrap();
+        let variable_types = HashMap::from([("s0", VarType::I64)]);
+        let mut compiled = compile(&expression, &variable_types).unwrap().context();
+        assert_eq!(unsafe { compiled.call(&[]).as_str() }, Some(""));
     }
 }
