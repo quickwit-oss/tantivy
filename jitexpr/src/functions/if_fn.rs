@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 
-use cranelift::codegen::ir::Value as CraneliftValue;
 use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{InstBuilder, types};
 
@@ -24,8 +23,11 @@ pub(crate) struct IfFnCall {
     args: Box<[TypedExpr]>,
 }
 
+/// Returns the types both branches can be converted to.
+///
+/// An absent branch (missing column) takes the other branch's types. Numerical branches without a
+/// common type meet at `F64`.
 fn common_types(left: InferredTypeSet, right: InferredTypeSet) -> InferredTypeSet {
-    // An absent branch (missing column) takes the other branch's type.
     if left.is_none() {
         return right;
     }
@@ -42,6 +44,7 @@ fn common_types(left: InferredTypeSet, right: InferredTypeSet) -> InferredTypeSe
         direct
     }
 }
+
 fn common_types_for_branches(
     left_expr: &UntypedExpr,
     left: InferredTypeSet,
@@ -54,10 +57,13 @@ fn common_types_for_branches(
         return common;
     }
     // Bridge a string function with a numeric branch (e.g. IF(flag, REGEXP_EXTRACT(...), 0)).
+    // This checks `target.f64` even when `target.string` is also set: root compilation uses
+    // `InferredTypeSet::ALL` (no `compile_with_target`), so `IF` must bridge string-function +
+    // numeric branches under `ALL` for `stats` and predicates like `GT`.
     let left_str_fn =
-        left == InferredTypeSet::STRING && super::comparison::is_str_fn_expr(left_expr);
+        left == InferredTypeSet::STRING && super::comparison::is_function_result(left_expr);
     let right_str_fn =
-        right == InferredTypeSet::STRING && super::comparison::is_str_fn_expr(right_expr);
+        right == InferredTypeSet::STRING && super::comparison::is_function_result(right_expr);
     if (left_str_fn && !right.intersect(InferredTypeSet::NUMERICAL).is_none())
         || (right_str_fn && !left.intersect(InferredTypeSet::NUMERICAL).is_none())
     {
@@ -97,7 +103,7 @@ impl FnCall for IfFnCall {
         crate::ast::infer_types_aux(&args[0], InferredTypeSet::BOOLEAN, inferred)?;
         let left = crate::ast::infer_types_aux(&args[1], target, inferred)?;
         let right = crate::ast::infer_types_aux(&args[2], target, inferred)?;
-        // Both branches missing on this segment: propagate NONE instead of a type error.
+        // Both branches absent on this segment: propagate NONE instead of a type error.
         if left.is_none() && right.is_none() {
             return Ok(InferredTypeSet::NONE);
         }
@@ -124,42 +130,44 @@ impl FnCall for IfFnCall {
         if condition.return_type != VarType::Bool {
             return Ok(TypedExpr::none());
         }
-        // Allow integer branches (e.g. CEIL) to infer under F64 target; apply_types widens them.
-        let branch_infer_target = if target.f64 {
-            InferredTypeSet {
-                i64: true,
-                u64: true,
-                ..target
-            }
+        // When `target` accepts `f64`, allow any numerical branch (`i64`/`u64` columns or `CEIL`)
+        // to infer and widen to `f64` instead of being dropped.
+        let branch_target = if target.f64 {
+            target.union(InferredTypeSet::NUMERICAL)
         } else {
             target
         };
         let left = crate::ast::infer_type_with_variable_types(
             &args[1],
-            branch_infer_target,
+            branch_target,
             context.variable_types(),
         )?;
         let right = crate::ast::infer_type_with_variable_types(
             &args[2],
-            branch_infer_target,
+            branch_target,
             context.variable_types(),
         )?;
-        let branch_types = common_types_for_branches(&args[1], left, &args[2], right, target);
-        let branch_types = if !branch_types.intersect(target).is_none() {
-            branch_types.intersect(target)
-        } else if target.f64 && !branch_types.intersect(InferredTypeSet::NUMERICAL).is_none() {
+        let combined = common_types_for_branches(&args[1], left, &args[2], right, target);
+        let return_types = if !combined.intersect(target).is_none() {
+            combined.intersect(target)
+        } else if target.f64 && !combined.intersect(InferredTypeSet::NUMERICAL).is_none() {
             InferredTypeSet::F64
         } else {
             InferredTypeSet::NONE
         };
-        // Incompatible or all-missing branches degrade to absent on this segment.
-        if branch_types.is_none() {
+        // Incompatible or absent branches make IF absent on this segment.
+        if return_types.is_none() {
             return Ok(TypedExpr::none());
         }
-        let return_type = select_type(branch_types);
+        let return_type = select_type(return_types);
         let branch_target = InferredTypeSet::singleton(return_type);
-        let when_true = context.apply_types(&args[1], branch_target)?;
-        let when_false = context.apply_types(&args[2], branch_target)?;
+        // `coerce` gives absent branches the type of the other branch.
+        let when_true = context
+            .apply_types(&args[1], branch_target)?
+            .coerce(return_type);
+        let when_false = context
+            .apply_types(&args[2], branch_target)?
+            .coerce(return_type);
         Ok(TypedExpr {
             return_type,
             ast: TypedExprAst::from_fn_call(IfFnCall {
@@ -184,18 +192,14 @@ impl FnCall for IfFnCall {
         let condition = context.compile_expr(&self.args[0], builder)?;
         let when_true = context.compile_expr(&self.args[1], builder)?;
         let when_false = context.compile_expr(&self.args[2], builder)?;
-        // Match branch Cranelift types when one branch is absent (`None` lowers to I64).
-        let true_value = branch_value(&self.args[1], when_true, return_type, builder);
-        let false_value = branch_value(&self.args[2], when_false, return_type, builder);
         let value = builder
             .ins()
-            .select(condition.value, true_value, false_value);
+            .select(condition.value, when_true.value, when_false.value);
         let branch_present =
             builder
                 .ins()
                 .select(condition.value, when_true.is_present, when_false.is_present);
         let is_present = builder.ins().band(condition.is_present, branch_present);
-        // Check return_type (not args[1]) in case the true branch is absent.
         let string_len = if return_type == VarType::Str {
             builder
                 .ins()
@@ -211,22 +215,6 @@ impl FnCall for IfFnCall {
     }
 }
 
-/// Replaces an absent (`None` -> `I64`) branch value with a typed zero matching `return_type`.
-fn branch_value(
-    branch: &TypedExpr,
-    lowered: LoweredValue,
-    return_type: VarType,
-    builder: &mut FunctionBuilder<'_>,
-) -> CraneliftValue {
-    if branch.return_type != VarType::None {
-        return lowered.value;
-    }
-    match return_type {
-        VarType::Bool => builder.ins().iconst(types::I8, 0),
-        VarType::F64 => builder.ins().f64const(0.0),
-        VarType::I64 | VarType::U64 | VarType::Str | VarType::None => lowered.value,
-    }
-}
 impl From<IfFnCall> for FnCallEnum {
     fn from(call: IfFnCall) -> Self {
         FnCallEnum::If(call)

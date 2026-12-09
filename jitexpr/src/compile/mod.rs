@@ -820,6 +820,43 @@ mod tests {
     }
 
     #[test]
+    fn test_if_u64_branch_widened_with_str_fn_in_numeric_op() {
+        // A `u64` column in an `IF` branch paired with a string function inside a numeric op is
+        // widened to `F64`, not dropped.
+        let mut arena = StringArena::new();
+        let if_u64_types = HashMap::from([
+            ("msg", VarType::Str),
+            ("flag", VarType::Bool),
+            ("count", VarType::U64),
+        ]);
+        let if_u64_expr = crate::ast::deserialize(
+            r#"(MIN (IF flag (REGEXP_EXTRACT msg "v=(\\S+)" 1u64) count))"#,
+        )
+        .unwrap();
+        let if_u64 = compile(&if_u64_expr, &if_u64_types).unwrap();
+        assert_eq!(if_u64.result_type(), VarType::F64);
+        let args = |flag: bool| -> Vec<VariableValue<'static>> {
+            if_u64
+                .inputs()
+                .iter()
+                .map(|input| match input.variable_name.as_ref() {
+                    "flag" => VariableValue::some(flag),
+                    "msg" => VariableValue::some("v=2.5"),
+                    _ => VariableValue::some(7u64),
+                })
+                .collect()
+        };
+        assert_eq!(
+            unsafe { if_u64.call(&args(true), &mut arena).as_f64() },
+            Some(2.5)
+        );
+        assert_eq!(
+            unsafe { if_u64.call(&args(false), &mut arena).as_f64() },
+            Some(7.0)
+        );
+    }
+
+    #[test]
     fn test_compiled_fn_is_send_and_sync() {
         fn assert_send_and_sync<T: Send + Sync>() {}
 

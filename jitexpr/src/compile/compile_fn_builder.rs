@@ -180,10 +180,12 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                     };
                     if target_type_set.contains(variable_type) {
                         Ok(typed_expr)
-                    } else if let Some(target_type) = preferred_numerical_type(target_type_set)
-                        && variable_type.is_numerical()
+                    } else if matches!(variable_type, VarType::I64 | VarType::U64)
+                        && target_type_set.f64
                     {
-                        Ok(typed_expr.coerce(target_type))
+                        // Match `coerce_fn_result`: only widen integers to `f64`, never narrow
+                        // `f64` or reinterpret `i64 <-> u64`.
+                        Ok(typed_expr.coerce(VarType::F64))
                     } else {
                         // Incompatible column types degrade to None, like missing columns.
                         Ok(TypedExpr::none())
@@ -192,15 +194,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
             }
             UntypedExpr::FnCall { function, args } => {
                 let typed_expr = function.call_with_types(args, target_type_set, self)?;
-                // Coerce fixed-int calls (e.g. CEIL -> I64) to match target_type_set (e.g. F64).
-                if !target_type_set.contains(typed_expr.return_type)
-                    && typed_expr.return_type.is_numerical()
-                    && let Some(target_type) = preferred_numerical_type(target_type_set)
-                {
-                    Ok(typed_expr.coerce(target_type))
-                } else {
-                    Ok(typed_expr)
-                }
+                Ok(coerce_fn_result(typed_expr, target_type_set))
             }
         }
     }
@@ -317,16 +311,27 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
     }
 }
 
-fn preferred_numerical_type(inferred_types: InferredTypeSet) -> Option<VarType> {
-    if inferred_types.i64 {
-        Some(VarType::I64)
-    } else if inferred_types.u64 {
-        Some(VarType::U64)
-    } else if inferred_types.f64 {
-        Some(VarType::F64)
-    } else {
-        None
+/// Coerces the result of a function call to `f64` when `target_type_set` does not accept its
+/// natural return type but does accept `f64`:
+/// - `Str -> F64` when the target rejects strings and accepts `f64`, e.g. `(ADD (REGEXP_EXTRACT msg
+///   ...) 1i64)`;
+/// - `I64 | U64 -> F64` when the target rejects that integer type and accepts `f64`, e.g. `CEIL`
+///   inside `(DIVIDE (CEIL x) 2.5f64)`.
+///
+/// Comparisons coerce string functions separately in `comparison::coerce_str_fn_against_number`.
+/// Narrowing `f64 -> int` and reinterpreting `i64 <-> u64` are deliberately omitted: every
+/// integer-only parameter (`LEFT` length, `ROUND` precision, `REGEXP_EXTRACT` group) must be a
+/// literal, and polymorphic ops (`ADD`, `MIN`, `IF`, ...) select a common type compatible with all
+/// operands (falling back to `f64`).
+fn coerce_fn_result(typed_expr: TypedExpr, target_type_set: InferredTypeSet) -> TypedExpr {
+    let return_type = typed_expr.return_type;
+    if target_type_set.contains(return_type) {
+        return typed_expr;
     }
+    if matches!(return_type, VarType::Str | VarType::I64 | VarType::U64) && target_type_set.f64 {
+        return typed_expr.coerce(VarType::F64);
+    }
+    typed_expr
 }
 
 impl LoweredFunction {
