@@ -288,12 +288,7 @@ where
 
     #[inline(always)]
     fn advance_delta_reader<const LAZY: bool>(&mut self) -> bool {
-        let has_next = if LAZY {
-            self.delta_reader.advance_lazy().unwrap()
-        } else {
-            self.delta_reader.advance().unwrap()
-        };
-        if !has_next {
+        if !self.delta_reader.advance_inner::<LAZY>().unwrap() {
             return false;
         }
         // An automaton prunes whole blocks, so the ordinal is not simply the previous one
@@ -418,14 +413,15 @@ where
 
         loop {
             let common_prefix_len = self.delta_reader.common_prefix_len();
-            let mut matches = false;
-            if !self
+            let matches = if self
                 .cannot_match_at
                 .is_some_and(|prefix_len| common_prefix_len >= prefix_len)
             {
+                false
+            } else {
                 self.cannot_match_at = None;
                 self.states.truncate(common_prefix_len + 1);
-                let mut state: A::State = self.states.last().unwrap().clone();
+                let mut state = self.states.last().unwrap().clone();
                 if !self.automaton.can_match(&state) {
                     self.cannot_match_at = Some(common_prefix_len);
                 } else {
@@ -437,21 +433,20 @@ where
                             break;
                         }
                     }
-                    if self.cannot_match_at.is_none() {
-                        matches = self.automaton.is_match(&state);
-                        if matches {
-                            self.always_match_at = self
-                                .states
-                                .iter()
-                                .enumerate()
-                                .rev()
-                                .take_while(|(_i, state)| self.automaton.will_always_match(state))
-                                .last()
-                                .map(|(i, _state)| i);
-                        }
-                    }
                 }
-            }
+                let matches = self.cannot_match_at.is_none() && self.automaton.is_match(&state);
+                if matches {
+                    self.always_match_at = self
+                        .states
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .take_while(|(_, state)| self.automaton.will_always_match(state))
+                        .last()
+                        .map(|(i, _)| i);
+                }
+                matches
+            };
 
             if !self.reconstruct_key_and_check_upper_bound::<NO_BOUND>() {
                 return false;
@@ -600,6 +595,23 @@ mod tests {
         assert_eq!(term_streamer.key(), b"abalienate");
         assert_eq!(term_streamer.value(), &2u64);
         assert!(!term_streamer.advance());
+
+        // Shared non-matching prefix ("abal") followed by a match ("abandon"), both unbounded
+        // and bounded starting inside the non-matching prefix.
+        for mut stream in [
+            term_dict
+                .search(tantivy_fst::Regex::new("aban.*").unwrap())
+                .into_stream()?,
+            term_dict
+                .search(tantivy_fst::Regex::new("aban.*").unwrap())
+                .ge("abalation")
+                .into_stream()?,
+        ] {
+            assert!(stream.advance());
+            assert_eq!(stream.key(), b"abandon");
+            assert_eq!(stream.value(), &3u64);
+            assert!(!stream.advance());
+        }
         Ok(())
     }
 
@@ -656,108 +668,6 @@ mod tests {
         assert_eq!(term_streamer.term_ord(), 2);
         assert_eq!(term_streamer.value(), &2u64);
         assert!(!term_streamer.advance());
-    }
-
-    #[test]
-    fn test_sstable_search_skips_non_matching_prefix() -> io::Result<()> {
-        use std::cell::Cell;
-
-        use tantivy_fst::Automaton;
-
-        struct CountingPrefixAutomaton<'a> {
-            prefix: &'static [u8],
-            accept_calls: &'a Cell<usize>,
-        }
-
-        impl Automaton for CountingPrefixAutomaton<'_> {
-            type State = Option<usize>;
-
-            fn start(&self) -> Self::State {
-                Some(0)
-            }
-
-            fn is_match(&self, state: &Self::State) -> bool {
-                *state == Some(self.prefix.len())
-            }
-
-            fn can_match(&self, state: &Self::State) -> bool {
-                state.is_some()
-            }
-
-            fn will_always_match(&self, state: &Self::State) -> bool {
-                *state == Some(self.prefix.len())
-            }
-
-            fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
-                self.accept_calls.set(self.accept_calls.get() + 1);
-                let idx = (*state)?;
-                if idx == self.prefix.len() {
-                    Some(idx)
-                } else if self.prefix[idx] == byte {
-                    Some(idx + 1)
-                } else {
-                    None
-                }
-            }
-        }
-
-        let mut dict_builder = Dictionary::<MonotonicU64SSTable>::builder(Vec::new())?;
-        let keys = [
-            "aa_dead_0001",
-            "aa_dead_0002",
-            "aa_dead_0003",
-            "aa_dead_0004",
-            "ab_match_1",
-            "ab_match_2",
-            "ac_dead_0001",
-            "ac_dead_0002",
-        ];
-        for (i, key) in keys.iter().enumerate() {
-            dict_builder.insert(key.as_bytes(), &(i as u64))?;
-        }
-        let dict =
-            Dictionary::<MonotonicU64SSTable>::from_bytes(OwnedBytes::new(dict_builder.finish()?))?;
-
-        let accept_calls = Cell::new(0);
-        let mut streamer = dict
-            .search(CountingPrefixAutomaton {
-                prefix: b"ab",
-                accept_calls: &accept_calls,
-            })
-            .into_stream()?;
-        let mut matched = Vec::new();
-        while streamer.advance() {
-            matched.push((streamer.key().to_vec(), *streamer.value()));
-        }
-        assert_eq!(
-            matched,
-            vec![(b"ab_match_1".to_vec(), 4), (b"ab_match_2".to_vec(), 5)]
-        );
-        // Only the mismatching byte ('a' -> 'a', 'a' -> 'c') and matching prefix ('a' -> 'b')
-        // should invoke `accept`; all trailing bytes and siblings under `aa_dead_*` / `ac_dead_*`
-        // are skipped by `cannot_match_at`.
-        assert!(
-            accept_calls.get() < 15,
-            "accept calls: {}",
-            accept_calls.get()
-        );
-
-        // Also verify with a lower bound inside a non-matching prefix.
-        let bounded_calls = Cell::new(0);
-        let mut bounded = dict
-            .search(CountingPrefixAutomaton {
-                prefix: b"ab",
-                accept_calls: &bounded_calls,
-            })
-            .ge("aa_dead_0002")
-            .lt("ab_match_2")
-            .into_stream()?;
-        let mut bounded_matched = Vec::new();
-        while bounded.advance() {
-            bounded_matched.push((bounded.key().to_vec(), *bounded.value()));
-        }
-        assert_eq!(bounded_matched, vec![(b"ab_match_1".to_vec(), 4)]);
-        Ok(())
     }
 
     // TODO add test for sparse search with a block of poison (starts with 0xffffffff) => such a

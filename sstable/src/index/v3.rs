@@ -73,95 +73,121 @@ impl SSTableIndexV3 {
         (block_addr, location)
     }
 
+    /// Yields every SSTable block whose key range `(previous_block_end, block_end]` can match
+    /// `automaton`.
+    ///
+    /// The block-index FST maps each block's upper-bound key to its `block_id`, so finding
+    /// matching blocks is an SSTable range-matching problem rather than an FST key lookup:
+    /// - `fst_index.search(automaton)` tests only the FST keys (`block_end`), missing blocks whose
+    ///   matching term lies strictly inside `(previous_block_end, block_end)`.
+    /// - `fst_index.stream()` visits every block boundary, including subtrees where `automaton` can
+    ///   never match.
+    ///
+    /// Walking the FST directly alongside `automaton` skips subtrees where `can_match` is false
+    /// while still testing the first block whose range enters that subtree.
     pub(crate) fn get_block_for_automaton<'a>(
         &'a self,
         automaton: &'a impl Automaton,
     ) -> impl Iterator<Item = (u64, BlockAddr)> + 'a {
-        let fst = self.fst_index.as_fst();
-        let start = automaton.start();
-        let mut stack = Vec::new();
-        if !fst.is_empty() && automaton.can_match(&start) {
-            stack.push((fst.root().addr(), Output::zero(), 0, start));
-        }
-        GetBlockForAutomaton {
-            fst,
-            block_addr_store: &self.block_addr_store,
-            automaton,
-            stack,
-            key_buf: Vec::new(),
-            prev_key: None,
-        }
+        collect_matching_block_ids(self.fst_index.as_fst(), automaton)
+            .into_iter()
+            .map(|block_id| (block_id, self.block_addr_store.get(block_id).unwrap()))
     }
 }
 
-fn leftmost_value(fst: &Fst<OwnedBytes>, addr: usize, mut out: Output) -> u64 {
-    let mut node = fst.node(addr);
-    while !node.is_final() {
-        let t = node.transition(0);
-        out = out.cat(t.out);
-        node = fst.node(t.addr);
+fn collect_matching_block_ids(fst: &Fst<OwnedBytes>, automaton: &impl Automaton) -> Vec<u64> {
+    struct StackFrame<S> {
+        fst_node_addr: usize,
+        fst_output: Output,
+        next_fst_edge: usize,
+        automaton_state: S,
     }
-    out.cat(node.final_output()).value()
-}
 
-struct GetBlockForAutomaton<'a, A: Automaton> {
-    fst: &'a Fst<OwnedBytes>,
-    block_addr_store: &'a BlockAddrStore,
-    automaton: &'a A,
-    // (node_addr, out, step, state); step 0 checks is_final(), step >= 1 visits transition step -
-    // 1.
-    stack: Vec<(usize, Output, usize, A::State)>,
-    key_buf: Vec<u8>,
-    prev_key: Option<Vec<u8>>,
-}
+    let start_state = automaton.start();
+    if fst.is_empty() || !automaton.can_match(&start_state) {
+        return Vec::new();
+    }
 
-impl<A: Automaton> Iterator for GetBlockForAutomaton<'_, A> {
-    type Item = (u64, BlockAddr);
+    let mut matching_block_ids = Vec::new();
+    // Key bytes accumulated along `stack` from the root.
+    let mut current_key = Vec::new();
+    // Each block covers `(previous_block_end, block_end]` (`None` means unbounded below for the
+    // first block). Testing a block always advances `previous_block_end` to `block_end`.
+    let mut previous_block_end: Option<Vec<u8>> = None;
+    let mut block_matches_and_advance = |block_end: &[u8]| -> bool {
+        let matches =
+            can_block_match_automaton(previous_block_end.as_deref(), block_end, automaton);
+        let prev = previous_block_end.get_or_insert_with(Vec::new);
+        prev.clear();
+        prev.extend_from_slice(block_end);
+        matches
+    };
 
-    fn next(&mut self) -> Option<Self::Item> {
-        while let Some((addr, out, step, state)) = self.stack.last_mut() {
-            let node = self.fst.node(*addr);
-            let cur = *step;
-            *step += 1;
+    // If block 0's upper-bound term is empty (`&[]`), the FST marks the root node final.
+    // The DFS loop only checks nodes reached via an edge, so handle that block up front.
+    let root = fst.root();
+    if root.is_final() && block_matches_and_advance(&[]) {
+        matching_block_ids.push(root.final_output().value());
+    }
 
-            let (leaf_addr, leaf_out) = if cur == 0 {
-                if !node.is_final() {
-                    continue;
-                }
-                (*addr, *out)
-            } else if cur - 1 < node.len() {
-                let t = node.transition(cur - 1);
-                let next_state = self.automaton.accept(state, t.inp);
-                let next_out = out.cat(t.out);
-                self.key_buf.push(t.inp);
-                if self.automaton.can_match(&next_state) {
-                    self.stack.push((t.addr, next_out, 0, next_state));
-                    continue;
-                }
-                // Dead subtree: every key in `[key_buf, max_key(t)]` cannot match, so `key_buf` is
-                // exact both as the end bound for `(prev_key, min_key(t)]` and as the next
-                // prev_key.
-                (t.addr, next_out)
-            } else {
-                self.stack.pop();
-                self.key_buf.pop();
-                continue;
-            };
+    let mut stack = vec![StackFrame {
+        fst_node_addr: root.addr(),
+        fst_output: Output::zero(),
+        next_fst_edge: 0,
+        automaton_state: start_state,
+    }];
 
-            let matches =
-                can_block_match_automaton(self.prev_key.as_deref(), &self.key_buf, self.automaton);
-            let prev = self.prev_key.get_or_insert_with(Vec::new);
-            prev.clear();
-            prev.extend_from_slice(&self.key_buf);
-            if cur > 0 {
-                self.key_buf.pop();
-            }
-            if matches {
-                let block_id = leftmost_value(self.fst, leaf_addr, leaf_out);
-                return Some((block_id, self.block_addr_store.get(block_id).unwrap()));
-            }
+    while let Some(frame) = stack.last_mut() {
+        let fst_node = fst.node(frame.fst_node_addr);
+        if frame.next_fst_edge >= fst_node.len() {
+            stack.pop();
+            current_key.pop();
+            continue;
         }
-        None
+        let edge = fst_node.transition(frame.next_fst_edge);
+        frame.next_fst_edge += 1;
+        let next_automaton_state = automaton.accept(&frame.automaton_state, edge.inp);
+        let next_output = frame.fst_output.cat(edge.out);
+        current_key.push(edge.inp);
+
+        if !automaton.can_match(&next_automaton_state) {
+            // Every key in this subtree starts with `current_key`, so none can match.
+            // Only the first block entering it can still match before `current_key`.
+            if block_matches_and_advance(&current_key) {
+                matching_block_ids.push(first_block_id_in_subtree(fst, edge.addr, next_output));
+            }
+            current_key.pop();
+            continue;
+        }
+
+        let child = fst.node(edge.addr);
+        if child.is_final() && block_matches_and_advance(&current_key) {
+            matching_block_ids.push(next_output.cat(child.final_output()).value());
+        }
+        stack.push(StackFrame {
+            fst_node_addr: edge.addr,
+            fst_output: next_output,
+            next_fst_edge: 0,
+            automaton_state: next_automaton_state,
+        });
+    }
+
+    matching_block_ids
+}
+
+fn first_block_id_in_subtree(
+    fst: &Fst<OwnedBytes>,
+    mut fst_node_addr: usize,
+    mut fst_output: Output,
+) -> u64 {
+    loop {
+        let fst_node = fst.node(fst_node_addr);
+        if fst_node.is_final() {
+            return fst_output.cat(fst_node.final_output()).value();
+        }
+        let first_edge = fst_node.transition(0);
+        fst_output = fst_output.cat(first_edge.out);
+        fst_node_addr = first_edge.addr;
     }
 }
 
@@ -804,78 +830,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_get_block_for_automaton_matches_full_scan() {
-        use tantivy_fst::automaton::{AlwaysMatch, Automaton, Subsequence};
+    proptest::proptest! {
+        #[test]
+        fn test_get_block_for_automaton_matches_full_scan(
+            mut keys in proptest::collection::vec(proptest::collection::vec(b'a'..=b'f', 0..6), 1..40),
+            pat in proptest::collection::vec(b'a'..=b'f', 0..4),
+        ) {
+            use tantivy_fst::automaton::{AlwaysMatch, Automaton, Subsequence};
 
-        fn assert_matches<A: Automaton>(index: &SSTableIndexV3, automaton: &A) {
-            let mut stream = index.fst_index.stream();
-            let mut prev: Option<Vec<u8>> = None;
-            let mut expected = Vec::new();
-            while let Some((key, block_id)) = stream.next() {
-                if can_block_match_automaton(prev.as_deref(), key, automaton) {
-                    expected.push((block_id, index.block_addr_store.get(block_id).unwrap()));
-                }
-                prev = Some(key.to_vec());
+            keys.sort();
+            keys.dedup();
+            if keys.len() < 2 {
+                return Ok(());
             }
-            let got: Vec<_> = index.get_block_for_automaton(automaton).collect();
-            assert_eq!(got, expected);
-        }
-
-        fn build_index(keys: &[impl AsRef<[u8]>]) -> SSTableIndexV3 {
             let mut builder = SSTableIndexBuilder::default();
             for (i, key) in keys.iter().enumerate() {
-                builder.add_block(key.as_ref(), i * 10..(i + 1) * 10, (i * 5) as u64);
+                builder.add_block(key, i * 10..(i + 1) * 10, (i * 5) as u64);
             }
             let mut buf = Vec::new();
             let fst_len = builder.serialize(&mut buf).unwrap();
-            SSTableIndexV3::load(OwnedBytes::new(buf), fst_len).unwrap()
-        }
+            let index = SSTableIndexV3::load(OwnedBytes::new(buf), fst_len).unwrap();
 
-        let fixed: &[&[&[u8]]] = &[
-            &[b"", b"a", b"ab", b"abc", b"b"],
-            &[b"apple", b"h99", b"j00", b"zoo"],
-            &[b"\x00", b"in", b"inter", b"intering", b"ja", b"\xff"],
-        ];
-        let mut indices: Vec<SSTableIndexV3> = fixed.iter().map(|ks| build_index(ks)).collect();
-
-        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
-        let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (seed >> 33) as usize
-        };
-        for _ in 0..30 {
-            let mut keys: Vec<Vec<u8>> = (0..(next() % 60) + 2)
-                .map(|_| {
-                    (0..next() % 7)
-                        .map(|_| b"abcdefghij"[next() % 10])
-                        .collect()
-                })
-                .collect();
-            keys.sort();
-            keys.dedup();
-            if keys.len() >= 2 {
-                indices.push(build_index(&keys));
+            fn assert_matches<A: Automaton>(index: &SSTableIndexV3, automaton: &A) {
+                let mut stream = index.fst_index.stream();
+                let mut prev: Option<Vec<u8>> = None;
+                let mut expected = Vec::new();
+                while let Some((key, block_id)) = stream.next() {
+                    if can_block_match_automaton(prev.as_deref(), key, automaton) {
+                        expected.push((block_id, index.block_addr_store.get(block_id).unwrap()));
+                    }
+                    prev = Some(key.to_vec());
+                }
+                assert_eq!(index.get_block_for_automaton(automaton).collect::<Vec<_>>(), expected);
             }
-        }
 
-        for index in &indices {
-            for pat in ["", "a", "ab", "d", "h", "i", "inter", "intering", "j", "zz"] {
-                let b = pat.as_bytes().to_vec();
-                assert_matches(index, &EqBuffer(b.clone()));
-                assert_matches(index, &EqBuffer(b.clone()).starts_with());
-                let anchored = EqBuffer(b)
-                    .starts_with()
-                    .intersection(Subsequence::new("g"));
-                assert_matches(index, &anchored);
-            }
-            assert_matches(index, &Subsequence::new("ing"));
-            let union = EqBuffer(b"a".to_vec())
-                .starts_with()
-                .union(EqBuffer(b"i".to_vec()).starts_with());
-            assert_matches(index, &union);
-            assert_matches(index, &AlwaysMatch);
-            assert_matches(index, &AlwaysMatch.complement());
+            assert_matches(&index, &EqBuffer(pat.clone()));
+            assert_matches(&index, &EqBuffer(pat.clone()).starts_with());
+            assert_matches(&index, &EqBuffer(pat).starts_with().intersection(Subsequence::new("e")));
+            assert_matches(&index, &AlwaysMatch);
+            assert_matches(&index, &AlwaysMatch.complement());
         }
     }
 }

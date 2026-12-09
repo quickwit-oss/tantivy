@@ -206,8 +206,6 @@ pub struct DeltaReader<TValueReader> {
     value_reader: TValueReader,
     block_reader: BlockReader,
     idx: usize,
-    /// When non-zero, the first `unloaded_values_len` bytes of the current block contain
-    /// serialized values that have been skipped and not yet loaded into `value_reader`.
     unloaded_values_len: usize,
 }
 
@@ -292,29 +290,22 @@ where TValueReader: value::ValueReader
         self.advance_inner::<false>()
     }
 
-    /// Advances to the next key, skipping value decoding until [`Self::ensure_values_loaded`] or
-    /// [`Self::value_owned`] is called (when supported by `TValueReader::skip`).
-    pub(crate) fn advance_lazy(&mut self) -> io::Result<bool> {
-        self.advance_inner::<true>()
-    }
-
     #[inline(always)]
-    fn advance_inner<const LAZY: bool>(&mut self) -> io::Result<bool> {
+    pub(crate) fn advance_inner<const LAZY: bool>(&mut self) -> io::Result<bool> {
         if self.block_reader.buffer().is_empty() {
             if !self.block_reader.read_block()? {
                 return Ok(false);
             }
             let buf = self.block_reader.buffer();
-            let skipped = if LAZY {
+            let (consumed_len, unloaded_len) = match if LAZY {
                 self.value_reader.skip(buf)?
             } else {
                 None
+            } {
+                Some(len) => (len, len),
+                None => (self.value_reader.load(buf)?, 0),
             };
-            let consumed_len = match skipped {
-                Some(len) => len,
-                None => self.value_reader.load(buf)?,
-            };
-            self.unloaded_values_len = skipped.unwrap_or(0);
+            self.unloaded_values_len = unloaded_len;
             self.block_reader.advance(consumed_len);
             self.idx = 0;
         } else {
@@ -360,10 +351,7 @@ where TValueReader: value::ValueReader
     }
 
     /// Returns the value at the current position.
-    ///
-    /// After [`Self::advance_lazy`], callers must call [`Self::ensure_values_loaded`] first (or
-    /// use [`Self::value_owned`]); calling this while values are unloaded may return stale data or
-    /// panic.
+    /// After a lazy advance, callers must call `ensure_values_loaded()` first.
     #[inline(always)]
     pub fn value(&self) -> &TValueReader::Value {
         self.value_reader.value(self.idx)
