@@ -18,8 +18,7 @@ use cranelift_module::{Linkage, Module};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, StringArena, TypedExpr,
-    TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, StringArena, TypedExpr, TypedExprAst,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -51,17 +50,11 @@ impl FnCall for UpperFnCall {
         Ok(return_type)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let arg = context.apply_types(&args[0], InferredTypeSet::STRING)?;
-        if arg.return_type == VarType::None {
+    fn build_typed(mut args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let arg = args.pop().unwrap();
+        if arg.return_type != VarType::Str {
             return Ok(TypedExpr::none());
         }
-        debug_assert_eq!(arg.return_type, VarType::Str);
         Ok(TypedExpr {
             return_type: VarType::Str,
             ast: TypedExprAst::from_fn_call(UpperFnCall { arg: Box::new(arg) }),

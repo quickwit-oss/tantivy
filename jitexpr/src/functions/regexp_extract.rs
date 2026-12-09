@@ -27,7 +27,7 @@ use regex::Regex;
 use crate::ast::{Function, InferredTypeSet, Literal, TypeError, UntypedExpr};
 use crate::compile::{
     CompileError, CompileFnBuilder, EvalContext, LoweredValue, LoweringContext, TypedExpr,
-    TypedExprAst,
+    TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum, InvalidFnCall};
 use crate::types::VarType;
@@ -91,42 +91,33 @@ impl FnCall for RegexpExtractFnCall {
         Ok(return_type)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        // Haystack is always STRING even when the parent coerces output to F64.
-        let haystack = context.apply_types(&args[0], InferredTypeSet::STRING)?;
-        if haystack.return_type != VarType::Str {
-            return Ok(TypedExpr::none());
-        }
-        let UntypedExpr::Literal(Literal::String(pattern)) = &args[1] else {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let haystack = iter.next().unwrap();
+        let pattern = iter.next().unwrap();
+        let TypedExprAst::Literal(TypedLiteral::String(pattern)) = pattern.ast else {
             return Err(InvalidFnCall::ExpectedLiteral {
                 argument: 2,
                 expected: VarType::Str,
             }
             .into());
         };
-        let (regex_id, regex) = context.intern_regex(pattern)?;
-
-        let capture_index = match args.get(2) {
-            None => 0,
-            Some(UntypedExpr::Literal(Literal::U64(capture_index))) => *capture_index,
-            Some(_) => {
-                return Err(InvalidFnCall::ExpectedLiteral {
-                    argument: 3,
-                    expected: VarType::U64,
-                }
-                .into());
-            }
-        };
+        let capture_index = parse_capture_index(iter.next())?;
+        let regex =
+            Arc::new(
+                Regex::new(&pattern).map_err(|source| CompileError::InvalidRegex {
+                    pattern: pattern.to_string(),
+                    source,
+                })?,
+            );
+        if haystack.return_type != VarType::Str {
+            return Ok(TypedExpr::none());
+        }
 
         Ok(TypedExpr {
             return_type: VarType::Str,
             ast: TypedExprAst::from_fn_call(RegexpExtractFnCall {
-                regex_id,
+                regex_id: 0,
                 regex,
                 haystack: Box::new(haystack),
                 capture_index,
@@ -220,7 +211,54 @@ impl FnCall for RegexpExtractFnCall {
     }
 }
 
+fn parse_capture_index(arg: Option<TypedExpr>) -> Result<u64, CompileError> {
+    match arg {
+        None => Ok(0),
+        Some(expr) => match expr.ast {
+            TypedExprAst::Literal(TypedLiteral::I64(v)) if v >= 0 => Ok(v as u64),
+            TypedExprAst::Literal(TypedLiteral::U64(v)) => Ok(v),
+            _ => Err(InvalidFnCall::ExpectedLiteral {
+                argument: 3,
+                expected: VarType::U64,
+            }
+            .into()),
+        },
+    }
+}
+
 impl RegexpExtractFnCall {
+    pub(crate) fn build_typed_with_context(
+        args: Vec<TypedExpr>,
+        context: &mut CompileFnBuilder<'_, '_>,
+    ) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let haystack = iter.next().unwrap();
+        let pattern = iter.next().unwrap();
+        let TypedExprAst::Literal(TypedLiteral::String(pattern)) = pattern.ast else {
+            return Err(InvalidFnCall::ExpectedLiteral {
+                argument: 2,
+                expected: VarType::Str,
+            }
+            .into());
+        };
+        let capture_index = parse_capture_index(iter.next())?;
+        if haystack.return_type != VarType::Str {
+            // Still validate regex syntax even when the haystack is absent/non-Str.
+            let _ = context.intern_regex(&pattern)?;
+            return Ok(TypedExpr::none());
+        }
+        let (regex_id, regex) = context.intern_regex(&pattern)?;
+        Ok(TypedExpr {
+            return_type: VarType::Str,
+            ast: TypedExprAst::from_fn_call(RegexpExtractFnCall {
+                regex_id,
+                regex,
+                haystack: Box::new(haystack),
+                capture_index,
+            }),
+        })
+    }
+
     /// Emits the single match shared by the calls on this `(haystack, regex_id)`, storing
     /// capture groups `0..num_groups` in a new Cranelift stack slot.
     fn emit_match_groups(

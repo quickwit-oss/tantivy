@@ -14,9 +14,7 @@ use cranelift::frontend::FunctionBuilder;
 
 use super::concat::{self, JoinArguments};
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
-};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst};
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
 
@@ -41,13 +39,8 @@ impl FnCall for TextJoinFnCall {
         concat::infer_join_types(Function::TextJoin, args, target_type, inferred_types)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let Some(arguments) = concat::apply_join_types("TEXT_JOIN", args, context)? else {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let Some(arguments) = concat::build_join_args(args)? else {
             return Ok(TypedExpr::none());
         };
         Ok(TypedExpr {

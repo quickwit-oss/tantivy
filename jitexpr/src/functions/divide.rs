@@ -12,9 +12,7 @@ use std::collections::HashMap;
 use cranelift::prelude::{FloatCC, FunctionBuilder, InstBuilder, types};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
-};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst};
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
 
@@ -52,25 +50,14 @@ impl FnCall for DivideFnCall {
         Ok(InferredTypeSet::F64)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        debug_assert!(target_type_set.contains(VarType::F64));
-
-        let typed_args = args
-            .iter()
-            .map(|arg| context.apply_types(arg, InferredTypeSet::F64))
-            .collect::<Result<Vec<_>, _>>()?;
-        if typed_args
-            .iter()
-            .any(|typed_arg| typed_arg.return_type == VarType::None)
-        {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        if args.iter().any(|arg| !arg.is_numeric_or_str_fn()) {
             return Ok(TypedExpr::none());
         }
-
+        let typed_args = args
+            .into_iter()
+            .map(|arg| arg.coerce(VarType::F64))
+            .collect::<Vec<_>>();
         Ok(TypedExpr {
             return_type: VarType::F64,
             ast: TypedExprAst::from_fn_call(DivideFnCall {

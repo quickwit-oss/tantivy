@@ -11,9 +11,7 @@ use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{FloatCC, InstBuilder, IntCC, types};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
-};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst};
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
 
@@ -30,7 +28,13 @@ impl FnCall for CeilFnCall {
         target_type: InferredTypeSet,
         inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        let return_type = super::infer_i64_return_type(Function::Ceil, target_type)?;
+        if target_type.intersect(InferredTypeSet::I64).is_none() {
+            return Err(TypeError::WrongFunctionReturnType {
+                function: Function::Ceil,
+                expected: target_type,
+                got: InferredTypeSet::I64,
+            });
+        }
         if args.len() != 1 {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::Ceil,
@@ -39,20 +43,18 @@ impl FnCall for CeilFnCall {
             });
         }
         crate::ast::infer_types_aux(&args[0], InferredTypeSet::NUMERICAL, inferred_types)?;
-        Ok(return_type)
+        Ok(InferredTypeSet::I64)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let arg = context.apply_types(&args[0], InferredTypeSet::NUMERICAL)?;
-        // Guard against absent or incompatible argument types before emitting IR.
-        if !arg.return_type.is_numerical() {
+    fn build_typed(mut args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let arg = args.pop().unwrap();
+        let arg = if arg.is_str_fn() {
+            arg.coerce(VarType::F64)
+        } else if arg.return_type.is_numerical() {
+            arg
+        } else {
             return Ok(TypedExpr::none());
-        }
+        };
         Ok(TypedExpr {
             return_type: VarType::I64,
             ast: TypedExprAst::from_fn_call(CeilFnCall { arg: Box::new(arg) }),

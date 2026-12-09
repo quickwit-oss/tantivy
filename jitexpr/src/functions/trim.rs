@@ -16,7 +16,7 @@ use cranelift_module::{Linkage, Module};
 
 use crate::ast::{Function, InferredTypeSet, Literal, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -93,24 +93,19 @@ impl FnCall for TrimFnCall {
         Ok(return_type)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let input = context.apply_types(&args[0], InferredTypeSet::STRING)?;
-        if input.return_type == VarType::None {
-            return Ok(TypedExpr::none());
-        }
-        let UntypedExpr::Literal(Literal::String(delimiter)) = &args[1] else {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let input = iter.next().unwrap();
+        let delimiter = iter.next().unwrap();
+        let mode = iter.next().unwrap();
+        let TypedExprAst::Literal(TypedLiteral::String(delimiter)) = delimiter.ast else {
             return Err(super::InvalidFnCall::ExpectedLiteral {
                 argument: 2,
                 expected: VarType::Str,
             }
             .into());
         };
-        let UntypedExpr::Literal(Literal::String(mode)) = &args[2] else {
+        let TypedExprAst::Literal(TypedLiteral::String(mode)) = mode.ast else {
             return Err(super::InvalidFnCall::ExpectedLiteral {
                 argument: 3,
                 expected: VarType::Str,
@@ -130,11 +125,14 @@ impl FnCall for TrimFnCall {
             }
             .into());
         };
+        if input.return_type != VarType::Str {
+            return Ok(TypedExpr::none());
+        }
         Ok(TypedExpr {
             return_type: VarType::Str,
             ast: TypedExprAst::from_fn_call(TrimFnCall {
                 input: Box::new(input),
-                delimiter: Arc::clone(delimiter),
+                delimiter,
                 mode,
             }),
         })

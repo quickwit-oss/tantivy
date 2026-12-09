@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
@@ -230,64 +229,7 @@ pub(crate) fn infer_types_aux<'a>(
             }
         }
         UntypedExpr::FnCall { function, args } => {
-            let inferred = function.infer_types(args, target_inferred_type, inferred_types_res);
-            if inferred.is_err() && SEGMENT_INFERENCE.get() {
-                // The call cannot be typed with the column types of the segment: like a call over a
-                // missing column, it is absent, so that its parent can still be typed (e.g. an `IF`
-                // with this call in one branch takes the type of the other branch).
-                return Ok(InferredTypeSet::NONE);
-            }
-            inferred
-        }
-    }
-}
-
-thread_local! {
-    /// Set while typing an expression for the column types of a segment (see
-    /// `infer_type_with_variable_types`).
-    static SEGMENT_INFERENCE: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Infers the types of `expr` for the column types `variable_types` of a segment.
-///
-/// `expr` has been type-checked without column types (see [`infer_types`]). A call that cannot be
-/// typed with the column types of the segment (e.g. `(IF flag s0 "x")` where `s0` is a `bool`
-/// column) is absent (`NONE`), like a call over a missing column.
-pub(crate) fn infer_type_with_variable_types(
-    expr: &UntypedExpr,
-    target_inferred_type: InferredTypeSet,
-    variable_types: &HashMap<&str, VarType>,
-) -> Result<InferredTypeSet, TypeError> {
-    let mut inferred_types = HashMap::new();
-    seed_variable_types(expr, variable_types, &mut inferred_types);
-    let was_segment_inference = SEGMENT_INFERENCE.replace(true);
-    let inferred = infer_types_aux(expr, target_inferred_type, &mut inferred_types);
-    SEGMENT_INFERENCE.set(was_segment_inference);
-    inferred
-}
-
-/// Populate the inferred_types HashMap with the value types proved by the user.
-fn seed_variable_types<'a>(
-    expr: &'a UntypedExpr,
-    variable_types: &HashMap<&str, VarType>,
-    inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
-) {
-    match expr {
-        UntypedExpr::Literal(_) => {}
-        UntypedExpr::Variable(variable_name) => {
-            // If the value is not provided by the user (for instance because we fed values from a
-            // columnar and no column with that column name exists), we treat it has being None.
-            let inferred_type = variable_types
-                .get(variable_name.as_ref())
-                .copied()
-                .map(InferredTypeSet::from)
-                .unwrap_or(InferredTypeSet::NONE);
-            inferred_types.insert(variable_name.as_ref(), inferred_type);
-        }
-        UntypedExpr::FnCall { args, .. } => {
-            for arg in args {
-                seed_variable_types(arg, variable_types, inferred_types);
-            }
+            function.infer_types(args, target_inferred_type, inferred_types_res)
         }
     }
 }
@@ -303,41 +245,6 @@ mod tests {
         let inferred_types = infer_types(&expr).unwrap();
         let a_types = inferred_types.get("a").unwrap();
         assert_eq!(a_types, &InferredTypeSet::ALL);
-    }
-
-    #[test]
-    fn test_infer_type_uses_concrete_variable_types() {
-        let expr = UntypedExpr::new_fn_call(
-            Function::Add,
-            vec![UntypedExpr::variable("my_col"), UntypedExpr::literal(1i64)],
-        )
-        .unwrap();
-        let variable_types = HashMap::from([("my_col", VarType::U64)]);
-
-        let inferred_type =
-            infer_type_with_variable_types(&expr, InferredTypeSet::NUMERICAL, &variable_types)
-                .unwrap();
-
-        assert_eq!(inferred_type, InferredTypeSet::U64);
-    }
-
-    #[test]
-    fn test_infer_type_falls_back_to_f64_for_disjoint_numeric_types() {
-        let expr = UntypedExpr::new_fn_call(
-            Function::Add,
-            vec![
-                UntypedExpr::variable("unsigned"),
-                UntypedExpr::variable("signed"),
-            ],
-        )
-        .unwrap();
-        let variable_types = HashMap::from([("unsigned", VarType::U64), ("signed", VarType::I64)]);
-
-        let inferred_type =
-            infer_type_with_variable_types(&expr, InferredTypeSet::NUMERICAL, &variable_types)
-                .unwrap();
-
-        assert_eq!(inferred_type, InferredTypeSet::F64);
     }
 
     #[test]
