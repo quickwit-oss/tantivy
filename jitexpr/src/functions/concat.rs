@@ -26,8 +26,7 @@ use cranelift_module::{Linkage, Module};
 
 use crate::ast::{Function, InferredTypeSet, Literal, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, StringArena, TypedExpr,
-    TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, StringArena, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -63,13 +62,8 @@ impl FnCall for ConcatFnCall {
         infer_join_types(Function::Concat, args, target_type, inferred_types)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let Some(arguments) = apply_join_types("CONCAT", args, context)? else {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let Some(arguments) = build_join_args(args)? else {
             return Ok(TypedExpr::none());
         };
         Ok(TypedExpr {
@@ -126,19 +120,24 @@ pub(super) fn infer_join_types<'a>(
     Ok(return_type)
 }
 
-pub(super) fn apply_join_types(
-    _function_name: &str,
-    args: &[UntypedExpr],
-    context: &mut CompileFnBuilder<'_, '_>,
-) -> Result<Option<JoinArguments>, CompileError> {
-    let UntypedExpr::Literal(Literal::String(delimiter)) = &args[0] else {
+pub(super) fn build_join_args(args: Vec<TypedExpr>) -> Result<Option<JoinArguments>, CompileError> {
+    let mut iter = args.into_iter();
+    let Some(TypedExpr {
+        ast: TypedExprAst::Literal(TypedLiteral::String(delimiter)),
+        ..
+    }) = iter.next()
+    else {
         return Err(super::InvalidFnCall::ExpectedLiteral {
             argument: 1,
             expected: VarType::Str,
         }
         .into());
     };
-    let UntypedExpr::Literal(Literal::String(ignore_empty)) = &args[1] else {
+    let Some(TypedExpr {
+        ast: TypedExprAst::Literal(TypedLiteral::String(ignore_empty)),
+        ..
+    }) = iter.next()
+    else {
         return Err(super::InvalidFnCall::ExpectedLiteral {
             argument: 2,
             expected: VarType::Str,
@@ -146,20 +145,13 @@ pub(super) fn apply_join_types(
         .into());
     };
 
-    let values = args[2..]
-        .iter()
-        .map(|arg| context.apply_types(arg, InferredTypeSet::STRING))
-        .collect::<Result<Vec<_>, _>>()?;
-    if values
-        .iter()
-        .any(|value| value.return_type == VarType::None)
-    {
+    let values: Vec<TypedExpr> = iter.collect();
+    if values.iter().any(|value| value.return_type != VarType::Str) {
         return Ok(None);
     }
-    debug_assert!(values.iter().all(|value| value.return_type == VarType::Str));
 
     Ok(Some(JoinArguments {
-        delimiter: Arc::from(delimiter.as_ref()),
+        delimiter,
         ignore_empty: ignore_empty.eq_ignore_ascii_case("true"),
         values: values.into_boxed_slice(),
     }))

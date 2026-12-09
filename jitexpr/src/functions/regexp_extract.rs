@@ -23,7 +23,7 @@ use regex::Regex;
 
 use crate::ast::{Function, InferredTypeSet, Literal, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum, InvalidFnCall};
 use crate::types::VarType;
@@ -82,42 +82,41 @@ impl FnCall for RegexpExtractFnCall {
         Ok(return_type)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        // Haystack is always STRING even when the parent coerces output to F64.
-        let haystack = context.apply_types(&args[0], InferredTypeSet::STRING)?;
-        if haystack.return_type != VarType::Str {
-            return Ok(TypedExpr::none());
-        }
-        let UntypedExpr::Literal(Literal::String(pattern)) = &args[1] else {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let haystack = iter.next().unwrap();
+        let pattern = iter.next().unwrap();
+        let TypedExprAst::Literal(TypedLiteral::String(pattern)) = pattern.ast else {
             return Err(InvalidFnCall::ExpectedLiteral {
                 argument: 2,
                 expected: VarType::Str,
             }
             .into());
         };
-        let regex = Arc::new(
-            Regex::new(pattern).map_err(|source| CompileError::InvalidRegex {
-                pattern: pattern.to_string(),
-                source,
-            })?,
-        );
-
-        let capture_index = match args.get(2) {
+        let capture_index = match iter.next() {
             None => 0,
-            Some(UntypedExpr::Literal(Literal::U64(capture_index))) => *capture_index,
-            Some(_) => {
-                return Err(InvalidFnCall::ExpectedLiteral {
-                    argument: 3,
-                    expected: VarType::U64,
+            Some(expr) => match expr.ast {
+                TypedExprAst::Literal(TypedLiteral::I64(v)) if v >= 0 => v as u64,
+                TypedExprAst::Literal(TypedLiteral::U64(v)) => v,
+                _ => {
+                    return Err(InvalidFnCall::ExpectedLiteral {
+                        argument: 3,
+                        expected: VarType::U64,
+                    }
+                    .into());
                 }
-                .into());
-            }
+            },
         };
+        let regex =
+            Arc::new(
+                Regex::new(&pattern).map_err(|source| CompileError::InvalidRegex {
+                    pattern: pattern.to_string(),
+                    source,
+                })?,
+            );
+        if haystack.return_type != VarType::Str {
+            return Ok(TypedExpr::none());
+        }
 
         Ok(TypedExpr {
             return_type: VarType::Str,

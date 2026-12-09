@@ -12,10 +12,10 @@ use std::collections::HashMap;
 use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{FloatCC, InstBuilder, IntCC, types};
 
-use super::add::{select_return_type, with_float_fallback};
+use super::add::fold_f64_literal;
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -49,10 +49,6 @@ impl FnCall for AbsFnCall {
         }
         let arg_types =
             crate::ast::infer_types_aux(&args[0], InferredTypeSet::NUMERICAL, inferred_types)?;
-        // Missing segment columns seed as NONE; return NONE so compile yields null, not Err.
-        if arg_types.is_none() {
-            return Ok(InferredTypeSet::NONE);
-        }
         let return_types = arg_types.intersect(target_type);
         if return_types.is_none() {
             return Err(TypeError::WrongFunctionReturnType {
@@ -64,25 +60,29 @@ impl FnCall for AbsFnCall {
         Ok(return_types)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        // Recurse into args[0] so F64 calls (e.g. DIVIDE or coerced Str) select F64, not I64.
-        let arg_types = crate::ast::infer_type_with_variable_types(
-            &args[0],
-            InferredTypeSet::NUMERICAL,
-            context.variable_types(),
-        )?;
-        let return_type =
-            select_return_type(with_float_fallback(arg_types.intersect(target_type_set)));
-        let arg = context.apply_types(&args[0], InferredTypeSet::singleton(return_type))?;
-        // Absent or non-numeric args degrade to None; ABS can only lower I64/U64/F64.
-        if !arg.return_type.is_numerical() {
+    fn build_typed(mut args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let arg = args.pop().unwrap();
+        let arg = if arg.is_str_fn() {
+            arg.coerce(VarType::F64)
+        } else if arg.return_type.is_numerical() {
+            arg
+        } else {
             return Ok(TypedExpr::none());
+        };
+        let folded = match &arg.ast {
+            TypedExprAst::Literal(TypedLiteral::I64(v)) => Some(TypedExpr::from_typed_literal(
+                TypedLiteral::I64(v.wrapping_abs()),
+            )),
+            TypedExprAst::Literal(TypedLiteral::U64(v)) => {
+                Some(TypedExpr::from_typed_literal(TypedLiteral::U64(*v)))
+            }
+            TypedExprAst::Literal(TypedLiteral::F64(v)) => fold_f64_literal(v.get().abs()),
+            _ => None,
+        };
+        if let Some(folded) = folded {
+            return Ok(folded);
         }
+        let return_type = arg.return_type;
         Ok(TypedExpr {
             return_type,
             ast: TypedExprAst::from_fn_call(AbsFnCall { arg: Box::new(arg) }),
@@ -211,5 +211,17 @@ mod tests {
         let nan = f64::from_bits(0xfff8_0000_0000_0042);
         let output = unsafe { compiled.call(&[VariableValue::some(nan)]).as_f64().unwrap() };
         assert_eq!(output.to_bits(), nan.to_bits());
+    }
+
+    #[test]
+    fn test_abs_constant_folding_and_non_numeric_degrades_to_none() {
+        assert_eq!(
+            crate::typed_expr_from_str("(ABS -5i64)", &HashMap::new()),
+            TypedExpr::literal(5i64)
+        );
+        assert_eq!(
+            crate::typed_expr_from_str("(ABS value)", &HashMap::from([("value", VarType::Str)])),
+            TypedExpr::none()
+        );
     }
 }

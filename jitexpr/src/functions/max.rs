@@ -10,10 +10,10 @@ use std::collections::HashMap;
 use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{FloatCC, InstBuilder, IntCC, types};
 
-use super::add::{select_return_type, with_float_fallback};
+use super::add::{coerce_numerical_args, fold_f64_literal, with_float_fallback};
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -64,32 +64,17 @@ impl FnCall for MaxFnCall {
         Ok(result)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let mut return_types = InferredTypeSet::NUMERICAL.intersect(target_type_set);
-        for arg in args {
-            return_types = return_types.intersect(crate::ast::infer_type_with_variable_types(
-                arg,
-                InferredTypeSet::NUMERICAL,
-                context.variable_types(),
-            )?);
-        }
-        let return_type = select_return_type(with_float_fallback(return_types));
-        let args = args
-            .iter()
-            .map(|arg| context.apply_types(arg, InferredTypeSet::singleton(return_type)))
-            .collect::<Result<Vec<_>, _>>()?;
-        if args.iter().any(|arg| !arg.return_type.is_numerical()) {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let Some((return_type, typed_args)) = coerce_numerical_args(args) else {
             return Ok(TypedExpr::none());
+        };
+        if let Some(folded) = fold_max(return_type, &typed_args) {
+            return Ok(folded);
         }
         Ok(TypedExpr {
             return_type,
             ast: TypedExprAst::from_fn_call(MaxFnCall {
-                args: args.into_boxed_slice(),
+                args: typed_args.into_boxed_slice(),
             }),
         })
     }
@@ -146,6 +131,44 @@ impl FnCall for MaxFnCall {
 impl From<MaxFnCall> for FnCallEnum {
     fn from(call: MaxFnCall) -> Self {
         FnCallEnum::Max(call)
+    }
+}
+
+fn fold_max(return_type: VarType, args: &[TypedExpr]) -> Option<TypedExpr> {
+    match return_type {
+        VarType::I64 => {
+            let mut acc = i64::MIN;
+            for arg in args {
+                let TypedExprAst::Literal(TypedLiteral::I64(v)) = arg.ast else {
+                    return None;
+                };
+                acc = acc.max(v);
+            }
+            Some(TypedExpr::from_typed_literal(TypedLiteral::I64(acc)))
+        }
+        VarType::U64 => {
+            let mut acc = 0u64;
+            for arg in args {
+                let TypedExprAst::Literal(TypedLiteral::U64(v)) = arg.ast else {
+                    return None;
+                };
+                acc = acc.max(v);
+            }
+            Some(TypedExpr::from_typed_literal(TypedLiteral::U64(acc)))
+        }
+        VarType::F64 => {
+            let mut acc = f64::NEG_INFINITY;
+            for arg in args {
+                let TypedExprAst::Literal(TypedLiteral::F64(v)) = arg.ast else {
+                    return None;
+                };
+                if v.get() > acc {
+                    acc = v.get();
+                }
+            }
+            fold_f64_literal(acc)
+        }
+        _ => None,
     }
 }
 

@@ -13,9 +13,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
-};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst};
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
 
@@ -33,7 +31,13 @@ impl FnCall for SubstringCountFnCall {
         target: InferredTypeSet,
         inferred: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        let return_type = super::infer_i64_return_type(Function::SubstringCount, target)?;
+        if target.intersect(InferredTypeSet::I64).is_none() {
+            return Err(TypeError::WrongFunctionReturnType {
+                function: Function::SubstringCount,
+                expected: target,
+                got: InferredTypeSet::I64,
+            });
+        }
         if args.len() != 2 {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::SubstringCount,
@@ -44,19 +48,9 @@ impl FnCall for SubstringCountFnCall {
         for arg in args {
             crate::ast::infer_types_aux(arg, InferredTypeSet::STRING, inferred)?;
         }
-        Ok(return_type)
+        Ok(InferredTypeSet::I64)
     }
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let args = args
-            .iter()
-            .map(|arg| context.apply_types(arg, InferredTypeSet::STRING))
-            .collect::<Result<Vec<_>, _>>()?;
-        // Guard against absent or incompatible argument types before emitting IR.
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
         if args.iter().any(|arg| arg.return_type != VarType::Str) {
             return Ok(TypedExpr::none());
         }

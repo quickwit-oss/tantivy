@@ -13,9 +13,7 @@ use cranelift::frontend::FunctionBuilder;
 
 use super::comparison::{self, OrderedComparison};
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
-};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst};
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
 
@@ -35,17 +33,14 @@ impl FnCall for GtEqFnCall {
         comparison::infer_types(Function::GtEq, args, target_type, inferred_types)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        debug_assert!(target_type_set.contains(VarType::Bool));
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let lhs = iter.next().unwrap();
+        let rhs = iter.next().unwrap();
         Ok(TypedExpr {
             return_type: VarType::Bool,
             ast: TypedExprAst::from_fn_call(GtEqFnCall {
-                args: comparison::apply_types(args, context)?,
+                args: comparison::coerce_str_fn_against_number(lhs, rhs),
             }),
         })
     }
