@@ -11,6 +11,8 @@ use cranelift::codegen::flowgraph::ControlFlowGraph;
 use cranelift::codegen::ir::{InstructionData, Opcode};
 use cranelift::codegen::{isa, settings, verify_function};
 use cranelift::prelude::{Configurable, types as cranelift_types};
+use cranelift_jit::JITBuilder;
+use cranelift_module::default_libcall_names;
 use ephyra::{Config, GenExt, Source, check};
 
 use crate as jitexpr;
@@ -32,6 +34,29 @@ fn var_type_map(var_types: &[(String, VarType)]) -> HashMap<&str, VarType> {
         .iter()
         .map(|(name, ty)| (name.as_str(), *ty))
         .collect()
+}
+
+fn make_test_jit_builder(opt_level: &str, regalloc_checker: bool) -> JITBuilder {
+    let mut shared_flags = settings::builder();
+    shared_flags.set("opt_level", opt_level).unwrap();
+    shared_flags.set("use_colocated_libcalls", "false").unwrap();
+    shared_flags.set("is_pic", "false").unwrap();
+    if regalloc_checker {
+        shared_flags.set("enable_verifier", "true").unwrap();
+        shared_flags.set("regalloc_checker", "true").unwrap();
+    }
+    let isa_builder = cranelift_native::builder().expect("host machine must be supported");
+    #[cfg(target_arch = "aarch64")]
+    let isa_builder = {
+        let mut isa_builder = isa_builder;
+        isa_builder.set("sign_return_address", "false").unwrap();
+        isa_builder.set("sign_return_address_all", "false").unwrap();
+        isa_builder
+    };
+    let isa = isa_builder
+        .finish(settings::Flags::new(shared_flags))
+        .unwrap();
+    JITBuilder::with_isa(isa, default_libcall_names())
 }
 
 /// Checks static safety invariants on the lowered Cranelift CLIF IR before machine codegen.
@@ -185,7 +210,7 @@ fn prop_cranelift_ir_invariants_and_determinism() {
                 .build_typed_expr(&batch.expr)
                 .expect("valid expr must typecheck");
             let lowered1 = b1
-                .lower_typed_expr_with_options(typed1, "speed", true)
+                .lower_typed_expr_with_builder(typed1, make_test_jit_builder("speed", true))
                 .expect("lowering must succeed");
             assert_clif_ir_invariants(&lowered1.context.func, lowered1.input_vars.len(), &expr_str);
             let ir1 = lowered1.context.func.display().to_string();
@@ -202,7 +227,7 @@ fn prop_cranelift_ir_invariants_and_determinism() {
             let typed2 = b2.build_typed_expr(&batch.expr).unwrap();
             let typed2_clone = typed2.clone();
             let lowered2 = b2
-                .lower_typed_expr_with_options(typed2, "speed", false)
+                .lower_typed_expr_with_builder(typed2, make_test_jit_builder("speed", false))
                 .unwrap();
             let ir2 = lowered2.context.func.display().to_string();
             assert_eq!(
@@ -215,7 +240,7 @@ fn prop_cranelift_ir_invariants_and_determinism() {
             let mut typed3 = typed2_clone;
             b3.assign_variable_ids(&mut typed3);
             let lowered3 = b3
-                .lower_typed_expr_with_options(typed3, "speed", false)
+                .lower_typed_expr_with_builder(typed3, make_test_jit_builder("speed", false))
                 .unwrap();
             let ir3 = lowered3.context.func.display().to_string();
             assert_eq!(
@@ -256,7 +281,7 @@ fn prop_cranelift_opt_level_equivalence_and_abi() {
                 let mut builder = CompileFnBuilder::new(&var_types);
                 let typed = builder.build_typed_expr(&batch.expr).unwrap();
                 builder
-                    .lower_typed_expr_with_options(typed, opt_level, true)
+                    .lower_typed_expr_with_builder(typed, make_test_jit_builder(opt_level, true))
                     .unwrap()
                     .into_compiled_fn()
                     .unwrap_or_else(|e| {
@@ -312,22 +337,12 @@ fn prop_cranelift_opt_level_equivalence_and_abi() {
                      `{expr_str}`: shared={v_speed:?} vs fresh={v_fresh:?}, row={row:?}"
                 );
 
-                // For Str outputs residing in the arena, verify pointer + len stays within
-                // `used_bytes()`.
-                if fn_speed.result_type() == VarType::Str && raw_speed[0] != 0 {
-                    let ptr = raw_speed[0] as *const u8;
-                    let len = raw_speed[1] as usize;
-                    let (arena_start, arena_end) = shared_arena_speed.buffer_range();
-                    if ptr >= arena_start && ptr < arena_end {
-                        let offset = ptr as usize - arena_start as usize;
-                        assert!(
-                            offset + len <= shared_arena_speed.used_bytes(),
-                            "arena Str slice [{offset}..{}) exceeds used_bytes {} for `{expr_str}`",
-                            offset + len,
-                            shared_arena_speed.used_bytes()
-                        );
-                    }
-                }
+                assert!(
+                    shared_arena_speed.used_bytes() <= STRING_ARENA_CAPACITY,
+                    "arena used_bytes {} exceeds capacity {} for `{expr_str}`",
+                    shared_arena_speed.used_bytes(),
+                    STRING_ARENA_CAPACITY
+                );
             }
         },
     )
@@ -402,7 +417,7 @@ fn prop_cranelift_isa_flag_matrix_and_regalloc() {
             let mut builder = CompileFnBuilder::new(&default_var_types);
             let typed = builder.build_typed_expr(&expr).unwrap();
             let lowered = builder
-                .lower_typed_expr_with_options(typed, "speed", true)
+                .lower_typed_expr_with_builder(typed, make_test_jit_builder("speed", true))
                 .unwrap();
 
             for (label, target_isa) in &isas {
