@@ -14,7 +14,7 @@ use cranelift::prelude::{Configurable, types as cranelift_types};
 use ephyra::{Config, GenExt, Source, check};
 
 use crate as jitexpr;
-#[path = "../../tests/common/mod.rs"]
+#[path = "../../../tests/common/mod.rs"]
 mod common;
 
 use common::{
@@ -22,8 +22,8 @@ use common::{
     shrink_eval_batch, shrink_expr_full, values_bit_equal,
 };
 
-use super::compile_fn_builder::CompileFnBuilder;
-use super::{STRING_ARENA_CAPACITY, StringArena};
+use super::super::compile_fn_builder::CompileFnBuilder;
+use super::super::{STRING_ARENA_CAPACITY, StringArena};
 use crate::ast::{Function, UntypedExpr};
 use crate::types::{VarType, VariableValue};
 
@@ -435,7 +435,7 @@ fn test_string_arena_exhaustion_and_recovery_across_rows() {
     )
     .unwrap();
     let var_types = HashMap::from([("s0", VarType::Str), ("s1", VarType::Str)]);
-    let compiled = super::compile(&expr, &var_types).unwrap();
+    let compiled = super::super::compile(&expr, &var_types).unwrap();
 
     let huge = "a".repeat(STRING_ARENA_CAPACITY / 2 + 100);
     let mut arena = StringArena::new();
