@@ -30,7 +30,6 @@ pub(super) fn lower_str_to_f64(
     builder.append_block_param(merge_block, types::F64);
     builder.append_block_param(merge_block, types::I8);
 
-    // Skip the native call when absent so non-matching rows pay no C-ABI overhead.
     builder
         .ins()
         .brif(string.is_present, parse_block, &[], absent_block, &[]);

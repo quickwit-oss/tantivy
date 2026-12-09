@@ -25,6 +25,12 @@ impl TypedExpr {
     pub(crate) fn coerce(self, target_type: VarType) -> TypedExpr {
         if target_type == self.return_type {
             self
+        } else if self.return_type == VarType::None {
+            // Any absent expression lowers to a typed zero matching `target_type`.
+            TypedExpr {
+                return_type: target_type,
+                ast: TypedExprAst::Literal(TypedLiteral::None),
+            }
         } else {
             let TypedExpr { return_type, ast } = self;
             let ast = match (ast, target_type) {

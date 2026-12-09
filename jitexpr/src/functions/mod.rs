@@ -224,7 +224,7 @@ impl Function {
         target_type_set: InferredTypeSet,
         context: &mut CompileFnBuilder<'_, '_>,
     ) -> Result<TypedExpr, CompileError> {
-        let typed_expr = match self {
+        match self {
             Function::Abs => <AbsFnCall as FnCall>::call_with_types(args, target_type_set, context),
             Function::And => <AndFnCall as FnCall>::call_with_types(args, target_type_set, context),
             Function::Ceil => {
@@ -313,13 +313,6 @@ impl Function {
             Function::Upper => {
                 <UpperFnCall as FnCall>::call_with_types(args, target_type_set, context)
             }
-        }?;
-        // Coerce string functions to F64 when the parent expects F64 and not Str.
-        if typed_expr.return_type == VarType::Str && target_type_set.f64 && !target_type_set.string
-        {
-            Ok(typed_expr.coerce(VarType::F64))
-        } else {
-            Ok(typed_expr)
         }
     }
 
@@ -422,7 +415,8 @@ impl Function {
     }
 }
 
-/// Accepts `STRING`, or coerces to `F64` when `target_type` allows `f64` but not `string`.
+/// Return type of a string function for `target_type`: `STRING`, or `F64` if the target accepts
+/// `f64` but not strings (`CompileFnBuilder::apply_types` then coerces the result to `f64`).
 pub(super) fn infer_str_return_type(
     function: Function,
     target_type: InferredTypeSet,
@@ -440,8 +434,8 @@ pub(super) fn infer_str_return_type(
     }
 }
 
-/// Accepts `I64`, or widens to `F64` via `apply_types` when `target_type` allows `f64` but not
-/// `i64`.
+/// Return type of a function computing an `i64` for `target_type`: `I64`, or `F64` if the target
+/// accepts `f64` but not `i64` (`CompileFnBuilder::apply_types` then widens the result).
 pub(super) fn infer_i64_return_type(
     function: Function,
     target_type: InferredTypeSet,
@@ -454,7 +448,7 @@ pub(super) fn infer_i64_return_type(
         Err(TypeError::WrongFunctionReturnType {
             function,
             expected: target_type,
-            got: InferredTypeSet::I64,
+            got: InferredTypeSet::I64.union(InferredTypeSet::F64),
         })
     }
 }

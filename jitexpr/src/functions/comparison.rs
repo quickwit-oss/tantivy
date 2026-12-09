@@ -77,14 +77,14 @@ pub(super) fn apply_types(
     Ok(coerce_str_fn_against_number(args, lhs, rhs))
 }
 
-/// Returns true if `expr` is a function call whose result is produced by a string function (not a
-/// bare variable, string literal, or `IF` over bare variables).
-pub(super) fn is_str_fn_expr(expr: &UntypedExpr) -> bool {
+/// Returns true if the value of `expr` is computed by a function call: false for a variable or a
+/// literal, and for an `IF` only selecting variables or literals.
+pub(super) fn is_function_result(expr: &UntypedExpr) -> bool {
     match expr {
         UntypedExpr::FnCall {
             function: Function::If,
             args,
-        } => args.len() == 3 && (is_str_fn_expr(&args[1]) || is_str_fn_expr(&args[2])),
+        } => args.iter().skip(1).any(is_function_result),
         UntypedExpr::FnCall { .. } => true,
         UntypedExpr::Literal(_) | UntypedExpr::Variable(_) => false,
     }
@@ -101,8 +101,8 @@ pub(super) fn coerce_str_fn_against_number(
     lhs: TypedExpr,
     rhs: TypedExpr,
 ) -> Box<[TypedExpr]> {
-    let lhs_str_fn = is_str_fn_expr(&untyped_args[0]) && lhs.return_type == VarType::Str;
-    let rhs_str_fn = is_str_fn_expr(&untyped_args[1]) && rhs.return_type == VarType::Str;
+    let lhs_str_fn = is_function_result(&untyped_args[0]) && lhs.return_type == VarType::Str;
+    let rhs_str_fn = is_function_result(&untyped_args[1]) && rhs.return_type == VarType::Str;
     // Snapshot numericness before coercing so two Str operands never coerce each other.
     let lhs_num = lhs.return_type.is_numerical();
     let rhs_num = rhs.return_type.is_numerical();
