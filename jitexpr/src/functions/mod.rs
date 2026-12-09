@@ -673,8 +673,7 @@ pub(crate) trait FnCall: std::fmt::Debug + Into<FnCallEnum> {
     /// expressions as needed, and return [`TypedExpr::none()`] when an incompatible or missing
     /// child makes the call statically absent.
     fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError>
-    where
-        Self: Sized;
+    where Self: Sized;
 
     /// Returns the typed child expressions that participate in recursive AST passes.
     ///
