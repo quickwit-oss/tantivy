@@ -184,17 +184,10 @@ where
             Bound::Unbounded => 0,
         };
 
-        let always_match_at = if self.automaton.will_always_match(&start_state) {
-            Some(0)
-        } else {
-            None
-        };
-
         Ok(Streamer {
             automaton: self.automaton,
             states: vec![start_state],
-            always_match_at,
-            cannot_match_at: None,
+            prefix_match: PrefixMatch::Undecided,
             delta_reader,
             key: K::make_default(),
             term_ord: first_term.checked_sub(1),
@@ -258,6 +251,16 @@ where
     }
 }
 
+#[derive(Clone, Copy)]
+enum PrefixMatch {
+    /// No terminal prefix cached; evaluate the automaton from `states[common_prefix_len]`.
+    Undecided,
+    /// Every key sharing at least this prefix length matches the automaton.
+    AlwaysMatch(usize),
+    /// No key sharing at least this prefix length can match the automaton.
+    CannotMatch(usize),
+}
+
 /// `Streamer` acts as a cursor over a range of terms of a segment.
 /// Terms are guaranteed to be sorted.
 pub struct Streamer<'a, TSSTable, A = AlwaysMatch, K = Vec<u8>>
@@ -269,6 +272,7 @@ where
 {
     automaton: A,
     states: Vec<A::State>,
+    prefix_match: PrefixMatch,
     delta_reader: crate::DeltaReader<TSSTable::ValueReader>,
     key: K,
     term_ord: Option<TermOrdinal>,
@@ -278,8 +282,6 @@ where
     // this field is used to please the type-interface of a dictionary in tantivy
     _lifetime: std::marker::PhantomData<&'a ()>,
     lower_bound_reached: bool,
-    always_match_at: Option<usize>,
-    cannot_match_at: Option<usize>,
 }
 
 impl<TSSTable> Streamer<'_, TSSTable, AlwaysMatch>
@@ -289,8 +291,7 @@ where TSSTable: SSTable
         Streamer {
             automaton: AlwaysMatch,
             states: vec![AlwaysMatch.start()],
-            always_match_at: Some(0),
-            cannot_match_at: None,
+            prefix_match: PrefixMatch::Undecided,
             delta_reader: DeltaReader::empty(),
             key: Vec::new(),
             term_ord: None,
@@ -415,8 +416,6 @@ where
         }
 
         match (
-            // we could check always_match_at == Some(0), but this actually gets
-            // inlined into `true` with AlwaysMatch, which is even faster
             self.automaton
                 .will_always_match(self.states.first().unwrap()),
             self.upper_bound == Bound::Unbounded,
@@ -436,66 +435,48 @@ where
     }
 
     fn advance_with_automaton<const NO_BOUND: bool>(&mut self) -> bool {
-        // fast path, check if prefix always match and we can skip Vec<state> management
-        if let Some(always_match_at) = self.always_match_at.take() {
-            if !self.advance_delta_reader::<true>() {
-                return false;
-            }
-            let common_prefix_len = self.delta_reader.common_prefix_len();
-            if always_match_at <= common_prefix_len {
-                self.always_match_at = Some(always_match_at);
-                return self.reconstruct_key_and_check_upper_bound::<NO_BOUND>();
-            }
-        } else if !self.advance_delta_reader::<true>() {
-            return false;
-        }
-
-        loop {
-            let common_prefix_len = self.delta_reader.common_prefix_len();
-            let matches = if self
-                .cannot_match_at
-                .is_some_and(|prefix_len| common_prefix_len >= prefix_len)
-            {
-                false
-            } else {
-                self.cannot_match_at = None;
-                self.states.truncate(common_prefix_len + 1);
-                let mut state = self.states.last().unwrap().clone();
-                if !self.automaton.can_match(&state) {
-                    self.cannot_match_at = Some(common_prefix_len);
-                } else {
-                    for &b in self.delta_reader.suffix() {
-                        state = self.automaton.accept(&state, b);
-                        self.states.push(state.clone());
-                        if !self.automaton.can_match(&state) {
-                            self.cannot_match_at = Some(self.states.len() - 1);
-                            break;
-                        }
-                    }
-                }
-                let matches = self.cannot_match_at.is_none() && self.automaton.is_match(&state);
-                if matches {
-                    self.always_match_at = self
-                        .states
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .take_while(|(_, state)| self.automaton.will_always_match(state))
-                        .last()
-                        .map(|(i, _)| i);
-                }
-                matches
-            };
-
+        while self.advance_delta_reader::<true>() {
+            let matches = self.current_key_matches_automaton();
             if !self.reconstruct_key_and_check_upper_bound::<NO_BOUND>() {
                 return false;
             }
             if matches {
                 return true;
             }
-            if !self.advance_delta_reader::<true>() {
+        }
+        false
+    }
+
+    /// Evaluates `automaton` on the current delta-encoded key.
+    ///
+    /// Caches a terminal prefix (`AlwaysMatch` or `CannotMatch`) so following keys sharing at
+    /// least that prefix decide in one integer compare without touching `states` or `automaton`.
+    #[inline]
+    fn current_key_matches_automaton(&mut self) -> bool {
+        let common_prefix_len = self.delta_reader.common_prefix_len();
+        match self.prefix_match {
+            PrefixMatch::AlwaysMatch(len) if common_prefix_len >= len => return true,
+            PrefixMatch::CannotMatch(len) if common_prefix_len >= len => return false,
+            _ => self.prefix_match = PrefixMatch::Undecided,
+        }
+
+        self.states.truncate(common_prefix_len + 1);
+        let mut state = self.states.last().unwrap().clone();
+        let mut suffix = self.delta_reader.suffix().iter();
+        loop {
+            if !self.automaton.can_match(&state) {
+                self.prefix_match = PrefixMatch::CannotMatch(self.states.len() - 1);
                 return false;
             }
+            if self.automaton.will_always_match(&state) {
+                self.prefix_match = PrefixMatch::AlwaysMatch(self.states.len() - 1);
+                return true;
+            }
+            let Some(&byte) = suffix.next() else {
+                return self.automaton.is_match(&state);
+            };
+            state = self.automaton.accept(&state, byte);
+            self.states.push(state.clone());
         }
     }
 

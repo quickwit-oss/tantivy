@@ -103,7 +103,7 @@ impl ValueReader for TermInfoValueReader {
         Ok(Some(header_len + skip_vints(data, num_els * 3 + 2)))
     }
 
-    fn load_single(&mut self, mut data: &[u8], idx: usize) -> io::Result<Option<TermInfo>> {
+    fn load_single(&mut self, mut data: &[u8], idx: usize) -> io::Result<TermInfo> {
         let _num_els = VInt::deserialize_u64(&mut data)?;
         let mut postings_start = VInt::deserialize_u64(&mut data)? as usize;
         let mut positions_start = VInt::deserialize_u64(&mut data)? as usize;
@@ -115,11 +115,11 @@ impl ValueReader for TermInfoValueReader {
         let doc_freq = VInt::deserialize_u64(&mut data)? as u32;
         let postings_num_bytes = VInt::deserialize_u64(&mut data)? as usize;
         let positions_num_bytes = VInt::deserialize_u64(&mut data)? as usize;
-        Ok(Some(TermInfo {
+        Ok(TermInfo {
             doc_freq,
             postings_range: postings_start..postings_start + postings_num_bytes,
             positions_range: positions_start..positions_start + positions_num_bytes,
-        }))
+        })
     }
 }
 
@@ -196,11 +196,10 @@ mod tests {
         assert_eq!(term_info_reader.skip(&buffer).unwrap(), Some(num_bytes));
         for idx in 0..3 {
             assert_eq!(
-                term_info_reader
+                &term_info_reader
                     .load_single(&buffer[..num_bytes], idx)
-                    .unwrap()
-                    .as_ref(),
-                Some(term_info_reader.value(idx))
+                    .unwrap(),
+                term_info_reader.value(idx)
             );
         }
         assert!(term_info_reader
