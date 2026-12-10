@@ -130,6 +130,35 @@ impl Fixture {
             query.first_only = first_only;
             for terms_filter in [None, Some(&filter)] {
                 let hits = query.search(&reader, terms_filter, &mut resolver, self.max_doc);
+                let mut stats = DistanceStats::default();
+                let diagnostic = query.search_with_stats(
+                    &reader,
+                    terms_filter,
+                    &mut resolver,
+                    self.max_doc,
+                    &mut stats,
+                );
+                assert_eq!(diagnostic.len(), hits.len());
+                for doc in 0..self.max_doc {
+                    assert_eq!(diagnostic.contains(doc), hits.contains(doc));
+                }
+                assert_eq!(
+                    stats.containment.documents_added
+                        + stats.covering.documents_added
+                        + stats.flood.documents_added,
+                    hits.len() as u64,
+                );
+                assert_eq!(stats.flood.range_lookups, stats.flood.queue_pops);
+                assert_eq!(
+                    stats.containment.point_lookups,
+                    stats.containment.stored_cells_opened + stats.containment.empty_lookups
+                );
+                for phase in [&stats.containment, &stats.covering, &stats.flood] {
+                    assert_eq!(
+                        phase.clipped_shape_refs,
+                        phase.seen_skips + phase.document_lookups
+                    );
+                }
                 assert_eq!(
                     hits.len(),
                     if first_only {
