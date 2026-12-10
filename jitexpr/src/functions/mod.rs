@@ -71,7 +71,7 @@ pub(crate) use self::neq::NeqFnCall;
 pub(crate) use self::not::NotFnCall;
 pub(crate) use self::or::OrFnCall;
 pub(crate) use self::pow::PowFnCall;
-pub(crate) use self::regexp_extract::RegexpExtractFnCall;
+pub(crate) use self::regexp_extract::{RegexMatchPlan, RegexpExtractFnCall};
 pub(crate) use self::regexp_like::RegexpLikeFnCall;
 pub(crate) use self::right::RightFnCall;
 pub(crate) use self::round::RoundFnCall;

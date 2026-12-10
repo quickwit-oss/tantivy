@@ -37,6 +37,8 @@ pub struct CompiledFn {
     inputs: Vec<TypedVariable>,
     // This AST owns the Arc-backed literals and regexes embedded in generated code.
     typed_expr: Box<TypedExpr>,
+    // Owns capture-index tables embedded in generated code for deduplicated multi-capture regexes.
+    _regex_capture_index_tables: Vec<Box<[u64]>>,
     // Memoizes `coerce_result_to_f64`.
     coerced_to_f64: OnceLock<Result<Arc<CompiledFn>, CompileError>>,
 }
@@ -66,12 +68,14 @@ impl CompiledFn {
         module: JITModule,
         inputs: Vec<TypedVariable>,
         typed_expr: Box<TypedExpr>,
+        regex_capture_index_tables: Vec<Box<[u64]>>,
     ) -> Self {
         CompiledFn {
             entry,
             module: Some(module),
             inputs,
             typed_expr,
+            _regex_capture_index_tables: regex_capture_index_tables,
             coerced_to_f64: OnceLock::new(),
         }
     }

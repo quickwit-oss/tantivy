@@ -15,7 +15,7 @@ use super::{
     CompileError, CompiledFn, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral, TypedVariable,
 };
 use crate::ast::{InferredTypeSet, Literal, UntypedExpr};
-use crate::functions::{declare_native_functions, register_jit_symbols};
+use crate::functions::{RegexMatchPlan, declare_native_functions, register_jit_symbols};
 use crate::types::{SafeF64, VarType};
 
 pub(crate) struct CompileFnBuilder<'types, 'names> {
@@ -30,6 +30,7 @@ pub(super) struct LoweredFunction {
     function_id: FuncId,
     pub(super) input_vars: Vec<TypedVariable>,
     expression: Box<TypedExpr>,
+    regex_capture_index_tables: Vec<Box<[u64]>>,
 }
 
 fn make_jit_builder() -> Result<JITBuilder, CompileError> {
@@ -296,7 +297,8 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         mut jit_builder: JITBuilder,
     ) -> Result<LoweredFunction, CompileError> {
         let CompileFnBuilder { input_vars, .. } = self;
-        let expression = Box::new(expression);
+        let mut expression = Box::new(expression);
+        let regex_match_plan = RegexMatchPlan::from_expr(&mut expression);
 
         register_jit_symbols(&mut jit_builder);
         let mut module = JITModule::new(jit_builder);
@@ -320,7 +322,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
             declare_native_functions(&mut module, &mut context.func, pointer_type)?;
 
         let mut function_builder_context = FunctionBuilderContext::new();
-        {
+        let regex_capture_index_tables = {
             let mut builder =
                 FunctionBuilder::new(&mut context.func, &mut function_builder_context);
             let entry_block = builder.create_block();
@@ -336,6 +338,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                 string_arena_was_reset: false,
                 pointer_type,
                 native_functions: &native_functions,
+                regex_match_plan,
             };
             let lowered = lowering_context.compile_expr(&expression, &mut builder)?;
             let value_bits = match expression.return_type {
@@ -361,7 +364,10 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
             };
             builder.ins().return_(&[value_bits, second_word]);
             builder.finalize(target_config);
-        }
+            lowering_context
+                .regex_match_plan
+                .into_capture_index_tables()
+        };
 
         Ok(LoweredFunction {
             module,
@@ -369,6 +375,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
             function_id,
             input_vars,
             expression,
+            regex_capture_index_tables,
         })
     }
 }
@@ -404,6 +411,7 @@ impl LoweredFunction {
             function_id,
             input_vars,
             expression,
+            regex_capture_index_tables,
         } = self;
 
         module.define_function(function_id, &mut context)?;
@@ -414,7 +422,13 @@ impl LoweredFunction {
         // was built above to exactly match `JitEntry`. The module is retained by
         // `CompiledFn`, so its executable allocation outlives `entry`.
         let entry = unsafe { mem::transmute::<*const u8, JitEntry>(code) };
-        Ok(CompiledFn::new(entry, module, input_vars, expression))
+        Ok(CompiledFn::new(
+            entry,
+            module,
+            input_vars,
+            expression,
+            regex_capture_index_tables,
+        ))
     }
 
     fn into_assembly(mut self) -> Result<String, CompileError> {
