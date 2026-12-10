@@ -71,14 +71,10 @@ impl FnCall for AbsFnCall {
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
         // Recurse into args[0] so F64 calls (e.g. DIVIDE or coerced Str) select F64, not I64.
-        let arg_types = crate::ast::infer_type_with_variable_types(
-            &args[0],
-            InferredTypeSet::NUMERICAL,
-            context.variable_types(),
-        )?;
+        let arg_types = context.segment_types(&args[0], InferredTypeSet::NUMERICAL);
         let return_type =
             select_return_type(with_float_fallback(arg_types.intersect(target_type_set)));
-        let arg = context.apply_types(&args[0], InferredTypeSet::singleton(return_type))?;
+        let arg = context.apply_types_or_none(&args[0], InferredTypeSet::singleton(return_type))?;
         // Absent or non-numeric args degrade to None; ABS can only lower I64/U64/F64.
         if !arg.return_type.is_numerical() {
             return Ok(TypedExpr::none());

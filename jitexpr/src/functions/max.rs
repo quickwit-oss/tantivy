@@ -72,16 +72,13 @@ impl FnCall for MaxFnCall {
         Self::ARG_COUNT.validate(args)?;
         let mut return_types = InferredTypeSet::NUMERICAL.intersect(target_type_set);
         for arg in args {
-            return_types = return_types.intersect(crate::ast::infer_type_with_variable_types(
-                arg,
-                InferredTypeSet::NUMERICAL,
-                context.variable_types(),
-            )?);
+            return_types =
+                return_types.intersect(context.segment_types(arg, InferredTypeSet::NUMERICAL));
         }
         let return_type = select_return_type(with_float_fallback(return_types));
         let args = args
             .iter()
-            .map(|arg| context.apply_types(arg, InferredTypeSet::singleton(return_type)))
+            .map(|arg| context.apply_types_or_none(arg, InferredTypeSet::singleton(return_type)))
             .collect::<Result<Vec<_>, _>>()?;
         if args.iter().any(|arg| !arg.return_type.is_numerical()) {
             return Ok(TypedExpr::none());
