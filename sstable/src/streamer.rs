@@ -412,42 +412,7 @@ where
         }
 
         loop {
-            let common_prefix_len = self.delta_reader.common_prefix_len();
-            let matches = if self
-                .cannot_match_at
-                .is_some_and(|prefix_len| common_prefix_len >= prefix_len)
-            {
-                false
-            } else {
-                self.cannot_match_at = None;
-                self.states.truncate(common_prefix_len + 1);
-                let mut state = self.states.last().unwrap().clone();
-                if !self.automaton.can_match(&state) {
-                    self.cannot_match_at = Some(common_prefix_len);
-                } else {
-                    for &b in self.delta_reader.suffix() {
-                        state = self.automaton.accept(&state, b);
-                        self.states.push(state.clone());
-                        if !self.automaton.can_match(&state) {
-                            self.cannot_match_at = Some(self.states.len() - 1);
-                            break;
-                        }
-                    }
-                }
-                let matches = self.cannot_match_at.is_none() && self.automaton.is_match(&state);
-                if matches {
-                    self.always_match_at = self
-                        .states
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .take_while(|(_, state)| self.automaton.will_always_match(state))
-                        .last()
-                        .map(|(i, _)| i);
-                }
-                matches
-            };
-
+            let matches = self.current_key_matches_automaton();
             if !self.reconstruct_key_and_check_upper_bound::<NO_BOUND>() {
                 return false;
             }
@@ -458,6 +423,44 @@ where
                 return false;
             }
         }
+    }
+
+    #[inline]
+    fn current_key_matches_automaton(&mut self) -> bool {
+        let common_prefix_len = self.delta_reader.common_prefix_len();
+        if self
+            .cannot_match_at
+            .is_some_and(|prefix_len| common_prefix_len >= prefix_len)
+        {
+            return false;
+        }
+        self.cannot_match_at = None;
+        self.states.truncate(common_prefix_len + 1);
+        let mut state = self.states.last().unwrap().clone();
+        if !self.automaton.can_match(&state) {
+            self.cannot_match_at = Some(common_prefix_len);
+            return false;
+        }
+        for &b in self.delta_reader.suffix() {
+            state = self.automaton.accept(&state, b);
+            self.states.push(state.clone());
+            if !self.automaton.can_match(&state) {
+                self.cannot_match_at = Some(self.states.len() - 1);
+                return false;
+            }
+        }
+        if !self.automaton.is_match(&state) {
+            return false;
+        }
+        self.always_match_at = self
+            .states
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, state)| self.automaton.will_always_match(state))
+            .last()
+            .map(|(i, _)| i);
+        true
     }
 
     #[inline(always)]
