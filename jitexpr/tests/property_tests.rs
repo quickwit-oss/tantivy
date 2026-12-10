@@ -861,10 +861,105 @@ fn ref_eval_const_i64(expr: &UntypedExpr) -> Option<i64> {
     }
 }
 
+/// Returns `true` if `expr` has a statically known numeric type on a segment with `var_types`
+/// (i.e., it is a numeric expression that does not degrade to `VarType::None` due to a missing
+/// column).
+fn is_present_num_expr(expr: &UntypedExpr, var_types: &HashMap<&str, VarType>) -> bool {
+    match expr {
+        UntypedExpr::Literal(Literal::I64(_) | Literal::U64(_) | Literal::F64(_)) => true,
+        UntypedExpr::Variable(name) => var_types
+            .get(name.as_ref())
+            .is_some_and(VarType::is_numerical),
+        UntypedExpr::FnCall { function, args } => match function {
+            Function::If if args.len() == 3 => {
+                !is_statically_absent_var(&args[0], var_types)
+                    && (is_present_num_expr(&args[1], var_types)
+                        || is_present_num_expr(&args[2], var_types))
+            }
+            Function::Add
+            | Function::Subtract
+            | Function::Multiply
+            | Function::Divide
+            | Function::IntMod
+            | Function::Min
+            | Function::Max
+            | Function::Pow
+            | Function::Sqrt
+            | Function::Abs
+            | Function::Ceil
+            | Function::Floor => args.iter().all(|a| !is_statically_absent_var(a, var_types)),
+            Function::Round => {
+                !is_statically_absent_var(&args[0], var_types)
+                    && args
+                        .get(1)
+                        .is_none_or(|p| !matches!(p, UntypedExpr::Literal(Literal::None)))
+            }
+            Function::SubstringCount => {
+                args.iter().all(|a| !is_statically_absent_var(a, var_types))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_statically_absent_var(expr: &UntypedExpr, var_types: &HashMap<&str, VarType>) -> bool {
+    match expr {
+        UntypedExpr::Literal(Literal::None) => true,
+        UntypedExpr::Variable(name) => !var_types.contains_key(name.as_ref()),
+        UntypedExpr::FnCall { function, args } => match function {
+            Function::IsNull
+            | Function::IsNotNull
+            | Function::Eq
+            | Function::Neq
+            | Function::Gt
+            | Function::GtEq
+            | Function::Lt
+            | Function::LtEq
+            | Function::And
+            | Function::Or
+            | Function::Not
+            | Function::RegexpLike => false,
+            Function::If if args.len() == 3 => {
+                is_statically_absent_var(&args[0], var_types)
+                    || (is_statically_absent_var(&args[1], var_types)
+                        && is_statically_absent_var(&args[2], var_types))
+            }
+            Function::Concat | Function::TextJoin => args[2..]
+                .iter()
+                .any(|a| is_statically_absent_var(a, var_types)),
+            Function::Left
+            | Function::Right
+            | Function::Substring
+            | Function::SplitAfter
+            | Function::SplitBefore
+            | Function::Trim
+            | Function::RegexpExtract => {
+                is_statically_absent_var(&args[0], var_types)
+                    || args[1..]
+                        .iter()
+                        .any(|a| matches!(a, UntypedExpr::Literal(Literal::None)))
+            }
+            Function::Round => {
+                is_statically_absent_var(&args[0], var_types)
+                    || args
+                        .get(1)
+                        .is_some_and(|p| matches!(p, UntypedExpr::Literal(Literal::None)))
+            }
+            _ => args.iter().any(|a| is_statically_absent_var(a, var_types)),
+        },
+        _ => false,
+    }
+}
+
 /// Evaluates any well-typed expression over an environment where numeric columns are `F64` (so
 /// numeric ops run in IEEE-754 `f64`, while `CEIL`/`FLOOR`/int-`ROUND`/`SUBSTRING_COUNT` return
 /// `I64`). Covers all 38 `Function` variants.
-fn eval_ref_all_38(expr: &UntypedExpr, env: &HashMap<&str, OwnedValue>) -> OwnedValue {
+fn eval_ref_all_38(
+    expr: &UntypedExpr,
+    env: &HashMap<&str, OwnedValue>,
+    var_types: &HashMap<&str, VarType>,
+) -> OwnedValue {
     match expr {
         UntypedExpr::Literal(lit) => match lit {
             Literal::None => OwnedValue::None,
@@ -876,7 +971,10 @@ fn eval_ref_all_38(expr: &UntypedExpr, env: &HashMap<&str, OwnedValue>) -> Owned
         },
         UntypedExpr::Variable(name) => env.get(name.as_ref()).cloned().unwrap_or(OwnedValue::None),
         UntypedExpr::FnCall { function, args } => {
-            let vals: Vec<OwnedValue> = args.iter().map(|a| eval_ref_all_38(a, env)).collect();
+            let vals: Vec<OwnedValue> = args
+                .iter()
+                .map(|a| eval_ref_all_38(a, env, var_types))
+                .collect();
             match function {
                 // ---- Boolean ----
                 Function::And => {
@@ -1006,8 +1104,9 @@ fn eval_ref_all_38(expr: &UntypedExpr, env: &HashMap<&str, OwnedValue>) -> Owned
 
                 // ---- Conditional ----
                 Function::If => {
-                    let branch_is_bridged = (is_str_fn_expr(&args[1]) && is_num_expr(&args[2]))
-                        || (is_str_fn_expr(&args[2]) && is_num_expr(&args[1]));
+                    let branch_is_bridged = (is_str_fn_expr(&args[1])
+                        && is_present_num_expr(&args[2], var_types))
+                        || (is_str_fn_expr(&args[2]) && is_present_num_expr(&args[1], var_types));
                     let chosen = match vals[0] {
                         OwnedValue::Bool(true) => &vals[1],
                         OwnedValue::Bool(false) => &vals[2],
@@ -1453,7 +1552,7 @@ fn prop_compile_matches_reference_evaluator_all_38_functions(batch: EvalBatch) {
         let (actual, _) = eval_compiled_checked(&compiled, row, &mut arena, true);
         let env: HashMap<&str, OwnedValue> =
             row.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
-        let expected = eval_ref_all_38(&batch.expr, &env);
+        let expected = eval_ref_all_38(&batch.expr, &env, &var_types);
 
         // Normalize `I64` -> `F64` only when compiled result is `F64` (e.g. `ADD(CEIL(x), 1f64)`
         // or `IF(flag, CEIL(x), 1f64)`).

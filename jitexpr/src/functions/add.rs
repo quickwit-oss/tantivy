@@ -19,10 +19,10 @@ use cranelift::prelude::{FunctionBuilder, InstBuilder, types};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
-use crate::types::VarType;
+use crate::types::{SafeF64, VarType};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AddFnCall {
@@ -62,31 +62,12 @@ impl FnCall for AddFnCall {
         Ok(constrained_return_types)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let mut return_types = InferredTypeSet::NUMERICAL.intersect(target_type_set);
-        for arg in args {
-            let arg_types = crate::ast::infer_type_with_variable_types(
-                arg,
-                InferredTypeSet::NUMERICAL,
-                context.variable_types(),
-            )?;
-            return_types = return_types.intersect(arg_types);
-        }
-        let return_type = select_return_type(with_float_fallback(return_types));
-        let typed_args: Vec<TypedExpr> = args
-            .iter()
-            .map(|arg| context.apply_types(arg, InferredTypeSet::singleton(return_type)))
-            .collect::<Result<_, _>>()?;
-        if typed_args
-            .iter()
-            .any(|typed_arg| !typed_arg.return_type.is_numerical())
-        {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let Some((return_type, typed_args)) = coerce_numerical_args(args) else {
             return Ok(TypedExpr::none());
+        };
+        if let Some(folded) = fold_add(return_type, &typed_args) {
+            return Ok(folded);
         }
         Ok(TypedExpr {
             return_type,
@@ -136,6 +117,72 @@ impl FnCall for AddFnCall {
             is_present,
             string_len: builder.ins().iconst(types::I64, 0),
         })
+    }
+}
+
+/// Checks that every argument is numeric (or a string function coercible to `F64`), selects one
+/// common numeric `VarType` (preferring `I64`, then `U64`, then `F64`), and coerces each argument
+/// to that type. Returns `None` if any argument is absent or non-numeric.
+pub(super) fn coerce_numerical_args(args: Vec<TypedExpr>) -> Option<(VarType, Vec<TypedExpr>)> {
+    if args.iter().any(|arg| !arg.is_numeric_or_str_fn()) {
+        return None;
+    }
+    let mut return_types = InferredTypeSet::NUMERICAL;
+    for arg in &args {
+        return_types = return_types.intersect(arg.compatible_numerical_types());
+    }
+    let return_type = select_return_type(with_float_fallback(return_types));
+    let coerced = args
+        .into_iter()
+        .map(|arg| arg.coerce(return_type))
+        .collect();
+    Some((return_type, coerced))
+}
+
+pub(super) fn fold_f64_literal(val: f64) -> Option<TypedExpr> {
+    // Preserve IEEE-754 signed zero (-0.0) and non-finite values by skipping folding.
+    if val == 0.0 && val.is_sign_negative() {
+        return None;
+    }
+    SafeF64::new(val).map(|safe| TypedExpr::from_typed_literal(TypedLiteral::F64(safe)))
+}
+
+fn fold_add(return_type: VarType, args: &[TypedExpr]) -> Option<TypedExpr> {
+    if args.is_empty() {
+        return Some(TypedExpr::from_typed_literal(TypedLiteral::I64(0)));
+    }
+    match return_type {
+        VarType::I64 => {
+            let mut sum = 0i64;
+            for arg in args {
+                let TypedExprAst::Literal(TypedLiteral::I64(v)) = arg.ast else {
+                    return None;
+                };
+                sum = sum.wrapping_add(v);
+            }
+            Some(TypedExpr::from_typed_literal(TypedLiteral::I64(sum)))
+        }
+        VarType::U64 => {
+            let mut sum = 0u64;
+            for arg in args {
+                let TypedExprAst::Literal(TypedLiteral::U64(v)) = arg.ast else {
+                    return None;
+                };
+                sum = sum.wrapping_add(v);
+            }
+            Some(TypedExpr::from_typed_literal(TypedLiteral::U64(sum)))
+        }
+        VarType::F64 => {
+            let mut sum = 0.0f64;
+            for arg in args {
+                let TypedExprAst::Literal(TypedLiteral::F64(v)) = arg.ast else {
+                    return None;
+                };
+                sum += v.get();
+            }
+            fold_f64_literal(sum)
+        }
+        _ => None,
     }
 }
 
@@ -271,34 +318,33 @@ mod tests {
     }
 
     #[test]
-    fn test_call_with_types_prefers_i64_for_compatible_literals() {
+    fn test_build_typed_folds_compatible_literals_to_i64() {
         let variable_types = HashMap::new();
         let typed_expr = crate::typed_expr_from_str("(ADD 1u64 2.0f64)", &variable_types);
 
-        assert_eq!(typed_expr.return_type, VarType::I64);
-        let TypedExprAst::FnCall(FnCallEnum::Add(call)) = typed_expr.ast else {
-            panic!("expected an ADD call");
-        };
-        assert_eq!(call.args[0], TypedExpr::literal(1i64));
-        assert_eq!(call.args[1], TypedExpr::literal(2i64));
+        assert_eq!(typed_expr, TypedExpr::literal(3i64));
     }
 
     #[test]
-    fn test_call_with_types_uses_u64_when_i64_is_not_possible() {
+    fn test_build_typed_nested_folded_literal_stays_u64() {
+        let variable_types = HashMap::from([("present", VarType::U64)]);
+        let typed_expr =
+            crate::typed_expr_from_str("(ADD present (ADD 1i64 2i64))", &variable_types);
+
+        assert_eq!(typed_expr.return_type, VarType::U64);
+        let TypedExprAst::FnCall(FnCallEnum::Add(call)) = typed_expr.ast else {
+            panic!("expected an ADD call");
+        };
+        assert_eq!(call.args[1], TypedExpr::literal(3u64));
+    }
+
+    #[test]
+    fn test_build_typed_uses_u64_when_i64_is_not_possible() {
         let variable_types = HashMap::new();
         let expression = crate::ast::deserialize("(ADD 9223372036854775808u64)").unwrap();
         let typed_expr =
             crate::typed_expr_from_str("(ADD 9223372036854775808u64)", &variable_types);
-        assert_eq!(typed_expr.return_type, VarType::U64);
-        assert_eq!(
-            typed_expr,
-            TypedExpr {
-                return_type: VarType::U64,
-                ast: TypedExprAst::from_fn_call(AddFnCall {
-                    args: vec![TypedExpr::literal(9223372036854775808u64)].into_boxed_slice(),
-                }),
-            }
-        );
+        assert_eq!(typed_expr, TypedExpr::literal(9223372036854775808u64));
 
         let mut compiled = compile(&expression, &variable_types).unwrap().context();
         let output = unsafe { compiled.call(&[]) };

@@ -22,9 +22,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
-};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst};
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
 
@@ -65,28 +63,15 @@ impl FnCall for EqFnCall {
         Ok(InferredTypeSet::BOOLEAN)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        debug_assert!(target_type_set.contains(VarType::Bool));
-
-        // EQ must retain each literal's declared type. In contrast with ADD, it
-        // does not need to choose one common arithmetic type for its operands.
-        let mut apply = |arg: &UntypedExpr| match arg {
-            UntypedExpr::Literal(literal) => context.apply_types(arg, literal.types()),
-            _ => context.apply_types(arg, InferredTypeSet::ALL),
-        };
-        let lhs = apply(&args[0])?;
-        let rhs = apply(&args[1])?;
-        // Coerce a string-function operand to F64 when compared against a number.
-        let typed_args = super::comparison::coerce_str_fn_against_number(args, lhs, rhs);
-
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let lhs = iter.next().unwrap();
+        let rhs = iter.next().unwrap();
         Ok(TypedExpr {
             return_type: VarType::Bool,
-            ast: TypedExprAst::from_fn_call(EqFnCall { args: typed_args }),
+            ast: TypedExprAst::from_fn_call(EqFnCall {
+                args: super::comparison::coerce_str_fn_against_number(lhs, rhs),
+            }),
         })
     }
 
@@ -458,5 +443,24 @@ mod tests {
     fn test_compile_boolean_equality() {
         assert!(eval("(EQ true true)"));
         assert!(!eval("(EQ true false)"));
+    }
+
+    #[test]
+    fn test_absent_string_eq_and_neq() {
+        let variable_types = HashMap::from([("msg", VarType::Str)]);
+
+        let eq_expr = ast::deserialize("(EQ msg msg)").unwrap();
+        let mut compiled_eq = compile(&eq_expr, &variable_types).unwrap().context();
+        assert_eq!(
+            unsafe { compiled_eq.call(&[VariableValue::none()]).as_bool() },
+            None
+        );
+
+        let neq_expr = ast::deserialize("(NEQ msg msg)").unwrap();
+        let mut compiled_neq = compile(&neq_expr, &variable_types).unwrap().context();
+        assert_eq!(
+            unsafe { compiled_neq.call(&[VariableValue::none()]).as_bool() },
+            Some(true)
+        );
     }
 }

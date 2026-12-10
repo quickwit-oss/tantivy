@@ -11,10 +11,10 @@ use std::collections::HashMap;
 
 use cranelift::prelude::{FunctionBuilder, InstBuilder, types};
 
-use super::add::{select_return_type, with_float_fallback};
+use super::add::{coerce_numerical_args, fold_f64_literal, with_float_fallback};
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -65,33 +65,32 @@ impl FnCall for MultiplyFnCall {
         Ok(constrained_return_types)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let mut return_types = InferredTypeSet::NUMERICAL.intersect(target_type_set);
-        for arg in args {
-            let arg_types = crate::ast::infer_type_with_variable_types(
-                arg,
-                InferredTypeSet::NUMERICAL,
-                context.variable_types(),
-            )?;
-            return_types = return_types.intersect(arg_types);
-        }
-        let return_type = select_return_type(with_float_fallback(return_types));
-        let typed_args = args
-            .iter()
-            .map(|arg| context.apply_types(arg, InferredTypeSet::singleton(return_type)))
-            .collect::<Result<Vec<_>, _>>()?;
-        if typed_args
-            .iter()
-            .any(|typed_arg| !typed_arg.return_type.is_numerical())
-        {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let Some((return_type, typed_args)) = coerce_numerical_args(args) else {
             return Ok(TypedExpr::none());
+        };
+        let folded = match (&typed_args[0].ast, &typed_args[1].ast) {
+            (
+                TypedExprAst::Literal(TypedLiteral::I64(a)),
+                TypedExprAst::Literal(TypedLiteral::I64(b)),
+            ) => Some(TypedExpr::from_typed_literal(TypedLiteral::I64(
+                a.wrapping_mul(*b),
+            ))),
+            (
+                TypedExprAst::Literal(TypedLiteral::U64(a)),
+                TypedExprAst::Literal(TypedLiteral::U64(b)),
+            ) => Some(TypedExpr::from_typed_literal(TypedLiteral::U64(
+                a.wrapping_mul(*b),
+            ))),
+            (
+                TypedExprAst::Literal(TypedLiteral::F64(a)),
+                TypedExprAst::Literal(TypedLiteral::F64(b)),
+            ) => fold_f64_literal(a.get() * b.get()),
+            _ => None,
+        };
+        if let Some(folded) = folded {
+            return Ok(folded);
         }
-
         Ok(TypedExpr {
             return_type,
             ast: TypedExprAst::from_fn_call(MultiplyFnCall {

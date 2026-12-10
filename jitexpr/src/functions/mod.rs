@@ -85,7 +85,7 @@ pub(crate) use self::text_join::TextJoinFnCall;
 pub(crate) use self::trim::TrimFnCall;
 pub(crate) use self::upper::UpperFnCall;
 use crate::ast::{InferredTypeSet, Literal, TypeError, UntypedExpr};
-use crate::compile::{CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr};
 use crate::types::VarType;
 
 /// A function supported by the first expression-language milestone.
@@ -170,149 +170,97 @@ pub enum Function {
 }
 
 impl Function {
-    pub(crate) fn call(self, args: Vec<UntypedExpr>) -> Result<UntypedExpr, InvalidFnCall> {
+    pub(crate) fn validate_args(self, args: &[UntypedExpr]) -> Result<(), InvalidFnCall> {
         match self {
-            Function::Abs => <AbsFnCall as FnCall>::validate_args(&args)?,
-            Function::And => <AndFnCall as FnCall>::validate_args(&args)?,
-            Function::Ceil => <CeilFnCall as FnCall>::validate_args(&args)?,
-            Function::Concat => <ConcatFnCall as FnCall>::validate_args(&args)?,
-            Function::Add => <AddFnCall as FnCall>::validate_args(&args)?,
-            Function::Divide => <DivideFnCall as FnCall>::validate_args(&args)?,
-            Function::Eq => <EqFnCall as FnCall>::validate_args(&args)?,
-            Function::Floor => <FloorFnCall as FnCall>::validate_args(&args)?,
-            Function::Gt => <GtFnCall as FnCall>::validate_args(&args)?,
-            Function::GtEq => <GtEqFnCall as FnCall>::validate_args(&args)?,
-            Function::If => <IfFnCall as FnCall>::validate_args(&args)?,
-            Function::IntMod => <IntModFnCall as FnCall>::validate_args(&args)?,
-            Function::Left => <LeftFnCall as FnCall>::validate_args(&args)?,
-            Function::Lt => <LtFnCall as FnCall>::validate_args(&args)?,
-            Function::LtEq => <LtEqFnCall as FnCall>::validate_args(&args)?,
-            Function::IsNotNull => <IsNotNullFnCall as FnCall>::validate_args(&args)?,
-            Function::IsNull => <IsNullFnCall as FnCall>::validate_args(&args)?,
-            Function::Lower => <LowerFnCall as FnCall>::validate_args(&args)?,
-            Function::Max => <MaxFnCall as FnCall>::validate_args(&args)?,
-            Function::Min => <MinFnCall as FnCall>::validate_args(&args)?,
-            Function::Multiply => <MultiplyFnCall as FnCall>::validate_args(&args)?,
-            Function::Neq => <NeqFnCall as FnCall>::validate_args(&args)?,
-            Function::Not => <NotFnCall as FnCall>::validate_args(&args)?,
-            Function::Or => <OrFnCall as FnCall>::validate_args(&args)?,
-            Function::Pow => <PowFnCall as FnCall>::validate_args(&args)?,
-            Function::Sqrt => <SqrtFnCall as FnCall>::validate_args(&args)?,
-            Function::RegexpExtract => <RegexpExtractFnCall as FnCall>::validate_args(&args)?,
-            Function::RegexpLike => <RegexpLikeFnCall as FnCall>::validate_args(&args)?,
-            Function::Right => <RightFnCall as FnCall>::validate_args(&args)?,
-            Function::Round => <RoundFnCall as FnCall>::validate_args(&args)?,
-            Function::SplitAfter => <SplitAfterFnCall as FnCall>::validate_args(&args)?,
-            Function::SplitBefore => <SplitBeforeFnCall as FnCall>::validate_args(&args)?,
-            Function::Subtract => <SubtractFnCall as FnCall>::validate_args(&args)?,
-            Function::Substring => <SubstringFnCall as FnCall>::validate_args(&args)?,
-            Function::SubstringCount => <SubstringCountFnCall as FnCall>::validate_args(&args)?,
-            Function::TextJoin => <TextJoinFnCall as FnCall>::validate_args(&args)?,
-            Function::Trim => <TrimFnCall as FnCall>::validate_args(&args)?,
-            Function::Upper => <UpperFnCall as FnCall>::validate_args(&args)?,
+            Function::Abs => <AbsFnCall as FnCall>::validate_args(args),
+            Function::And => <AndFnCall as FnCall>::validate_args(args),
+            Function::Ceil => <CeilFnCall as FnCall>::validate_args(args),
+            Function::Concat => <ConcatFnCall as FnCall>::validate_args(args),
+            Function::Add => <AddFnCall as FnCall>::validate_args(args),
+            Function::Divide => <DivideFnCall as FnCall>::validate_args(args),
+            Function::Eq => <EqFnCall as FnCall>::validate_args(args),
+            Function::Floor => <FloorFnCall as FnCall>::validate_args(args),
+            Function::Gt => <GtFnCall as FnCall>::validate_args(args),
+            Function::GtEq => <GtEqFnCall as FnCall>::validate_args(args),
+            Function::If => <IfFnCall as FnCall>::validate_args(args),
+            Function::IntMod => <IntModFnCall as FnCall>::validate_args(args),
+            Function::Left => <LeftFnCall as FnCall>::validate_args(args),
+            Function::Lt => <LtFnCall as FnCall>::validate_args(args),
+            Function::LtEq => <LtEqFnCall as FnCall>::validate_args(args),
+            Function::IsNotNull => <IsNotNullFnCall as FnCall>::validate_args(args),
+            Function::IsNull => <IsNullFnCall as FnCall>::validate_args(args),
+            Function::Lower => <LowerFnCall as FnCall>::validate_args(args),
+            Function::Max => <MaxFnCall as FnCall>::validate_args(args),
+            Function::Min => <MinFnCall as FnCall>::validate_args(args),
+            Function::Multiply => <MultiplyFnCall as FnCall>::validate_args(args),
+            Function::Neq => <NeqFnCall as FnCall>::validate_args(args),
+            Function::Not => <NotFnCall as FnCall>::validate_args(args),
+            Function::Or => <OrFnCall as FnCall>::validate_args(args),
+            Function::Pow => <PowFnCall as FnCall>::validate_args(args),
+            Function::Sqrt => <SqrtFnCall as FnCall>::validate_args(args),
+            Function::RegexpExtract => <RegexpExtractFnCall as FnCall>::validate_args(args),
+            Function::RegexpLike => <RegexpLikeFnCall as FnCall>::validate_args(args),
+            Function::Right => <RightFnCall as FnCall>::validate_args(args),
+            Function::Round => <RoundFnCall as FnCall>::validate_args(args),
+            Function::SplitAfter => <SplitAfterFnCall as FnCall>::validate_args(args),
+            Function::SplitBefore => <SplitBeforeFnCall as FnCall>::validate_args(args),
+            Function::Subtract => <SubtractFnCall as FnCall>::validate_args(args),
+            Function::Substring => <SubstringFnCall as FnCall>::validate_args(args),
+            Function::SubstringCount => <SubstringCountFnCall as FnCall>::validate_args(args),
+            Function::TextJoin => <TextJoinFnCall as FnCall>::validate_args(args),
+            Function::Trim => <TrimFnCall as FnCall>::validate_args(args),
+            Function::Upper => <UpperFnCall as FnCall>::validate_args(args),
         }
+    }
 
+    pub(crate) fn call(self, args: Vec<UntypedExpr>) -> Result<UntypedExpr, InvalidFnCall> {
+        self.validate_args(&args)?;
         Ok(UntypedExpr::FnCall {
             function: self,
             args,
         })
     }
 
-    pub(crate) fn call_with_types(
-        self,
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
+    pub(crate) fn build_typed(self, args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
         match self {
-            Function::Abs => <AbsFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::And => <AndFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::Ceil => {
-                <CeilFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Concat => {
-                <ConcatFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Add => <AddFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::Divide => {
-                <DivideFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Eq => <EqFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::Floor => {
-                <FloorFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Gt => <GtFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::GtEq => {
-                <GtEqFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::If => <IfFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::IntMod => {
-                <IntModFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Left => {
-                <LeftFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Lt => <LtFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::LtEq => {
-                <LtEqFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::IsNotNull => {
-                <IsNotNullFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::IsNull => {
-                <IsNullFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Lower => {
-                <LowerFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Max => <MaxFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::Min => <MinFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::Multiply => {
-                <MultiplyFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Neq => <NeqFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::Not => <NotFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::Or => <OrFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::Pow => <PowFnCall as FnCall>::call_with_types(args, target_type_set, context),
-            Function::Sqrt => {
-                <SqrtFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::RegexpExtract => {
-                <RegexpExtractFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::RegexpLike => {
-                <RegexpLikeFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Right => {
-                <RightFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Round => {
-                <RoundFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::SplitAfter => {
-                <SplitAfterFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::SplitBefore => {
-                <SplitBeforeFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Subtract => {
-                <SubtractFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Substring => {
-                <SubstringFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::SubstringCount => {
-                <SubstringCountFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::TextJoin => {
-                <TextJoinFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Trim => {
-                <TrimFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
-            Function::Upper => {
-                <UpperFnCall as FnCall>::call_with_types(args, target_type_set, context)
-            }
+            Function::Abs => <AbsFnCall as FnCall>::build_typed(args),
+            Function::And => <AndFnCall as FnCall>::build_typed(args),
+            Function::Ceil => <CeilFnCall as FnCall>::build_typed(args),
+            Function::Concat => <ConcatFnCall as FnCall>::build_typed(args),
+            Function::Add => <AddFnCall as FnCall>::build_typed(args),
+            Function::Divide => <DivideFnCall as FnCall>::build_typed(args),
+            Function::Eq => <EqFnCall as FnCall>::build_typed(args),
+            Function::Floor => <FloorFnCall as FnCall>::build_typed(args),
+            Function::Gt => <GtFnCall as FnCall>::build_typed(args),
+            Function::GtEq => <GtEqFnCall as FnCall>::build_typed(args),
+            Function::If => <IfFnCall as FnCall>::build_typed(args),
+            Function::IntMod => <IntModFnCall as FnCall>::build_typed(args),
+            Function::Left => <LeftFnCall as FnCall>::build_typed(args),
+            Function::Lt => <LtFnCall as FnCall>::build_typed(args),
+            Function::LtEq => <LtEqFnCall as FnCall>::build_typed(args),
+            Function::IsNotNull => <IsNotNullFnCall as FnCall>::build_typed(args),
+            Function::IsNull => <IsNullFnCall as FnCall>::build_typed(args),
+            Function::Lower => <LowerFnCall as FnCall>::build_typed(args),
+            Function::Max => <MaxFnCall as FnCall>::build_typed(args),
+            Function::Min => <MinFnCall as FnCall>::build_typed(args),
+            Function::Multiply => <MultiplyFnCall as FnCall>::build_typed(args),
+            Function::Neq => <NeqFnCall as FnCall>::build_typed(args),
+            Function::Not => <NotFnCall as FnCall>::build_typed(args),
+            Function::Or => <OrFnCall as FnCall>::build_typed(args),
+            Function::Pow => <PowFnCall as FnCall>::build_typed(args),
+            Function::Sqrt => <SqrtFnCall as FnCall>::build_typed(args),
+            Function::RegexpExtract => <RegexpExtractFnCall as FnCall>::build_typed(args),
+            Function::RegexpLike => <RegexpLikeFnCall as FnCall>::build_typed(args),
+            Function::Right => <RightFnCall as FnCall>::build_typed(args),
+            Function::Round => <RoundFnCall as FnCall>::build_typed(args),
+            Function::SplitAfter => <SplitAfterFnCall as FnCall>::build_typed(args),
+            Function::SplitBefore => <SplitBeforeFnCall as FnCall>::build_typed(args),
+            Function::Subtract => <SubtractFnCall as FnCall>::build_typed(args),
+            Function::Substring => <SubstringFnCall as FnCall>::build_typed(args),
+            Function::SubstringCount => <SubstringCountFnCall as FnCall>::build_typed(args),
+            Function::TextJoin => <TextJoinFnCall as FnCall>::build_typed(args),
+            Function::Trim => <TrimFnCall as FnCall>::build_typed(args),
+            Function::Upper => <UpperFnCall as FnCall>::build_typed(args),
         }
     }
 
@@ -415,44 +363,6 @@ impl Function {
     }
 }
 
-/// Return type of a string function for `target_type`: `STRING`, or `F64` if the target accepts
-/// `f64` but not strings (`CompileFnBuilder::apply_types` then coerces the result to `f64`).
-pub(super) fn infer_str_return_type(
-    function: Function,
-    target_type: InferredTypeSet,
-) -> Result<InferredTypeSet, TypeError> {
-    if target_type.string {
-        Ok(InferredTypeSet::STRING)
-    } else if target_type.f64 {
-        Ok(InferredTypeSet::F64)
-    } else {
-        Err(TypeError::WrongFunctionReturnType {
-            function,
-            expected: target_type,
-            got: InferredTypeSet::STRING,
-        })
-    }
-}
-
-/// Return type of a function computing an `i64` for `target_type`: `I64`, or `F64` if the target
-/// accepts `f64` but not `i64` (`CompileFnBuilder::apply_types` then widens the result).
-pub(super) fn infer_i64_return_type(
-    function: Function,
-    target_type: InferredTypeSet,
-) -> Result<InferredTypeSet, TypeError> {
-    if target_type.i64 {
-        Ok(InferredTypeSet::I64)
-    } else if target_type.f64 {
-        Ok(InferredTypeSet::F64)
-    } else {
-        Err(TypeError::WrongFunctionReturnType {
-            function,
-            expected: target_type,
-            got: InferredTypeSet::I64.union(InferredTypeSet::F64),
-        })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FnCallEnum {
     Abs(AbsFnCall),
@@ -493,6 +403,27 @@ pub(crate) enum FnCallEnum {
     TextJoin(TextJoinFnCall),
     Trim(TrimFnCall),
     Upper(UpperFnCall),
+}
+
+/// Returns the inferred return type for a string-producing function under `target_type`.
+///
+/// String functions return `STRING` when the parent accepts strings, or coerce to `F64` when the
+/// parent expects a numeric type (such as `ADD` or a numeric aggregation).
+pub(super) fn infer_str_return_type(
+    function: Function,
+    target_type: InferredTypeSet,
+) -> Result<InferredTypeSet, TypeError> {
+    if target_type.string {
+        Ok(InferredTypeSet::STRING)
+    } else if target_type.f64 {
+        Ok(InferredTypeSet::F64)
+    } else {
+        Err(TypeError::WrongFunctionReturnType {
+            function,
+            expected: target_type,
+            got: InferredTypeSet::STRING,
+        })
+    }
 }
 
 impl FnCallEnum {
@@ -729,7 +660,7 @@ pub(crate) fn validate_literal(
 /// Implements the type-inference, typed-AST, and lowering phases of a function call.
 ///
 /// The static methods operate on an [`UntypedExpr`] call before a concrete call node exists.
-/// Once [`FnCall::call_with_types`] has produced that node, [`FnCall::args_mut`] and
+/// Once [`FnCall::build_typed`] has produced that node, [`FnCall::args_mut`] and
 /// [`FnCall::emit_cranelift_ir`] operate on its typed representation.
 pub(crate) trait FnCall: std::fmt::Debug + Into<FnCallEnum> {
     const ARG_COUNT: ArgumentCount;
@@ -756,20 +687,14 @@ pub(crate) trait FnCall: std::fmt::Debug + Into<FnCallEnum> {
         Ok(())
     }
 
-    /// Builds the typed call after concrete variable types have been supplied.
+    /// Builds the typed call bottom-up from its already-typed child expressions.
     ///
-    /// `target_type_set` communicates the result types set accepted by the parent call. The
-    /// implementation selects a concrete result type, applies compatible target types to its
-    /// arguments through `context`, and stores any compilation resources on the typed call.
-    ///
-    /// The type of the returned is given to the caller in the TypedExpr object.
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError>
-    where
-        Self: Sized;
+    /// Argument count and untyped literal contracts have already been validated by
+    /// [`FnCall::validate_args`]. Implementations select a concrete return type, coerce child
+    /// expressions as needed, and return [`TypedExpr::none()`] when an incompatible or missing
+    /// child makes the call statically absent.
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError>
+    where Self: Sized;
 
     /// Returns the typed child expressions that participate in recursive AST passes.
     ///
