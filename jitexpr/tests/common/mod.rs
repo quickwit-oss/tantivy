@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
-use ephyra::Source;
+use ephyra::{BoxGen, Config, GenExt, Source};
 
 use super::jitexpr::ast::{Function, Literal, UntypedExpr, infer_types};
 use super::jitexpr::compile::{CompiledFn, StringArena};
@@ -807,11 +807,38 @@ pub fn expr_depth(expr: &UntypedExpr) -> usize {
     }
 }
 
-/// Shrinks an `UntypedExpr` while keeping every candidate strictly smaller in `expr_size` (or
-/// simpler literal) and well-typed.
+/// Returns a `Config` with `tests` iterations and `.no_regressions()` so `cargo test` never
+/// writes `.ephyra/regressions/*.jsonl` into the working tree.
+pub fn test_config(tests: u64) -> Config {
+    Config::default().tests(tests).no_regressions()
+}
+
+#[ephyra::generator]
+pub fn is_valid_expr(expr: &UntypedExpr) -> bool {
+    infer_types(expr).is_ok()
+}
+
+pub fn expr_metrics(expr: &UntypedExpr, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("nodes", expr_size(expr) as f64),
+        ("depth", expr_depth(expr) as f64),
+    ]
+}
+
+#[ephyra::generator(is_valid_expr, metrics = expr_metrics)]
+pub fn valid_expr_gen() -> BoxGen<UntypedExpr> {
+    (|g: &mut Source| gen_valid_expr(g))
+        .with_shrink(shrink_expr_full)
+        .boxed()
+}
+
+/// Shrinks an `UntypedExpr` while keeping every candidate strictly smaller in `expr_size` and
+/// well-typed.
 ///
-/// Note: for `check_shrinker` (which asserts strict decrease in `expr_size`), use
-/// [`shrink_expr_size`]. For failure minimization, [`shrink_expr_full`] also shrinks literals.
+/// Written against ephyra's visitor API directly because recursive argument shrinking must filter
+/// out candidates that fail `UntypedExpr::new_fn_call` or `infer_types` (which
+/// `#[ephyra::shrinker]` does not support inside recursive `map` pipelines). Used by
+/// `check_shrinker`; for failure minimization, [`shrink_expr_full`] also shrinks literals in place.
 pub fn shrink_expr_size(
     expr: &UntypedExpr,
     visitor: &mut dyn FnMut(UntypedExpr) -> ControlFlow<()>,
@@ -863,62 +890,58 @@ pub fn shrink_expr_size(
     }
 }
 
-fn shrink_literal(
-    lit: &Literal,
-    visitor: &mut dyn FnMut(Literal) -> ControlFlow<()>,
-) -> ControlFlow<()> {
+fn shrink_literal_candidates(lit: &Literal) -> Vec<Literal> {
+    let mut out = Vec::new();
     match lit {
-        Literal::None => ControlFlow::Continue(()),
-        Literal::Bool(true) => visitor(Literal::Bool(false)),
-        Literal::Bool(false) => ControlFlow::Continue(()),
+        Literal::Bool(true) => out.push(Literal::Bool(false)),
         Literal::I64(v) if *v != 0 => {
-            visitor(Literal::I64(0))?;
+            out.push(Literal::I64(0));
             if *v != 1 && *v != -1 {
-                visitor(Literal::I64(v / 2))?;
+                out.push(Literal::I64(v / 2));
             }
-            ControlFlow::Continue(())
         }
         Literal::U64(v) if *v != 0 => {
-            visitor(Literal::U64(0))?;
+            out.push(Literal::U64(0));
             if *v != 1 {
-                visitor(Literal::U64(v / 2))?;
+                out.push(Literal::U64(v / 2));
             }
-            ControlFlow::Continue(())
         }
-        Literal::F64(v) if v.get() != 0.0 => visitor(Literal::try_from(0.0).unwrap()),
-        Literal::String(s) if !s.is_empty() => visitor(Literal::from("")),
-        _ => ControlFlow::Continue(()),
+        Literal::F64(v) if v.get() != 0.0 => out.push(Literal::try_from(0.0).unwrap()),
+        Literal::String(s) if !s.is_empty() => out.push(Literal::from("")),
+        _ => {}
     }
+    out
 }
 
+/// Shrinks an `UntypedExpr` structurally (like [`shrink_expr_size`]) and also simplifies literals.
 pub fn shrink_expr_full(
     expr: &UntypedExpr,
     visitor: &mut dyn FnMut(UntypedExpr) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     shrink_expr_size(expr, visitor)?;
     match expr {
-        UntypedExpr::Literal(lit) => shrink_literal(lit, &mut |smaller| {
-            let candidate = UntypedExpr::literal(smaller);
-            if infer_types(&candidate).is_ok() {
-                visitor(candidate)
-            } else {
-                ControlFlow::Continue(())
+        UntypedExpr::Literal(lit) => {
+            for smaller in shrink_literal_candidates(lit) {
+                let candidate = UntypedExpr::literal(smaller);
+                if infer_types(&candidate).is_ok() {
+                    visitor(candidate)?;
+                }
             }
-        }),
+            ControlFlow::Continue(())
+        }
         UntypedExpr::Variable(_) => ControlFlow::Continue(()),
         UntypedExpr::FnCall { function, args } => {
             for (idx, arg) in args.iter().enumerate() {
                 if let UntypedExpr::Literal(lit) = arg {
-                    shrink_literal(lit, &mut |smaller| {
+                    for smaller in shrink_literal_candidates(lit) {
                         let mut new_args = args.clone();
                         new_args[idx] = UntypedExpr::literal(smaller);
                         if let Ok(candidate) = UntypedExpr::new_fn_call(*function, new_args)
                             && infer_types(&candidate).is_ok()
                         {
-                            return visitor(candidate);
+                            visitor(candidate)?;
                         }
-                        ControlFlow::Continue(())
-                    })?;
+                    }
                 }
             }
             ControlFlow::Continue(())
@@ -1057,20 +1080,57 @@ pub fn gen_eval_batch(
     }
 }
 
-pub fn shrink_eval_batch(
-    batch: &EvalBatch,
-    visitor: &mut dyn FnMut(EvalBatch) -> ControlFlow<()>,
-) -> ControlFlow<()> {
+#[ephyra::generator]
+pub fn is_valid_eval_batch(batch: &EvalBatch) -> bool {
+    infer_types(&batch.expr).is_ok() && !batch.rows.is_empty()
+}
+
+pub fn eval_batch_metrics(batch: &EvalBatch, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("nodes", expr_size(&batch.expr) as f64),
+        ("depth", expr_depth(&batch.expr) as f64),
+        ("rows", batch.rows.len() as f64),
+    ]
+}
+
+pub fn eval_batch_gen(
+    allow_mismatched_types: bool,
+    kind_opt: Option<ExprKind>,
+    row_count: usize,
+) -> BoxGen<EvalBatch> {
+    (move |g: &mut Source| gen_eval_batch(g, allow_mismatched_types, kind_opt, row_count))
+        .with_shrink(shrink_eval_batch)
+        .boxed()
+}
+
+#[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
+pub fn eval_batch_matching_gen() -> BoxGen<EvalBatch> {
+    eval_batch_gen(false, None, 8)
+}
+
+#[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
+pub fn eval_batch_mismatched_gen() -> BoxGen<EvalBatch> {
+    eval_batch_gen(true, None, 8)
+}
+
+#[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
+pub fn bool_expr_batch_gen() -> BoxGen<EvalBatch> {
+    eval_batch_gen(false, Some(ExprKind::Bool), 8)
+}
+
+#[ephyra::shrinker]
+pub fn shrink_eval_batch(batch: &EvalBatch) -> Vec<EvalBatch> {
+    let mut out = Vec::new();
     // 1. Reduce row count down to 1.
     if batch.rows.len() > 1 {
         for idx in 0..batch.rows.len() {
             let mut rows = batch.rows.clone();
             rows.remove(idx);
-            visitor(EvalBatch {
+            out.push(EvalBatch {
                 expr: batch.expr.clone(),
                 var_types: batch.var_types.clone(),
                 rows,
-            })?;
+            });
         }
     }
     // 2. Drop one declared variable (simulating a missing column).
@@ -1087,11 +1147,11 @@ pub fn shrink_eval_batch(
                     .collect()
             })
             .collect();
-        visitor(EvalBatch {
+        out.push(EvalBatch {
             expr: batch.expr.clone(),
             var_types,
             rows,
-        })?;
+        });
     }
     // 3. Simplify individual cell values inside rows.
     for (r_idx, row) in batch.rows.iter().enumerate() {
@@ -1108,22 +1168,28 @@ pub fn shrink_eval_batch(
             if let Some(new_val) = simpler {
                 let mut rows = batch.rows.clone();
                 rows[r_idx][c_idx] = (name.clone(), new_val);
-                visitor(EvalBatch {
+                out.push(EvalBatch {
                     expr: batch.expr.clone(),
                     var_types: batch.var_types.clone(),
                     rows,
-                })?;
+                });
             }
         }
     }
     // 4. Shrink AST.
-    shrink_expr_full(&batch.expr, &mut |shrunk_expr| {
-        visitor(EvalBatch {
+    let mut expr_candidates = Vec::new();
+    let _ = shrink_expr_full(&batch.expr, &mut |shrunk_expr| {
+        expr_candidates.push(shrunk_expr);
+        ControlFlow::Continue(())
+    });
+    for shrunk_expr in expr_candidates {
+        out.push(EvalBatch {
             expr: shrunk_expr,
             var_types: batch.var_types.clone(),
             rows: batch.rows.clone(),
-        })
-    })
+        });
+    }
+    out
 }
 
 /// Evaluates `compiled` on `row`, returning the decoded value and the raw 2-word ABI output.
