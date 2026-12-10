@@ -19,7 +19,7 @@ use crate as jitexpr;
 mod common;
 
 use common::{
-    EvalBatch, OwnedValue, eval_batch_gen, eval_compiled_checked, test_config, valid_expr_gen,
+    EvalBatch, OwnedValue, eval_batch_gen, eval_compiled_checked, test_config, valid_expr_boxgen,
     values_bit_equal,
 };
 
@@ -33,6 +33,19 @@ fn var_type_map(var_types: &[(String, VarType)]) -> HashMap<&str, VarType> {
         .iter()
         .map(|(name, ty)| (name.as_str(), *ty))
         .collect()
+}
+
+/// Whether two results are the same: the same bits for present primitive values (NaN payloads
+/// included), the same string for strings.
+fn same_result(
+    result_type: VarType,
+    (lhs, lhs_raw): (&OwnedValue, [u64; 2]),
+    (rhs, rhs_raw): (&OwnedValue, [u64; 2]),
+) -> bool {
+    match result_type {
+        VarType::Str => lhs == rhs,
+        _ => lhs_raw[1] == rhs_raw[1] && (lhs_raw[1] == 0 || lhs_raw[0] == rhs_raw[0]),
+    }
 }
 
 fn make_test_jit_builder(opt_level: &str, regalloc_checker: bool) -> JITBuilder {
@@ -296,12 +309,20 @@ fn prop_cranelift_opt_level_equivalence_and_abi(batch: EvalBatch) {
         let (v_fresh, _) = eval_compiled_checked(&fn_speed, row, &mut fresh_arena, false);
 
         assert!(
-            values_bit_equal(&v_none, &v_speed),
+            same_result(
+                fn_speed.result_type(),
+                (&v_none, raw_none),
+                (&v_speed, raw_speed)
+            ),
             "opt_level none vs speed mismatch on row {row_idx} for `{expr_str}`: none={v_none:?} \
              ({raw_none:#x?}) vs speed={v_speed:?} ({raw_speed:#x?}), row={row:?}"
         );
         assert!(
-            values_bit_equal(&v_none, &v_size),
+            same_result(
+                fn_speed.result_type(),
+                (&v_none, raw_none),
+                (&v_size, raw_size)
+            ),
             "opt_level none vs speed_and_size mismatch on row {row_idx} for `{expr_str}`: \
              none={v_none:?} vs size={v_size:?} ({raw_size:#x?}), row={row:?}"
         );
@@ -352,27 +373,32 @@ fn build_test_isas() -> Vec<(String, std::sync::Arc<dyn isa::TargetIsa>)> {
         isas.push((label.to_string(), target_isa));
     }
 
-    // Also test Linux x86_64 and aarch64 targets whenever compiled into Cranelift.
-    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-        if let Ok(isa_builder) = isa::lookup_by_name(triple) {
-            let mut flag_builder = settings::builder();
-            flag_builder.set("opt_level", "speed").unwrap();
-            flag_builder.set("enable_verifier", "true").unwrap();
-            flag_builder.set("regalloc_checker", "true").unwrap();
-            flag_builder.set("is_pic", "false").unwrap();
-            let target_isa = isa_builder
-                .finish(settings::Flags::new(flag_builder))
-                .unwrap_or_else(|e| panic!("failed to finish ISA {triple}: {e}"));
-            isas.push((triple.to_string(), target_isa));
-        }
+    // The production targets, whatever the host: the `x86` and `arm64` features of
+    // `cranelift-codegen` are enabled for the tests (see the dev-dependencies of `jitexpr`).
+    for triple in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+    ] {
+        let isa_builder = isa::lookup_by_name(triple)
+            .unwrap_or_else(|e| panic!("the tests must compile for {triple}: {e}"));
+        let mut flag_builder = settings::builder();
+        flag_builder.set("opt_level", "speed").unwrap();
+        flag_builder.set("enable_verifier", "true").unwrap();
+        flag_builder.set("regalloc_checker", "true").unwrap();
+        flag_builder.set("is_pic", "false").unwrap();
+        let target_isa = isa_builder
+            .finish(settings::Flags::new(flag_builder))
+            .unwrap_or_else(|e| panic!("failed to finish ISA {triple}: {e}"));
+        isas.push((triple.to_string(), target_isa));
     }
     isas
 }
 
 /// Property 3: Cranelift backend/flag matrix compilation (varying `is_pic`,
-/// `preserve_frame_pointers`, `enable_alias_analysis`, `opt_level`, plus any enabled cross-ISA
-/// Linux targets) with `enable_verifier = true` and `regalloc_checker = true`.
-#[ephyra::test(config = test_config(150), gen = valid_expr_gen())]
+/// `preserve_frame_pointers`, `enable_alias_analysis`, `opt_level`, plus the `x86_64` and `aarch64`
+/// targets) with `enable_verifier = true` and `regalloc_checker = true`.
+#[ephyra::test(config = test_config(150), gen = valid_expr_boxgen())]
 fn prop_cranelift_isa_flag_matrix_and_regalloc(expr: UntypedExpr) {
     static ISAS: std::sync::OnceLock<Vec<(String, std::sync::Arc<dyn isa::TargetIsa>)>> =
         std::sync::OnceLock::new();
@@ -396,7 +422,14 @@ fn prop_cranelift_isa_flag_matrix_and_regalloc(expr: UntypedExpr) {
         .unwrap();
 
     for (label, target_isa) in isas {
-        let mut ctx = cranelift::codegen::Context::for_function(lowered.context.func.clone());
+        // The function was lowered for the host: use the calling convention of the target.
+        let mut func = lowered.context.func.clone();
+        let call_conv = target_isa.default_call_conv();
+        func.signature.call_conv = call_conv;
+        for signature in func.dfg.signatures.values_mut() {
+            signature.call_conv = call_conv;
+        }
+        let mut ctx = cranelift::codegen::Context::for_function(func);
         ctx.compile(target_isa.as_ref(), &mut ControlPlane::default())
             .unwrap_or_else(|err| {
                 panic!(

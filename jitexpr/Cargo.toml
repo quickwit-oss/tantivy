@@ -17,5 +17,7 @@ regex = "1"
 thiserror = "2.0.1"
 
 [dev-dependencies]
+# Compiles the generated code for the production targets in the Cranelift tests.
+cranelift-codegen = { version = "0.134.3", features = ["x86", "arm64"] }
 ephyra = "0.0.1"
 proptest = "1.7.0"
