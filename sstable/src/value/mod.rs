@@ -33,9 +33,10 @@ pub trait ValueReader: Default {
     }
 
     /// Decodes only the value at `idx` directly from a serialized value block.
-    /// Returning `Ok(None)` falls back to `load()` + `value(idx)`.
-    fn load_single(&mut self, _data: &[u8], _idx: usize) -> io::Result<Option<Self::Value>> {
-        Ok(None)
+    fn load_single(&mut self, data: &[u8], idx: usize) -> io::Result<Self::Value>
+    where Self::Value: Clone {
+        self.load(data)?;
+        Ok(self.value(idx).clone())
     }
 }
 

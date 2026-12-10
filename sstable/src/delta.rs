@@ -206,7 +206,8 @@ pub struct DeltaReader<TValueReader> {
     value_reader: TValueReader,
     block_reader: BlockReader,
     idx: usize,
-    unloaded_values_len: usize,
+    values_loaded: bool,
+    values_num_bytes: usize,
 }
 
 impl<TValueReader> DeltaReader<TValueReader>
@@ -219,7 +220,8 @@ where TValueReader: value::ValueReader
             suffix_range: 0..0,
             value_reader: TValueReader::default(),
             block_reader: BlockReader::new(reader),
-            unloaded_values_len: 0,
+            values_loaded: true,
+            values_num_bytes: 0,
         }
     }
 
@@ -232,7 +234,8 @@ where TValueReader: value::ValueReader
             suffix_range: 0..0,
             value_reader: TValueReader::default(),
             block_reader: BlockReader::from_multiple_blocks(reader),
-            unloaded_values_len: 0,
+            values_loaded: true,
+            values_num_bytes: 0,
         }
     }
 
@@ -299,16 +302,17 @@ where TValueReader: value::ValueReader
                 return Ok(false);
             }
             let buf = self.block_reader.buffer();
-            let (consumed_len, unloaded_len) = match if LAZY {
+            let (values_num_bytes, values_loaded) = match if LAZY {
                 self.value_reader.skip(buf)?
             } else {
                 None
             } {
-                Some(len) => (len, len),
-                None => (self.value_reader.load(buf)?, 0),
+                Some(len) => (len, false),
+                None => (self.value_reader.load(buf)?, true),
             };
-            self.unloaded_values_len = unloaded_len;
-            self.block_reader.advance(consumed_len);
+            self.values_num_bytes = values_num_bytes;
+            self.values_loaded = values_loaded;
+            self.block_reader.advance(values_num_bytes);
             self.idx = 0;
         } else {
             self.idx += 1;
@@ -318,26 +322,19 @@ where TValueReader: value::ValueReader
 
     #[inline]
     pub(crate) fn ensure_values_loaded(&mut self) -> io::Result<()> {
-        if self.unloaded_values_len != 0 {
-            let slice = self
-                .block_reader
-                .buffer_from_to(0..self.unloaded_values_len);
+        if !self.values_loaded {
+            let slice = self.block_reader.buffer_from_to(0..self.values_num_bytes);
             self.value_reader.load(slice)?;
-            self.unloaded_values_len = 0;
+            self.values_loaded = true;
         }
         Ok(())
     }
 
-    pub(crate) fn value_owned(&mut self) -> io::Result<TValueReader::Value>
+    pub(crate) fn into_value(mut self) -> io::Result<TValueReader::Value>
     where TValueReader::Value: Clone {
-        if self.unloaded_values_len != 0 {
-            let slice = self
-                .block_reader
-                .buffer_from_to(0..self.unloaded_values_len);
-            if let Some(val) = self.value_reader.load_single(slice, self.idx)? {
-                return Ok(val);
-            }
-            self.ensure_values_loaded()?;
+        if !self.values_loaded {
+            let slice = self.block_reader.buffer_from_to(0..self.values_num_bytes);
+            return self.value_reader.load_single(slice, self.idx);
         }
         Ok(self.value_reader.value(self.idx).clone())
     }
