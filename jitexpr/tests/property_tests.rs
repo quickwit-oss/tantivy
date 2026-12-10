@@ -1184,8 +1184,14 @@ fn prop_metamorphic_relations(case: MetamorphicCase) {
     let call = |function: Function, args: Vec<UntypedExpr>| {
         UntypedExpr::new_fn_call(function, args).unwrap()
     };
-    if matches!(case.relation, Relation::IfSameBranches) && has_repeated_variable(a) {
-        // The type of a variable used twice may depend on the context (see `reference`).
+    if matches!(case.relation, Relation::IfSameBranches)
+        && has_repeated_variable(&call(
+            Function::If,
+            vec![c.clone(), a.clone(), UntypedExpr::literal(Literal::None)],
+        ))
+    {
+        // A variable shared with `c` (or repeated in `a`) can be narrowed by `c`'s static type
+        // constraints when compiling `(IF c a a)` vs compiling `a` alone.
         return;
     }
     let (lhs, rhs) = match case.relation {

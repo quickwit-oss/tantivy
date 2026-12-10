@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::mem;
 use std::sync::Arc;
 
@@ -19,9 +20,10 @@ use crate::functions::{SharedRegexMatches, declare_native_functions, register_ji
 use crate::types::{SafeF64, VarType};
 
 pub(crate) struct CompileFnBuilder<'types, 'names> {
-    variable_types: &'types HashMap<&'names str, VarType>,
+    variable_types: HashMap<&'names str, VarType>,
     input_vars: Vec<TypedVariable>,
     regexes: Vec<Arc<Regex>>,
+    _types_lifetime: PhantomData<&'types ()>,
 }
 
 pub(super) struct LoweredFunction {
@@ -68,9 +70,10 @@ fn make_jit_builder() -> Result<JITBuilder, CompileError> {
 impl<'types, 'names> CompileFnBuilder<'types, 'names> {
     pub(crate) fn new(variable_types: &'types HashMap<&'names str, VarType>) -> Self {
         CompileFnBuilder {
-            variable_types,
+            variable_types: variable_types.clone(),
             input_vars: Vec::new(),
             regexes: Vec::new(),
+            _types_lifetime: PhantomData,
         }
     }
 
@@ -86,7 +89,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         crate::ast::infer_type_with_variable_types(
             untyped_expr,
             target_type_set,
-            self.variable_types,
+            &self.variable_types,
         )
         .unwrap_or(InferredTypeSet::NONE)
     }
@@ -151,6 +154,16 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         untyped_expr: &UntypedExpr,
     ) -> Result<TypedExpr, CompileError> {
         let untyped_expr = strip_unused_regexp_captures(untyped_expr);
+        // Drop segment columns whose type cannot satisfy the expression's static type constraints
+        // (treating them as missing on this segment). This prevents a mismatched column (e.g.
+        // `b1: U64` in `(IF b0 (IF false true b1) b1)`) from hijacking an enclosing `IF`'s type.
+        if let Ok(inferred) = crate::ast::infer_types(&untyped_expr) {
+            self.variable_types.retain(|name, var_type| {
+                inferred
+                    .get(name)
+                    .is_none_or(|allowed| allowed.contains(*var_type))
+            });
+        }
         let mut typed_expr = self.apply_types(&untyped_expr, InferredTypeSet::ALL)?;
         self.assign_variable_ids(&mut typed_expr);
         Ok(typed_expr)
@@ -287,11 +300,11 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
     ) -> Result<CompiledFn, CompileError> {
         // The variable types are only used to build a typed expression: `expression` is already
         // typed.
-        let variable_types: HashMap<&str, VarType> = HashMap::new();
         let builder = CompileFnBuilder {
-            variable_types: &variable_types,
+            variable_types: HashMap::new(),
             input_vars,
             regexes: Vec::new(),
+            _types_lifetime: PhantomData,
         };
         builder.compile_typed_expr(expression)
     }
