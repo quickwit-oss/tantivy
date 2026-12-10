@@ -71,8 +71,50 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         }
     }
 
-    pub(crate) fn variable_types(&self) -> &HashMap<&'names str, VarType> {
-        self.variable_types
+    /// Returns the types `untyped_expr` can have for `target_type_set` on this segment.
+    ///
+    /// A sub-expression that cannot be typed with the column types of the segment is absent (see
+    /// `infer_type_with_variable_types`).
+    pub(crate) fn segment_types(
+        &self,
+        untyped_expr: &UntypedExpr,
+        target_type_set: InferredTypeSet,
+    ) -> InferredTypeSet {
+        crate::ast::infer_type_with_variable_types(
+            untyped_expr,
+            target_type_set,
+            self.variable_types,
+        )
+        .unwrap_or(InferredTypeSet::NONE)
+    }
+
+    /// Same as `apply_types`, but `untyped_expr` is absent if it cannot have one of the
+    /// `target_type_set` types on this segment, e.g. a comparison typed for a `u64` branch of an
+    /// `IF` whose other branch is a `u64` column.
+    pub(crate) fn apply_types_or_none(
+        &mut self,
+        untyped_expr: &UntypedExpr,
+        target_type_set: InferredTypeSet,
+    ) -> Result<TypedExpr, CompileError> {
+        let has_target_type = match untyped_expr {
+            UntypedExpr::Literal(literal) => {
+                literal.is_none() || !literal.types().intersect(target_type_set).is_none()
+            }
+            // Numerical columns are converted to the target type.
+            UntypedExpr::Variable(_) => true,
+            // Function results are converted to `f64` when the target accepts `f64` (see
+            // `coerce_fn_result`).
+            UntypedExpr::FnCall { .. } => {
+                let types = self.segment_types(untyped_expr, InferredTypeSet::ALL);
+                !types.intersect(target_type_set).is_none()
+                    || (target_type_set.f64
+                        && (types.string || !types.intersect(InferredTypeSet::NUMERICAL).is_none()))
+            }
+        };
+        if !has_target_type {
+            return Ok(TypedExpr::none());
+        }
+        self.apply_types(untyped_expr, target_type_set)
     }
 
     /// If a variable is missing from `variable_types`, it is treated as `None`.

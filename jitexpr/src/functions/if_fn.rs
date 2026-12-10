@@ -73,6 +73,22 @@ fn common_types_for_branches(
     }
 }
 
+/// Converts a typed branch to `return_type`, or makes it absent if its type cannot be converted.
+///
+/// An absent branch gets the type of the other branch.
+fn coerce_branch(branch: TypedExpr, return_type: VarType) -> TypedExpr {
+    let branch_type = branch.return_type;
+    let convertible = branch_type == return_type
+        || branch_type == VarType::None
+        || (branch_type.is_numerical() && return_type.is_numerical())
+        || (branch_type == VarType::Str && return_type == VarType::F64);
+    if convertible {
+        branch.coerce(return_type)
+    } else {
+        TypedExpr::none().coerce(return_type)
+    }
+}
+
 fn select_type(types: InferredTypeSet) -> VarType {
     if types.string {
         VarType::Str
@@ -125,7 +141,7 @@ impl FnCall for IfFnCall {
         context: &mut CompileFnBuilder<'_, '_>,
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
-        let condition = context.apply_types(&args[0], InferredTypeSet::BOOLEAN)?;
+        let condition = context.apply_types_or_none(&args[0], InferredTypeSet::BOOLEAN)?;
         // Absent or non-bool condition makes IF unconditionally null.
         if condition.return_type != VarType::Bool {
             return Ok(TypedExpr::none());
@@ -137,16 +153,9 @@ impl FnCall for IfFnCall {
         } else {
             target
         };
-        let left = crate::ast::infer_type_with_variable_types(
-            &args[1],
-            branch_target,
-            context.variable_types(),
-        )?;
-        let right = crate::ast::infer_type_with_variable_types(
-            &args[2],
-            branch_target,
-            context.variable_types(),
-        )?;
+        // A branch that cannot be typed with the column types of this segment is absent.
+        let left = context.segment_types(&args[1], branch_target);
+        let right = context.segment_types(&args[2], branch_target);
         let combined = common_types_for_branches(&args[1], left, &args[2], right, target);
         let return_types = if !combined.intersect(target).is_none() {
             combined.intersect(target)
@@ -161,13 +170,14 @@ impl FnCall for IfFnCall {
         }
         let return_type = select_type(return_types);
         let branch_target = InferredTypeSet::singleton(return_type);
-        // `coerce` gives absent branches the type of the other branch.
-        let when_true = context
-            .apply_types(&args[1], branch_target)?
-            .coerce(return_type);
-        let when_false = context
-            .apply_types(&args[2], branch_target)?
-            .coerce(return_type);
+        let when_true = coerce_branch(
+            context.apply_types_or_none(&args[1], branch_target)?,
+            return_type,
+        );
+        let when_false = coerce_branch(
+            context.apply_types_or_none(&args[2], branch_target)?,
+            return_type,
+        );
         Ok(TypedExpr {
             return_type,
             ast: TypedExprAst::from_fn_call(IfFnCall {
@@ -285,6 +295,106 @@ mod tests {
                     .as_i64()
             },
             None
+        );
+    }
+
+    /// Evaluates `expression` with `columns` (name, type, value), and passes the result type and
+    /// value to `check`.
+    fn eval_with_columns(
+        expression: &str,
+        columns: &[(&str, VarType, VariableValue)],
+        check: impl FnOnce(VarType, VariableValue),
+    ) {
+        let expression = deserialize(expression).unwrap();
+        assert!(crate::ast::infer_types(&expression).is_ok());
+        let variable_types: HashMap<&str, VarType> =
+            columns.iter().map(|(name, ty, _)| (*name, *ty)).collect();
+        let compiled = compile(&expression, &variable_types).unwrap();
+        let args: Vec<VariableValue> = compiled
+            .inputs()
+            .iter()
+            .map(|input| {
+                columns
+                    .iter()
+                    .find(|(name, ..)| *name == input.variable_name.as_ref())
+                    .map(|(.., value)| *value)
+                    .unwrap()
+            })
+            .collect();
+        let result_type = compiled.result_type();
+        let mut compiled = compiled.context();
+        // SAFETY: `args` follows `compiled.inputs()`, with values matching the column types.
+        check(result_type, unsafe { compiled.call(&args) });
+    }
+
+    // Found by the property tests: a column of an unexpected type on a segment makes the
+    // sub-expressions that cannot be typed absent, instead of failing the compilation.
+    #[test]
+    fn test_nested_if_with_unexpected_column_types_is_absent() {
+        // `s0` is a bool column: the inner IF mixes a string and a bool.
+        eval_with_columns(
+            r#"(IF false (IF true "-3.5" s0) s0)"#,
+            &[("s0", VarType::Bool, VariableValue::some(true))],
+            |result_type, value| {
+                assert_eq!(result_type, VarType::Bool);
+                assert_eq!(unsafe { value.as_bool() }, Some(true));
+            },
+        );
+
+        // `b1` is a u64 column: the inner IF mixes a bool and a u64.
+        for (b0, expected) in [(false, Some(7)), (true, None)] {
+            eval_with_columns(
+                "(IF b0 (IF false true b1) b1)",
+                &[
+                    ("b0", VarType::Bool, VariableValue::some(b0)),
+                    ("b1", VarType::U64, VariableValue::some(7u64)),
+                ],
+                |result_type, value| {
+                    assert_eq!(result_type, VarType::U64);
+                    assert_eq!(unsafe { value.as_u64() }, expected);
+                },
+            );
+        }
+
+        // The branch is a comparison, which can only be typed as bool.
+        eval_with_columns(
+            "(IF b0 (IF true b1 (LT_EQ 1u64 n2)) b1)",
+            &[
+                ("b0", VarType::Bool, VariableValue::some(false)),
+                ("b1", VarType::U64, VariableValue::some(3u64)),
+                ("n2", VarType::F64, VariableValue::some(2.0)),
+            ],
+            |result_type, value| {
+                assert_eq!(result_type, VarType::U64);
+                assert_eq!(unsafe { value.as_u64() }, Some(3));
+            },
+        );
+
+        // Under `ABS`: the absent inner IF makes `REGEXP_LIKE` false.
+        eval_with_columns(
+            r#"(ABS (IF (REGEXP_LIKE (IF b0 s1 "x") "a") n2 1.5f64))"#,
+            &[
+                ("b0", VarType::Bool, VariableValue::some(true)),
+                ("s1", VarType::U64, VariableValue::some(1u64)),
+                ("n2", VarType::F64, VariableValue::some(-4.0)),
+            ],
+            |result_type, value| {
+                assert_eq!(result_type, VarType::F64);
+                assert_eq!(unsafe { value.as_f64() }, Some(1.5));
+            },
+        );
+
+        // `s0` is an i64 column.
+        eval_with_columns(
+            r#"(IF false (IF flag s0 "abc") "")"#,
+            &[
+                ("flag", VarType::Bool, VariableValue::some(true)),
+                ("s0", VarType::I64, VariableValue::some(1i64)),
+            ],
+            |result_type, value| {
+                assert_eq!(result_type, VarType::Str);
+                assert_eq!(unsafe { value.as_str() }, Some(""));
+            },
         );
     }
 }
