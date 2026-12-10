@@ -581,7 +581,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         mut reader: DeltaReader<TSSTable::ValueReader>,
     ) -> io::Result<Option<TSSTable::Value>> {
         if let Some(_ord) = self.decode_up_to_key(key, &mut reader)? {
-            Ok(Some(reader.value_owned()?))
+            Ok(Some(reader.into_value()?))
         } else {
             Ok(None)
         }
