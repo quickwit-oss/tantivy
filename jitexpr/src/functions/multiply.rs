@@ -73,17 +73,13 @@ impl FnCall for MultiplyFnCall {
         Self::ARG_COUNT.validate(args)?;
         let mut return_types = InferredTypeSet::NUMERICAL.intersect(target_type_set);
         for arg in args {
-            let arg_types = crate::ast::infer_type_with_variable_types(
-                arg,
-                InferredTypeSet::NUMERICAL,
-                context.variable_types(),
-            )?;
+            let arg_types = context.segment_types(arg, InferredTypeSet::NUMERICAL);
             return_types = return_types.intersect(arg_types);
         }
         let return_type = select_return_type(with_float_fallback(return_types));
         let typed_args = args
             .iter()
-            .map(|arg| context.apply_types(arg, InferredTypeSet::singleton(return_type)))
+            .map(|arg| context.apply_types_or_none(arg, InferredTypeSet::singleton(return_type)))
             .collect::<Result<Vec<_>, _>>()?;
         if typed_args
             .iter()

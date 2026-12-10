@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::mem;
 use std::sync::Arc;
 
@@ -18,15 +19,16 @@ use crate::functions::{declare_native_functions, register_jit_symbols};
 use crate::types::{SafeF64, VarType};
 
 pub(crate) struct CompileFnBuilder<'types, 'names> {
-    variable_types: &'types HashMap<&'names str, VarType>,
+    variable_types: HashMap<&'names str, VarType>,
     input_vars: Vec<TypedVariable>,
+    _types_lifetime: PhantomData<&'types ()>,
 }
 
-struct LoweredFunction {
+pub(super) struct LoweredFunction {
     module: JITModule,
-    context: CodegenContext,
+    pub(super) context: CodegenContext,
     function_id: FuncId,
-    input_vars: Vec<TypedVariable>,
+    pub(super) input_vars: Vec<TypedVariable>,
     expression: Box<TypedExpr>,
 }
 
@@ -66,13 +68,56 @@ fn make_jit_builder() -> Result<JITBuilder, CompileError> {
 impl<'types, 'names> CompileFnBuilder<'types, 'names> {
     pub(crate) fn new(variable_types: &'types HashMap<&'names str, VarType>) -> Self {
         CompileFnBuilder {
-            variable_types,
+            variable_types: variable_types.clone(),
             input_vars: Vec::new(),
+            _types_lifetime: PhantomData,
         }
     }
 
-    pub(crate) fn variable_types(&self) -> &HashMap<&'names str, VarType> {
-        self.variable_types
+    /// Returns the types `untyped_expr` can have for `target_type_set` on this segment.
+    ///
+    /// A sub-expression that cannot be typed with the column types of the segment is absent (see
+    /// `infer_type_with_variable_types`).
+    pub(crate) fn segment_types(
+        &self,
+        untyped_expr: &UntypedExpr,
+        target_type_set: InferredTypeSet,
+    ) -> InferredTypeSet {
+        crate::ast::infer_type_with_variable_types(
+            untyped_expr,
+            target_type_set,
+            &self.variable_types,
+        )
+        .unwrap_or(InferredTypeSet::NONE)
+    }
+
+    /// Same as `apply_types`, but `untyped_expr` is absent if it cannot have one of the
+    /// `target_type_set` types on this segment, e.g. a comparison typed for a `u64` branch of an
+    /// `IF` whose other branch is a `u64` column.
+    pub(crate) fn apply_types_or_none(
+        &mut self,
+        untyped_expr: &UntypedExpr,
+        target_type_set: InferredTypeSet,
+    ) -> Result<TypedExpr, CompileError> {
+        let has_target_type = match untyped_expr {
+            UntypedExpr::Literal(literal) => {
+                literal.is_none() || !literal.types().intersect(target_type_set).is_none()
+            }
+            // Numerical columns are converted to the target type.
+            UntypedExpr::Variable(_) => true,
+            // Function results are converted to `f64` when the target accepts `f64` (see
+            // `coerce_fn_result`).
+            UntypedExpr::FnCall { .. } => {
+                let types = self.segment_types(untyped_expr, InferredTypeSet::ALL);
+                !types.intersect(target_type_set).is_none()
+                    || (target_type_set.f64
+                        && (types.string || !types.intersect(InferredTypeSet::NUMERICAL).is_none()))
+            }
+        };
+        if !has_target_type {
+            return Ok(TypedExpr::none());
+        }
+        self.apply_types(untyped_expr, target_type_set)
     }
 
     /// If a variable is missing from `variable_types`, it is treated as `None`.
@@ -80,6 +125,16 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         &mut self,
         untyped_expr: &UntypedExpr,
     ) -> Result<TypedExpr, CompileError> {
+        // Drop segment columns whose type cannot satisfy the expression's static type constraints
+        // (treating them as missing on this segment). This prevents a mismatched column (e.g.
+        // `b1: U64` in `(IF b0 (IF false true b1) b1)`) from hijacking an enclosing `IF`'s type.
+        if let Ok(inferred) = crate::ast::infer_types(untyped_expr) {
+            self.variable_types.retain(|name, var_type| {
+                inferred
+                    .get(name)
+                    .is_none_or(|allowed| allowed.contains(*var_type))
+            });
+        }
         let mut typed_expr = self.apply_types(untyped_expr, InferredTypeSet::ALL)?;
         self.assign_variable_ids(&mut typed_expr);
         Ok(typed_expr)
@@ -216,10 +271,10 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
     ) -> Result<CompiledFn, CompileError> {
         // The variable types are only used to build a typed expression: `expression` is already
         // typed.
-        let variable_types: HashMap<&str, VarType> = HashMap::new();
         let builder = CompileFnBuilder {
-            variable_types: &variable_types,
+            variable_types: HashMap::new(),
             input_vars,
+            _types_lifetime: PhantomData,
         };
         builder.compile_typed_expr(expression)
     }
@@ -232,10 +287,17 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
     }
 
     fn lower_typed_expr(self, expression: TypedExpr) -> Result<LoweredFunction, CompileError> {
+        self.lower_typed_expr_with_builder(expression, make_jit_builder()?)
+    }
+
+    pub(super) fn lower_typed_expr_with_builder(
+        self,
+        expression: TypedExpr,
+        mut jit_builder: JITBuilder,
+    ) -> Result<LoweredFunction, CompileError> {
         let CompileFnBuilder { input_vars, .. } = self;
         let expression = Box::new(expression);
 
-        let mut jit_builder = make_jit_builder()?;
         register_jit_symbols(&mut jit_builder);
         let mut module = JITModule::new(jit_builder);
         let target_config = module.target_config();
@@ -335,7 +397,7 @@ fn coerce_fn_result(typed_expr: TypedExpr, target_type_set: InferredTypeSet) -> 
 }
 
 impl LoweredFunction {
-    fn into_compiled_fn(self) -> Result<CompiledFn, CompileError> {
+    pub(super) fn into_compiled_fn(self) -> Result<CompiledFn, CompileError> {
         let LoweredFunction {
             mut module,
             mut context,

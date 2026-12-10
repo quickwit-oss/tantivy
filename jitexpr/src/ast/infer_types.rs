@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
@@ -180,7 +181,17 @@ pub fn infer_types_with_target(
     target_type: InferredTypeSet,
 ) -> Result<HashMap<&str, InferredTypeSet>, TypeError> {
     let mut inferred_type_res = HashMap::default();
-    infer_types_aux(expr, target_type, &mut inferred_type_res)?;
+    // Iterate until a fixed point so constraints discovered in later operands propagate back into
+    // earlier polymorphic sub-expressions (e.g. `(NEQ (IF b s0 s1) (LOWER s0))` narrows `s1` to
+    // `STRING` regardless of operand order). Every pass can only shrink the 5-bit type sets, so
+    // termination is guaranteed.
+    loop {
+        let before = inferred_type_res.clone();
+        infer_types_aux(expr, target_type, &mut inferred_type_res)?;
+        if inferred_type_res == before {
+            break;
+        }
+    }
     Ok(inferred_type_res)
 }
 
@@ -219,11 +230,29 @@ pub(crate) fn infer_types_aux<'a>(
             }
         }
         UntypedExpr::FnCall { function, args } => {
-            function.infer_types(args, target_inferred_type, inferred_types_res)
+            let inferred = function.infer_types(args, target_inferred_type, inferred_types_res);
+            if inferred.is_err() && SEGMENT_INFERENCE.get() {
+                // The call cannot be typed with the column types of the segment: like a call over a
+                // missing column, it is absent, so that its parent can still be typed (e.g. an `IF`
+                // with this call in one branch takes the type of the other branch).
+                return Ok(InferredTypeSet::NONE);
+            }
+            inferred
         }
     }
 }
 
+thread_local! {
+    /// Set while typing an expression for the column types of a segment (see
+    /// `infer_type_with_variable_types`).
+    static SEGMENT_INFERENCE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Infers the types of `expr` for the column types `variable_types` of a segment.
+///
+/// `expr` has been type-checked without column types (see [`infer_types`]). A call that cannot be
+/// typed with the column types of the segment (e.g. `(IF flag s0 "x")` where `s0` is a `bool`
+/// column) is absent (`NONE`), like a call over a missing column.
 pub(crate) fn infer_type_with_variable_types(
     expr: &UntypedExpr,
     target_inferred_type: InferredTypeSet,
@@ -231,7 +260,10 @@ pub(crate) fn infer_type_with_variable_types(
 ) -> Result<InferredTypeSet, TypeError> {
     let mut inferred_types = HashMap::new();
     seed_variable_types(expr, variable_types, &mut inferred_types);
-    infer_types_aux(expr, target_inferred_type, &mut inferred_types)
+    let was_segment_inference = SEGMENT_INFERENCE.replace(true);
+    let inferred = infer_types_aux(expr, target_inferred_type, &mut inferred_types);
+    SEGMENT_INFERENCE.set(was_segment_inference);
+    inferred
 }
 
 /// Populate the inferred_types HashMap with the value types proved by the user.
