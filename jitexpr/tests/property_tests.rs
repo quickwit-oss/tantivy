@@ -5,38 +5,71 @@
 //!    `check_shrinker`), and generator coverage gates (all 38 functions, deep nesting, coercions).
 //! 2. Deterministic exhaustive matrix across all 38 functions and all 11 string-function coercion
 //!    paths.
-//! 3. AST serialization / deserialization round-trips across all 38 functions and edge-case atoms
-//!    (including escaped characters, UTF-8, `Literal::None`, and deep trees).
+//! 3. AST serialization / deserialization round-trips, and `deserialize` on arbitrary input.
 //! 4. Multi-row compiler & runtime soundness across matching, missing, and mismatched column types
 //!    (shared `StringArena`, poisoned absent inputs, raw ABI invariants, and `coerce_result_to_f64`
-//!    consistency).
+//!    consistency), typed serialization, and the compilation cache.
 //! 5. Soundness of `required_presence_for_true` against compiled evaluation.
-//! 6. Full 38-function differential equivalence against a pure-Rust reference evaluator, plus
-//!    dedicated integer / mixed `i64`/`u64`/`f64` comparison differential testing.
+//! 6. Equivalence with a reference evaluator over columns of any type (`reference`), metamorphic
+//!    relations, and exact mixed `i64`/`u64`/`f64` comparisons.
 
 #[allow(clippy::single_component_path_imports)]
 use jitexpr;
 
 mod common;
+mod reference;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use common::{
     ALL_FUNCTIONS, ALL_VARS, BOOL_FUNCTIONS, CONCRETE_STR_FUNCTIONS, EDGE_F64_RUNTIME, EDGE_I64,
-    EDGE_STR, EDGE_U64, EvalBatch, ExprKind, NUM_FUNCTIONS, OwnedValue, STR_FUNCTIONS,
-    bool_expr_batch_gen, collect_functions, eval_batch_matching_gen, eval_batch_metrics,
-    eval_batch_mismatched_gen, eval_compiled_checked, expr_depth, expr_size, function_return_kind,
-    gen_eval_batch, gen_valid_expr, is_valid_eval_batch, shrink_eval_batch, shrink_expr_size,
-    test_config, valid_expr_gen, values_bit_equal,
+    EDGE_U64, EvalBatch, ExprKind, NUM_FUNCTIONS, OwnedValue, STR_FUNCTIONS, collect_functions,
+    default_type_for_var, eval_batch_gen, eval_batch_metrics, eval_compiled_checked, expr_depth,
+    expr_metrics, expr_size, function_return_kind, gen_eval_batch, gen_expr_with_budget,
+    gen_null_rate, gen_short_str_value, gen_unaliased_expr_of_kind, gen_valid_expr,
+    gen_value_for_type, is_valid_eval_batch, is_valid_expr, shrink_eval_batch, shrink_expr_size,
+    test_config, valid_expr_boxgen, values_bit_equal,
 };
 use ephyra::{BoxGen, Config, GenExt, Source, check, check_generator, check_shrinker, classify};
 use jitexpr::ast::{
     Function, Literal, UntypedExpr, VariablePresenceCondition, deserialize, infer_types,
     required_presence_for_true, serialize,
 };
-use jitexpr::compile::{StringArena, compile};
+use jitexpr::compile::{ExprCompilationCache, StringArena, compile};
 use jitexpr::types::{SafeF64, VarType};
+use reference::Reference;
+
+// The generators checked by `ephyra check` (the ignored `__ephyra_check_*` tests).
+
+#[ephyra::generator(is_valid_expr, metrics = expr_metrics)]
+fn valid_expr_gen() -> BoxGen<UntypedExpr> {
+    valid_expr_boxgen()
+}
+
+#[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
+fn eval_batch_matching_gen() -> BoxGen<EvalBatch> {
+    eval_batch_gen(false, None, 8)
+}
+
+#[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
+fn eval_batch_mismatched_gen() -> BoxGen<EvalBatch> {
+    eval_batch_gen(true, None, 8)
+}
+
+#[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
+fn bool_expr_batch_gen() -> BoxGen<EvalBatch> {
+    eval_batch_gen(false, Some(ExprKind::Bool), 8)
+}
+
+fn var_type_map(batch: &EvalBatch) -> HashMap<&str, VarType> {
+    batch
+        .var_types
+        .iter()
+        .map(|(name, ty)| (name.as_str(), *ty))
+        .collect()
+}
 
 fn presence_holds(cond: &VariablePresenceCondition, present: &HashSet<&str>) -> bool {
     match cond {
@@ -186,31 +219,12 @@ fn test_generator_coverage_and_shrinker_valid() {
     let batch_gen = (|g: &mut Source| gen_eval_batch(g, true, None, 4))
         .with_shrink(shrink_eval_batch)
         .boxed();
+    // Shrink candidates are checked against the predicate; that shrink chains settle is checked by
+    // `ephyra check` (the ignored `__ephyra_check_*` tests).
     check_generator(
         &Config::default().tests(200).no_regressions(),
         batch_gen,
-        |b| {
-            if infer_types(&b.expr).is_err() {
-                return false;
-            }
-            let type_map: HashMap<&str, VarType> =
-                b.var_types.iter().map(|(n, t)| (n.as_str(), *t)).collect();
-            if type_map.len() != b.var_types.len() {
-                return false;
-            }
-            b.rows.iter().all(|row| {
-                row.iter()
-                    .all(|(name, val)| match (type_map.get(name.as_str()), val) {
-                        (Some(_), OwnedValue::None) => true,
-                        (Some(VarType::Bool), OwnedValue::Bool(_)) => true,
-                        (Some(VarType::I64), OwnedValue::I64(_)) => true,
-                        (Some(VarType::U64), OwnedValue::U64(_)) => true,
-                        (Some(VarType::F64), OwnedValue::F64(f)) => f.is_finite(),
-                        (Some(VarType::Str), OwnedValue::Str(_)) => true,
-                        _ => false,
-                    })
-            })
-        },
+        is_valid_eval_batch,
     )
     .assert_passed();
 
@@ -792,585 +806,40 @@ fn prop_required_presence_for_true_sound(batch: EvalBatch) {
 }
 
 // ---------------------------------------------------------------------------
-// Full 38-function reference evaluator (f64 numeric domain + exact Str & Bool)
+// Reference evaluator
 // ---------------------------------------------------------------------------
 
-fn ref_as_f64(val: &OwnedValue) -> Option<f64> {
-    match val {
-        OwnedValue::F64(v) => Some(*v),
-        OwnedValue::I64(v) => Some(*v as f64),
-        OwnedValue::U64(v) => Some(*v as f64),
-        OwnedValue::Str(s) => s
-            .parse::<f64>()
-            .ok()
-            .and_then(SafeF64::new)
-            .map(SafeF64::get),
-        _ => None,
-    }
-}
-
-fn ref_round_f64(value: f64, precision: i64) -> f64 {
-    if !value.is_finite() {
-        return value;
-    }
-    if precision == 0 {
-        return value.round();
-    }
-    if precision > 0 {
-        if precision > 308 {
-            return value;
-        }
-        let factor = 10f64.powi(precision as i32);
-        let scaled = value * factor;
-        if scaled.is_finite() {
-            scaled.round() / factor
-        } else {
-            value
-        }
-    } else {
-        let abs_p = precision.unsigned_abs();
-        if abs_p > 308 {
-            return if value.is_sign_negative() { -0.0 } else { 0.0 };
-        }
-        let factor = 10f64.powi(abs_p as i32);
-        (value / factor).round() * factor
-    }
-}
-
-fn ref_f64_to_i64_checked(rounded: f64) -> Option<i64> {
-    if !rounded.is_finite() || rounded < i64::MIN as f64 || rounded >= -(i64::MIN as f64) {
-        None
-    } else {
-        Some(rounded as i64)
-    }
-}
-
-fn ref_eval_const_i64(expr: &UntypedExpr) -> Option<i64> {
-    match expr {
-        UntypedExpr::Literal(Literal::I64(v)) => Some(*v),
-        UntypedExpr::Literal(Literal::U64(v)) => i64::try_from(*v).ok(),
-        UntypedExpr::Literal(Literal::F64(v)) => {
-            let f = v.get();
-            if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < -(i64::MIN as f64) {
-                Some(f as i64)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Evaluates any well-typed expression over an environment where numeric columns are `F64` (so
-/// numeric ops run in IEEE-754 `f64`, while `CEIL`/`FLOOR`/int-`ROUND`/`SUBSTRING_COUNT` return
-/// `I64`). Covers all 38 `Function` variants.
-fn eval_ref_all_38(expr: &UntypedExpr, env: &HashMap<&str, OwnedValue>) -> OwnedValue {
-    match expr {
-        UntypedExpr::Literal(lit) => match lit {
-            Literal::None => OwnedValue::None,
-            Literal::Bool(v) => OwnedValue::Bool(*v),
-            Literal::I64(v) => OwnedValue::F64(*v as f64),
-            Literal::U64(v) => OwnedValue::F64(*v as f64),
-            Literal::F64(v) => OwnedValue::F64(v.get()),
-            Literal::String(v) => OwnedValue::Str(v.to_string()),
-        },
-        UntypedExpr::Variable(name) => env.get(name.as_ref()).cloned().unwrap_or(OwnedValue::None),
-        UntypedExpr::FnCall { function, args } => {
-            let vals: Vec<OwnedValue> = args.iter().map(|a| eval_ref_all_38(a, env)).collect();
-            match function {
-                // ---- Boolean ----
-                Function::And => {
-                    let mut acc = true;
-                    for v in vals {
-                        match v {
-                            OwnedValue::Bool(b) => acc &= b,
-                            _ => return OwnedValue::None,
-                        }
-                    }
-                    OwnedValue::Bool(acc)
-                }
-                Function::Or => {
-                    let mut any_present = false;
-                    let mut acc = false;
-                    for v in vals {
-                        if let OwnedValue::Bool(b) = v {
-                            any_present = true;
-                            acc |= b;
-                        }
-                    }
-                    if any_present {
-                        OwnedValue::Bool(acc)
-                    } else {
-                        OwnedValue::None
-                    }
-                }
-                Function::Not => match vals[0] {
-                    OwnedValue::Bool(b) => OwnedValue::Bool(!b),
-                    OwnedValue::None => OwnedValue::Bool(true),
-                    _ => OwnedValue::None,
-                },
-                Function::IsNull => OwnedValue::Bool(vals[0] == OwnedValue::None),
-                Function::IsNotNull => OwnedValue::Bool(vals[0] != OwnedValue::None),
-                Function::RegexpLike => {
-                    let UntypedExpr::Literal(Literal::String(pat)) = &args[1] else {
-                        return OwnedValue::Bool(false);
-                    };
-                    match &vals[0] {
-                        OwnedValue::Str(s) => {
-                            let re = regex::Regex::new(pat).unwrap();
-                            OwnedValue::Bool(re.is_match(s))
-                        }
-                        _ => OwnedValue::Bool(false),
-                    }
-                }
-
-                // ---- Comparisons (including str-fn vs num coercion) ----
-                Function::Eq | Function::Neq => {
-                    let lhs_str_fn = is_str_fn_expr(&args[0]);
-                    let rhs_str_fn = is_str_fn_expr(&args[1]);
-                    let lhs_is_num = is_num_expr(&args[0]);
-                    let rhs_is_num = is_num_expr(&args[1]);
-                    let lhs = if lhs_str_fn && rhs_is_num {
-                        ref_as_f64(&vals[0]).map_or(OwnedValue::None, OwnedValue::F64)
-                    } else {
-                        vals[0].clone()
-                    };
-                    let rhs = if rhs_str_fn && lhs_is_num {
-                        ref_as_f64(&vals[1]).map_or(OwnedValue::None, OwnedValue::F64)
-                    } else {
-                        vals[1].clone()
-                    };
-                    let eq_opt = match (&lhs, &rhs) {
-                        (OwnedValue::None, _) | (_, OwnedValue::None) => None,
-                        (OwnedValue::Bool(a), OwnedValue::Bool(b)) => Some(a == b),
-                        (OwnedValue::Str(a), OwnedValue::Str(b)) => Some(a == b),
-                        (a, b)
-                            if ref_as_f64_strict(a).is_some() && ref_as_f64_strict(b).is_some() =>
-                        {
-                            Some(ref_as_f64_strict(a).unwrap() == ref_as_f64_strict(b).unwrap())
-                        }
-                        _ => Some(false),
-                    };
-                    match (function, eq_opt) {
-                        (Function::Eq, None) => OwnedValue::None,
-                        (Function::Eq, Some(b)) => OwnedValue::Bool(b),
-                        (Function::Neq, None) => OwnedValue::Bool(true),
-                        (Function::Neq, Some(b)) => OwnedValue::Bool(!b),
-                        _ => unreachable!(),
-                    }
-                }
-                Function::Gt | Function::GtEq | Function::Lt | Function::LtEq => {
-                    let lhs_str_fn = is_str_fn_expr(&args[0]);
-                    let rhs_str_fn = is_str_fn_expr(&args[1]);
-                    let lhs_is_num = is_num_expr(&args[0]);
-                    let rhs_is_num = is_num_expr(&args[1]);
-                    let lhs = if lhs_str_fn && rhs_is_num {
-                        ref_as_f64(&vals[0]).map_or(OwnedValue::None, OwnedValue::F64)
-                    } else {
-                        vals[0].clone()
-                    };
-                    let rhs = if rhs_str_fn && lhs_is_num {
-                        ref_as_f64(&vals[1]).map_or(OwnedValue::None, OwnedValue::F64)
-                    } else {
-                        vals[1].clone()
-                    };
-                    let ord = match (&lhs, &rhs) {
-                        // Ordered comparisons type operands against `ORDERED_TYPES` (excludes
-                        // `Bool`), so a `Bool` variable degrades to `None`.
-                        (OwnedValue::None, _)
-                        | (_, OwnedValue::None)
-                        | (OwnedValue::Bool(_), _)
-                        | (_, OwnedValue::Bool(_)) => return OwnedValue::None,
-                        (OwnedValue::Str(a), OwnedValue::Str(b)) => Some(a.cmp(b)),
-                        (a, b)
-                            if ref_as_f64_strict(a).is_some() && ref_as_f64_strict(b).is_some() =>
-                        {
-                            ref_as_f64_strict(a)
-                                .unwrap()
-                                .partial_cmp(&ref_as_f64_strict(b).unwrap())
-                        }
-                        _ => return OwnedValue::Bool(false),
-                    };
-                    let Some(ord) = ord else {
-                        return OwnedValue::Bool(false);
-                    };
-                    let res = match function {
-                        Function::Gt => ord.is_gt(),
-                        Function::GtEq => ord.is_ge(),
-                        Function::Lt => ord.is_lt(),
-                        Function::LtEq => ord.is_le(),
-                        _ => unreachable!(),
-                    };
-                    OwnedValue::Bool(res)
-                }
-
-                // ---- Conditional ----
-                Function::If => {
-                    let branch_is_bridged = (is_str_fn_expr(&args[1]) && is_num_expr(&args[2]))
-                        || (is_str_fn_expr(&args[2]) && is_num_expr(&args[1]));
-                    let chosen = match vals[0] {
-                        OwnedValue::Bool(true) => &vals[1],
-                        OwnedValue::Bool(false) => &vals[2],
-                        _ => return OwnedValue::None,
-                    };
-                    if branch_is_bridged {
-                        ref_as_f64(chosen).map_or(OwnedValue::None, OwnedValue::F64)
-                    } else {
-                        chosen.clone()
-                    }
-                }
-
-                // ---- Arithmetic ----
-                Function::Add => {
-                    if vals.is_empty() {
-                        return OwnedValue::F64(0.0);
-                    }
-                    let mut sum = 0.0f64;
-                    for v in &vals {
-                        let Some(x) = ref_as_f64(v) else {
-                            return OwnedValue::None;
-                        };
-                        sum += x;
-                    }
-                    OwnedValue::F64(sum)
-                }
-                Function::Subtract => match (ref_as_f64(&vals[0]), ref_as_f64(&vals[1])) {
-                    (Some(a), Some(b)) => OwnedValue::F64(a - b),
-                    _ => OwnedValue::None,
-                },
-                Function::Multiply => match (ref_as_f64(&vals[0]), ref_as_f64(&vals[1])) {
-                    (Some(a), Some(b)) => OwnedValue::F64(a * b),
-                    _ => OwnedValue::None,
-                },
-                Function::Divide => match (ref_as_f64(&vals[0]), ref_as_f64(&vals[1])) {
-                    (Some(_), Some(0.0)) => OwnedValue::None,
-                    (Some(a), Some(b)) => OwnedValue::F64(a / b),
-                    _ => OwnedValue::None,
-                },
-                Function::IntMod => match (ref_as_f64(&vals[0]), ref_as_f64(&vals[1])) {
-                    (Some(_), Some(0.0)) => OwnedValue::None,
-                    (Some(a), Some(b)) => {
-                        let rem = a % b;
-                        let adj = if (b > 0.0 && rem < 0.0) || (b < 0.0 && rem > 0.0) {
-                            rem + b
-                        } else {
-                            rem
-                        };
-                        OwnedValue::F64(adj)
-                    }
-                    _ => OwnedValue::None,
-                },
-                Function::Abs => match ref_as_f64(&vals[0]) {
-                    // `ABS` on `f64` uses `x < 0.0 ? -x : x`, preserving `-0.0` and NaN payload
-                    // bits (see `abs::tests::test_float_preserves_negative_zero_and_nan_bits`).
-                    Some(a) => OwnedValue::F64(if a < 0.0 { -a } else { a }),
-                    None => OwnedValue::None,
-                },
-                Function::Ceil => match ref_as_f64(&vals[0]) {
-                    Some(a) => {
-                        ref_f64_to_i64_checked(a.ceil()).map_or(OwnedValue::None, OwnedValue::I64)
-                    }
-                    None => OwnedValue::None,
-                },
-                Function::Floor => match ref_as_f64(&vals[0]) {
-                    Some(a) => {
-                        ref_f64_to_i64_checked(a.floor()).map_or(OwnedValue::None, OwnedValue::I64)
-                    }
-                    None => OwnedValue::None,
-                },
-                Function::Round => {
-                    let precision = if args.len() == 2 {
-                        let Some(p) = ref_eval_const_i64(&args[1]) else {
-                            return OwnedValue::None;
-                        };
-                        p
-                    } else {
-                        0
-                    };
-                    let Some(a) = ref_as_f64(&vals[0]) else {
-                        return OwnedValue::None;
-                    };
-                    let rounded = ref_round_f64(a, precision);
-                    if precision > 0 {
-                        OwnedValue::F64(rounded)
-                    } else {
-                        ref_f64_to_i64_checked(rounded).map_or(OwnedValue::None, OwnedValue::I64)
-                    }
-                }
-                Function::Pow => match (ref_as_f64(&vals[0]), ref_as_f64(&vals[1])) {
-                    (Some(a), Some(b)) => {
-                        if a < 0.0 && b.is_finite() && b.fract() != 0.0 {
-                            OwnedValue::None
-                        } else {
-                            OwnedValue::F64(a.powf(b))
-                        }
-                    }
-                    _ => OwnedValue::None,
-                },
-                Function::Sqrt => match ref_as_f64(&vals[0]) {
-                    Some(a) => {
-                        let r = a.sqrt();
-                        if r.is_nan() {
-                            OwnedValue::None
-                        } else {
-                            OwnedValue::F64(r)
-                        }
-                    }
-                    None => OwnedValue::None,
-                },
-                Function::Min => {
-                    let mut best = f64::INFINITY;
-                    for v in &vals {
-                        let Some(x) = ref_as_f64(v) else {
-                            return OwnedValue::None;
-                        };
-                        if x < best {
-                            best = x;
-                        }
-                    }
-                    OwnedValue::F64(best)
-                }
-                Function::Max => {
-                    let mut best = f64::NEG_INFINITY;
-                    for v in &vals {
-                        let Some(x) = ref_as_f64(v) else {
-                            return OwnedValue::None;
-                        };
-                        if x > best {
-                            best = x;
-                        }
-                    }
-                    OwnedValue::F64(best)
-                }
-                Function::SubstringCount => match (&vals[0], &vals[1]) {
-                    (OwnedValue::Str(hay), OwnedValue::Str(needle)) => {
-                        if needle.is_empty() {
-                            OwnedValue::I64(0)
-                        } else {
-                            OwnedValue::I64(hay.matches(needle.as_str()).count() as i64)
-                        }
-                    }
-                    _ => OwnedValue::None,
-                },
-
-                // ---- String ----
-                Function::Lower => match &vals[0] {
-                    OwnedValue::Str(s) => OwnedValue::Str(s.to_lowercase()),
-                    _ => OwnedValue::None,
-                },
-                Function::Upper => match &vals[0] {
-                    OwnedValue::Str(s) => OwnedValue::Str(s.to_uppercase()),
-                    _ => OwnedValue::None,
-                },
-                Function::Trim => {
-                    let (
-                        OwnedValue::Str(s),
-                        UntypedExpr::Literal(Literal::String(delim)),
-                        UntypedExpr::Literal(Literal::String(mode)),
-                    ) = (&vals[0], &args[1], &args[2])
-                    else {
-                        return OwnedValue::None;
-                    };
-                    let mut out: &str = s.as_str();
-                    if !delim.is_empty() {
-                        if mode.eq_ignore_ascii_case("leading") || mode.eq_ignore_ascii_case("both")
-                        {
-                            out = out.strip_prefix(delim.as_ref()).unwrap_or(out);
-                        }
-                        if mode.eq_ignore_ascii_case("trailing")
-                            || mode.eq_ignore_ascii_case("both")
-                        {
-                            out = out.strip_suffix(delim.as_ref()).unwrap_or(out);
-                        }
-                    }
-                    OwnedValue::Str(out.to_string())
-                }
-                Function::Left => {
-                    let (OwnedValue::Str(s), Some(n)) = (&vals[0], ref_eval_const_i64(&args[1]))
-                    else {
-                        return OwnedValue::None;
-                    };
-                    if n < 0 {
-                        return OwnedValue::None;
-                    }
-                    let end = (n as usize).min(s.len());
-                    if !s.is_char_boundary(end) {
-                        OwnedValue::None
-                    } else {
-                        OwnedValue::Str(s[..end].to_string())
-                    }
-                }
-                Function::Right => {
-                    let (OwnedValue::Str(s), Some(n)) = (&vals[0], ref_eval_const_i64(&args[1]))
-                    else {
-                        return OwnedValue::None;
-                    };
-                    if n < 0 {
-                        return OwnedValue::None;
-                    }
-                    let start = s.len().saturating_sub(n as usize);
-                    if !s.is_char_boundary(start) {
-                        OwnedValue::None
-                    } else {
-                        OwnedValue::Str(s[start..].to_string())
-                    }
-                }
-                Function::Substring => {
-                    let (OwnedValue::Str(s), Some(start), Some(len)) = (
-                        &vals[0],
-                        ref_eval_const_i64(&args[1]),
-                        ref_eval_const_i64(&args[2]),
-                    ) else {
-                        return OwnedValue::None;
-                    };
-                    if start < 0 || len < 0 {
-                        return OwnedValue::None;
-                    }
-                    let start = start as usize;
-                    let len = len as usize;
-                    if start >= s.len() || len == 0 {
-                        return OwnedValue::Str(String::new());
-                    }
-                    let end = start.saturating_add(len).min(s.len());
-                    if !s.is_char_boundary(start) || !s.is_char_boundary(end) {
-                        OwnedValue::None
-                    } else {
-                        OwnedValue::Str(s[start..end].to_string())
-                    }
-                }
-                Function::SplitBefore | Function::SplitAfter => {
-                    let OwnedValue::Str(s) = &vals[0] else {
-                        return OwnedValue::None;
-                    };
-                    let UntypedExpr::Literal(Literal::String(sep)) = &args[1] else {
-                        return OwnedValue::None;
-                    };
-                    let occ = if args.len() == 3 {
-                        let Some(o) = ref_eval_const_i64(&args[2]) else {
-                            return OwnedValue::None;
-                        };
-                        if o < 0 {
-                            return OwnedValue::None;
-                        }
-                        o as usize
-                    } else {
-                        0
-                    };
-                    if sep.is_empty() {
-                        return if *function == Function::SplitBefore {
-                            OwnedValue::Str(String::new())
-                        } else {
-                            OwnedValue::Str(s.clone())
-                        };
-                    }
-                    match s.match_indices(sep.as_ref()).nth(occ) {
-                        Some((idx, matched)) => {
-                            if *function == Function::SplitBefore {
-                                OwnedValue::Str(s[..idx].to_string())
-                            } else {
-                                OwnedValue::Str(s[idx + matched.len()..].to_string())
-                            }
-                        }
-                        None => OwnedValue::Str(String::new()),
-                    }
-                }
-                Function::Concat | Function::TextJoin => {
-                    let (
-                        UntypedExpr::Literal(Literal::String(delim)),
-                        UntypedExpr::Literal(Literal::String(ignore_empty)),
-                    ) = (&args[0], &args[1])
-                    else {
-                        return OwnedValue::None;
-                    };
-                    let skip_empty = ignore_empty.eq_ignore_ascii_case("true");
-                    let mut out = String::new();
-                    for v in &vals[2..] {
-                        let OwnedValue::Str(part) = v else {
-                            return OwnedValue::None;
-                        };
-                        if skip_empty && part.is_empty() {
-                            continue;
-                        }
-                        if !out.is_empty() {
-                            out.push_str(delim);
-                        }
-                        out.push_str(part);
-                    }
-                    OwnedValue::Str(out)
-                }
-                Function::RegexpExtract => {
-                    let (OwnedValue::Str(s), UntypedExpr::Literal(Literal::String(pat))) =
-                        (&vals[0], &args[1])
-                    else {
-                        return OwnedValue::None;
-                    };
-                    let group = if args.len() == 3 {
-                        let UntypedExpr::Literal(Literal::U64(g)) = &args[2] else {
-                            return OwnedValue::None;
-                        };
-                        *g as usize
-                    } else {
-                        0
-                    };
-                    let re = regex::Regex::new(pat).unwrap();
-                    match re.captures(s).and_then(|c| c.get(group)) {
-                        Some(m) => OwnedValue::Str(m.as_str().to_string()),
-                        None => OwnedValue::None,
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn ref_as_f64_strict(val: &OwnedValue) -> Option<f64> {
-    match val {
-        OwnedValue::F64(v) => Some(*v),
-        OwnedValue::I64(v) => Some(*v as f64),
-        OwnedValue::U64(v) => Some(*v as f64),
-        _ => None,
-    }
-}
-
-fn gen_ref_f64_batch(g: &mut Source) -> EvalBatch {
+/// Batches for the reference evaluator: columns of the types of their kind (numerical columns of
+/// any numerical type), short strings (the reference does not model the capacity of the string
+/// arena), and variables only used in a context of their kind.
+fn gen_reference_batch(g: &mut Source) -> EvalBatch {
     let kind = *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str]);
-    // Restrict numeric literals to f64 so `eval_ref_all_38` (which computes numeric ops in f64)
-    // matches compiled evaluation with exact bit-for-bit semantics across all 38 functions.
-    let expr = rewrite_num_literals_to_pure_f64(common::gen_valid_expr_of_kind(g, kind));
+    let expr = gen_unaliased_expr_of_kind(g, kind);
     let mut var_types = Vec::new();
     for &var in ALL_VARS {
-        if g.bool_with(0.15) {
+        if g.bool_with(0.08) {
             continue;
         }
-        let ty = if var.starts_with('b') {
-            VarType::Bool
-        } else if var.starts_with('s') {
-            VarType::Str
-        } else {
-            VarType::F64
-        };
-        var_types.push((var.to_string(), ty));
+        var_types.push((var.to_string(), default_type_for_var(g, var)));
     }
-    let mut rows = Vec::with_capacity(6);
-    for _ in 0..6 {
-        let row = var_types
-            .iter()
-            .map(|(name, ty)| {
-                let val = if g.bool_with(0.22) {
-                    OwnedValue::None
-                } else {
-                    match ty {
-                        VarType::Bool => OwnedValue::Bool(g.bool()),
-                        VarType::F64 => OwnedValue::F64(*g.pick(EDGE_F64_RUNTIME)),
-                        VarType::Str => OwnedValue::Str((*g.pick(EDGE_STR)).to_string()),
-                        _ => OwnedValue::None,
-                    }
-                };
-                (name.clone(), val)
-            })
-            .collect();
-        rows.push(row);
-    }
+    let null_rate = gen_null_rate(g);
+    let rows = (0..6)
+        .map(|row_index| {
+            var_types
+                .iter()
+                .map(|(name, var_type)| {
+                    let value = if row_index > 0 && g.bool_with(null_rate) {
+                        OwnedValue::None
+                    } else if *var_type == VarType::Str {
+                        OwnedValue::Str(gen_short_str_value(g))
+                    } else {
+                        gen_value_for_type(g, *var_type, 0.0)
+                    };
+                    (name.clone(), value)
+                })
+                .collect()
+        })
+        .collect();
     EvalBatch {
         expr,
         var_types,
@@ -1378,102 +847,52 @@ fn gen_ref_f64_batch(g: &mut Source) -> EvalBatch {
     }
 }
 
-/// Replaces non-constant-parameter numeric literals that could narrow to `I64`/`U64` (i.e. integer
-/// literals and integral `f64` literals like `0.0` or `10.0`) with pure-`F64` literals (fractional
-/// or outside integer range) so every arithmetic node compiles in `F64` (matching
-/// `eval_ref_all_38` without wrapping integer overflow), while keeping required integer-constant
-/// parameters (`LEFT`, `RIGHT`, `SUBSTRING`, `SPLIT_*`, `ROUND`, `REGEXP_EXTRACT`) intact.
-fn rewrite_num_literals_to_pure_f64(expr: UntypedExpr) -> UntypedExpr {
-    fn to_pure_f64(v: f64) -> UntypedExpr {
-        let pure = if !v.is_finite() {
-            0.5
-        } else if v.fract() != 0.0 || v.abs() >= (u64::MAX as f64) {
-            v
-        } else if v.abs() < 1e15 {
-            // Shift by 0.5 so `fract() != 0.0` -> `Literal::types() == {F64}` only.
-            v + 0.5
-        } else {
-            // Large integral float: scale into `> u64::MAX` pure-f64 range.
-            v.signum() * 1e20
-        };
-        UntypedExpr::literal(Literal::try_from(pure).unwrap())
-    }
-
-    match expr {
-        UntypedExpr::Literal(Literal::I64(v)) => to_pure_f64(v as f64),
-        UntypedExpr::Literal(Literal::U64(v)) => to_pure_f64(v as f64),
-        UntypedExpr::Literal(Literal::F64(v)) => to_pure_f64(v.get()),
-        UntypedExpr::FnCall { function, args } => {
-            let new_args: Vec<UntypedExpr> = args
-                .into_iter()
-                .enumerate()
-                .map(|(idx, arg)| {
-                    let keep_const = matches!(
-                        (function, idx),
-                        (Function::Left | Function::Right | Function::Round, 1)
-                            | (Function::Substring, 1 | 2)
-                            | (
-                                Function::SplitAfter
-                                    | Function::SplitBefore
-                                    | Function::RegexpExtract,
-                                2
-                            )
-                    );
-                    if keep_const {
-                        arg
-                    } else {
-                        rewrite_num_literals_to_pure_f64(arg)
-                    }
-                })
-                .collect();
-            UntypedExpr::new_fn_call(function, new_args).unwrap()
-        }
-        other => other,
-    }
-}
-
 #[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
-fn ref_f64_batch_gen() -> BoxGen<EvalBatch> {
-    (|g: &mut Source| gen_ref_f64_batch(g))
+fn reference_batch_gen() -> BoxGen<EvalBatch> {
+    (|g: &mut Source| gen_reference_batch(g))
         .with_shrink(shrink_eval_batch)
         .boxed()
 }
 
-#[ephyra::test(config = test_config(350), gen = ref_f64_batch_gen())]
-fn prop_compile_matches_reference_evaluator_all_38_functions(batch: EvalBatch) {
+/// The compiled expression has the type and the values of the reference evaluator, on columns of
+/// any numerical type: integer arithmetic (wrapping), `f64` arithmetic, conversions between them,
+/// and the `Str -> F64` coercion of string functions.
+#[ephyra::test(config = test_config(400), gen = reference_batch_gen())]
+fn prop_compile_matches_reference_evaluator(batch: EvalBatch) {
     let var_types: HashMap<&str, VarType> = batch
         .var_types
         .iter()
         .map(|(name, ty)| (name.as_str(), *ty))
         .collect();
-    let compiled = compile(&batch.expr, &var_types).expect("ref expr must compile");
+    let compiled = compile(&batch.expr, &var_types).expect("valid expr must compile");
     let mut arena = StringArena::new();
-
     for row in &batch.rows {
         let (actual, _) = eval_compiled_checked(&compiled, row, &mut arena, true);
-        let env: HashMap<&str, OwnedValue> =
+        let values: HashMap<&str, OwnedValue> =
             row.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
-        let expected = eval_ref_all_38(&batch.expr, &env);
-
-        // Normalize `I64` -> `F64` only when compiled result is `F64` (e.g. `ADD(CEIL(x), 1f64)`
-        // or `IF(flag, CEIL(x), 1f64)`).
-        let expected_norm = match (&actual, &expected) {
-            (OwnedValue::F64(_), OwnedValue::I64(v)) => OwnedValue::F64(*v as f64),
-            _ => expected,
+        let reference = Reference {
+            columns: &var_types,
+            row: &values,
         };
-        let actual_norm = match (&actual, &expected_norm) {
-            (OwnedValue::I64(v), OwnedValue::F64(_)) => OwnedValue::F64(*v as f64),
-            _ => actual,
-        };
-
+        let (expected_type, expected) = reference.eval(&batch.expr);
+        classify(expected == OwnedValue::None, "absent");
         assert!(
-            values_bit_equal(&actual_norm, &expected_norm),
-            "mismatch for `{}` with var_types={:?}, row={:?}: actual={actual_norm:?} vs \
-             expected={expected_norm:?}",
+            values_bit_equal(&actual, &expected),
+            "value mismatch for `{}` with columns {:?} and row {row:?}: compiled {actual:?} \
+             ({:?}), reference {expected:?} ({expected_type:?})",
             batch.expr,
             batch.var_types,
-            row
+            compiled.result_type(),
         );
+        if expected != OwnedValue::None {
+            assert_eq!(
+                compiled.result_type(),
+                expected_type,
+                "type mismatch for `{}` with columns {:?}",
+                batch.expr,
+                batch.var_types
+            );
+        }
     }
 }
 
@@ -1627,6 +1046,327 @@ fn prop_mixed_numeric_comparisons_exact(batch: EvalBatch) {
             actual, expected,
             "mixed numeric cmp mismatch for `{}` ({:?}) on {a:?} vs {b:?}",
             batch.expr, batch.var_types
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metamorphic relations
+// ---------------------------------------------------------------------------
+
+/// An expression, a relation between it and another expression, and rows.
+#[derive(Clone, Debug)]
+struct MetamorphicCase {
+    relation: Relation,
+    batch: EvalBatch,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Relation {
+    /// `(IF c x x)` is `x` when `c` is present, absent otherwise.
+    IfSameBranches,
+    /// `(F a b)` is `(F b a)` for commutative functions.
+    Commutative(Function),
+    /// `(F (F x))` is `(F x)` for idempotent functions.
+    Idempotent(Function),
+    /// `(IS_NULL x)` is `(NOT (IS_NOT_NULL x))`.
+    IsNullIsNotIsNotNull,
+}
+
+fn gen_metamorphic_case(g: &mut Source) -> MetamorphicCase {
+    let relation = match g.index(4) {
+        0 => Relation::IfSameBranches,
+        1 => Relation::Commutative(*g.pick(&[
+            Function::Add,
+            Function::Multiply,
+            Function::Min,
+            Function::Max,
+            Function::And,
+            Function::Or,
+            Function::Eq,
+            Function::Neq,
+        ])),
+        2 => Relation::Idempotent(*g.pick(&[Function::Lower, Function::Upper, Function::Abs])),
+        _ => Relation::IsNullIsNotIsNotNull,
+    };
+    let mismatched = g.bool_with(0.3);
+    let mut batch = gen_eval_batch(g, mismatched, None, 6);
+    let budget = g.int(1usize..=10);
+    let kind = match relation {
+        Relation::Commutative(Function::And | Function::Or) => ExprKind::Bool,
+        Relation::Commutative(Function::Eq | Function::Neq) => {
+            *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str])
+        }
+        Relation::Commutative(_) | Relation::Idempotent(Function::Abs) => ExprKind::Num,
+        Relation::Idempotent(_) => ExprKind::Str,
+        Relation::IfSameBranches | Relation::IsNullIsNotIsNotNull => {
+            *g.pick(&[ExprKind::Bool, ExprKind::Num, ExprKind::Str])
+        }
+    };
+    let a = gen_expr_with_budget(g, kind, budget, false);
+    let b = gen_expr_with_budget(g, kind, budget, false);
+    let c = gen_expr_with_budget(g, ExprKind::Bool, budget, false);
+    // The relation is checked on `(IF c a b)`-like expressions built from `a`, `b` and `c`; the
+    // batch expression holds them as `(IF c a b)` so that shrinking applies to all of them.
+    batch.expr = UntypedExpr::new_fn_call(Function::If, vec![c, a, b]).unwrap();
+    if infer_types(&batch.expr).is_err() {
+        batch.expr = UntypedExpr::new_fn_call(
+            Function::If,
+            vec![
+                UntypedExpr::literal(true),
+                UntypedExpr::variable("b0"),
+                UntypedExpr::variable("b1"),
+            ],
+        )
+        .unwrap();
+    }
+    MetamorphicCase { relation, batch }
+}
+
+fn shrink_metamorphic_case(
+    case: &MetamorphicCase,
+    visitor: &mut dyn FnMut(MetamorphicCase) -> std::ops::ControlFlow<()>,
+) -> std::ops::ControlFlow<()> {
+    let relation = case.relation;
+    shrink_eval_batch(&case.batch, &mut |batch| {
+        // Keep the `(IF c a b)` shape that holds the operands.
+        if matches!(
+            &batch.expr,
+            UntypedExpr::FnCall {
+                function: Function::If,
+                ..
+            }
+        ) {
+            visitor(MetamorphicCase { relation, batch })
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })
+}
+
+fn has_repeated_variable(expr: &UntypedExpr) -> bool {
+    fn collect<'e>(expr: &'e UntypedExpr, seen: &mut HashSet<&'e str>, repeated: &mut bool) {
+        match expr {
+            UntypedExpr::Variable(name) => *repeated |= !seen.insert(name.as_ref()),
+            UntypedExpr::Literal(_) => {}
+            UntypedExpr::FnCall { args, .. } => {
+                args.iter().for_each(|arg| collect(arg, seen, repeated));
+            }
+        }
+    }
+    let mut repeated = false;
+    collect(expr, &mut HashSet::new(), &mut repeated);
+    repeated
+}
+
+fn eval_expr(expr: &UntypedExpr, batch: &EvalBatch) -> Option<Vec<OwnedValue>> {
+    infer_types(expr).ok()?;
+    let compiled = compile(expr, &var_type_map(batch)).expect("valid expr must compile");
+    let mut arena = StringArena::new();
+    Some(
+        batch
+            .rows
+            .iter()
+            .map(|row| eval_compiled_checked(&compiled, row, &mut arena, true).0)
+            .collect(),
+    )
+}
+
+#[ephyra::test(
+    config = test_config(300),
+    gen = (|g: &mut Source| gen_metamorphic_case(g)).with_shrink(shrink_metamorphic_case).boxed()
+)]
+fn prop_metamorphic_relations(case: MetamorphicCase) {
+    let UntypedExpr::FnCall { args, .. } = &case.batch.expr else {
+        unreachable!("the case holds `(IF c a b)`");
+    };
+    let (c, a, b) = (&args[0], &args[1], &args[2]);
+    let call = |function: Function, args: Vec<UntypedExpr>| {
+        UntypedExpr::new_fn_call(function, args).unwrap()
+    };
+    if matches!(case.relation, Relation::IfSameBranches) && has_repeated_variable(a) {
+        // The type of a variable used twice may depend on the context (see `reference`).
+        return;
+    }
+    let (lhs, rhs) = match case.relation {
+        Relation::IfSameBranches => (
+            call(Function::If, vec![c.clone(), a.clone(), a.clone()]),
+            None,
+        ),
+        Relation::Commutative(function) => (
+            call(function, vec![a.clone(), b.clone()]),
+            Some(call(function, vec![b.clone(), a.clone()])),
+        ),
+        Relation::Idempotent(function) => (
+            call(function, vec![call(function, vec![a.clone()])]),
+            Some(call(function, vec![a.clone()])),
+        ),
+        Relation::IsNullIsNotIsNotNull => (
+            call(Function::IsNull, vec![a.clone()]),
+            Some(call(
+                Function::Not,
+                vec![call(Function::IsNotNull, vec![a.clone()])],
+            )),
+        ),
+    };
+    let Some(lhs_values) = eval_expr(&lhs, &case.batch) else {
+        return;
+    };
+    let rhs_values = match (&case.relation, rhs) {
+        (Relation::IfSameBranches, _) => {
+            // `x` where `c` is present, absent elsewhere. `c` is typed as a condition (a call
+            // may only be typed as a boolean as a condition), as in `(IF c true false)`.
+            let condition = call(
+                Function::If,
+                vec![
+                    c.clone(),
+                    UntypedExpr::literal(true),
+                    UntypedExpr::literal(false),
+                ],
+            );
+            let (Some(a_values), Some(c_values)) = (
+                eval_expr(a, &case.batch),
+                eval_expr(&condition, &case.batch),
+            ) else {
+                return;
+            };
+            // `IF` converts its branches to its type, which is the type of `x` here.
+            a_values
+                .into_iter()
+                .zip(c_values)
+                .map(|(a, c)| {
+                    if matches!(c, OwnedValue::Bool(_)) {
+                        a
+                    } else {
+                        OwnedValue::None
+                    }
+                })
+                .collect()
+        }
+        (_, Some(rhs)) => match eval_expr(&rhs, &case.batch) {
+            Some(values) => values,
+            None => return,
+        },
+        (_, None) => unreachable!(),
+    };
+    // `MIN` and `MAX` keep the first of `0.0` and `-0.0`.
+    let ignore_zero_sign = matches!(
+        case.relation,
+        Relation::Commutative(Function::Min | Function::Max)
+    );
+    for (row, (l, r)) in case
+        .batch
+        .rows
+        .iter()
+        .zip(lhs_values.iter().zip(&rhs_values))
+    {
+        let equal = match (l, r) {
+            (OwnedValue::F64(x), OwnedValue::F64(y))
+                if ignore_zero_sign && *x == 0.0 && *y == 0.0 =>
+            {
+                true
+            }
+            _ => values_bit_equal(l, r),
+        };
+        assert!(
+            equal,
+            "{:?} does not hold for `{lhs}` on {row:?}: {l:?} vs {r:?}",
+            case.relation
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deserialization of arbitrary input
+// ---------------------------------------------------------------------------
+
+/// Serialized expressions with a few random edits, and random strings over the characters of the
+/// syntax.
+fn gen_expression_text(g: &mut Source) -> String {
+    const ALPHABET: &[char] = &[
+        '(', ')', ' ', '"', '\\', '`', 'i', 'u', 'f', '6', '4', '0', '1', '-', '.', 'e', 'A', 'D',
+        'N', 'O', 'T', 'I', 'F', 'n', 'o', 'é', '🦀',
+    ];
+    if g.bool_with(0.2) {
+        let len = g.int(0usize..=40);
+        return (0..len).map(|_| *g.pick(ALPHABET)).collect();
+    }
+    let mut chars: Vec<char> = serialize(&gen_valid_expr(g)).chars().collect();
+    for _ in 0..g.int(0usize..=4) {
+        let position = g.int(0usize..=chars.len());
+        match g.index(3) {
+            0 => chars.insert(position, *g.pick(ALPHABET)),
+            1 if position < chars.len() => {
+                chars.remove(position);
+            }
+            _ if position < chars.len() => chars[position] = *g.pick(ALPHABET),
+            _ => {}
+        }
+    }
+    chars.into_iter().collect()
+}
+
+/// `deserialize` never panics, and what it accepts serializes back to text it deserializes to the
+/// same expression.
+#[ephyra::test(config = test_config(2000), gen = (|g: &mut Source| gen_expression_text(g)).boxed())]
+fn prop_deserialize_arbitrary_text(text: String) {
+    if let Ok(expr) = deserialize(&text) {
+        let serialized = serialize(&expr);
+        let reparsed = deserialize(&serialized).unwrap_or_else(|err| {
+            panic!("`{serialized}` (from `{text}`) does not deserialize: {err}")
+        });
+        assert_eq!(reparsed, expr, "`{text}` serialized to `{serialized}`");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed serialization and compilation cache
+// ---------------------------------------------------------------------------
+
+/// The typed serialization (`jitexpr::compile::serialize`) and the assembly are deterministic and
+/// fail exactly when the compilation fails.
+#[ephyra::test(config = test_config(200), gen = eval_batch_gen(true, None, 1))]
+fn prop_typed_serialization_is_deterministic(batch: EvalBatch) {
+    let var_types = var_type_map(&batch);
+    let compiled = compile(&batch.expr, &var_types);
+    let typed = jitexpr::compile::serialize(&batch.expr, &var_types);
+    assert_eq!(compiled.is_ok(), typed.is_ok(), "`{}`", batch.expr);
+    if let Ok(typed) = typed {
+        assert_eq!(
+            typed,
+            jitexpr::compile::serialize(&batch.expr, &var_types).unwrap()
+        );
+        assert!(!typed.is_empty());
+        let assembly = jitexpr::compile::compile_to_assembly(&batch.expr, &var_types).unwrap();
+        assert!(!assembly.is_empty());
+    }
+}
+
+/// A function compiled through the cache behaves like a function compiled directly, and the cache
+/// returns the same function for the same expression and column types.
+#[ephyra::test(config = test_config(150), gen = eval_batch_gen(true, None, 4))]
+fn prop_compilation_cache_matches_compile(batch: EvalBatch) {
+    let var_types = var_type_map(&batch);
+    let cache = ExprCompilationCache::with_capacity(16);
+    let cached = cache
+        .compile(&batch.expr, &var_types)
+        .expect("valid expr must compile");
+    let direct = compile(&batch.expr, &var_types).expect("valid expr must compile");
+    let reparsed = deserialize(&serialize(&batch.expr)).unwrap();
+    assert!(Arc::ptr_eq(
+        &cached,
+        &cache.compile(&reparsed, &var_types).unwrap()
+    ));
+    assert_eq!(cached.result_type(), direct.result_type());
+    let mut cached_arena = StringArena::new();
+    let mut direct_arena = StringArena::new();
+    for row in &batch.rows {
+        let (cached_value, _) = eval_compiled_checked(&cached, row, &mut cached_arena, true);
+        let (direct_value, _) = eval_compiled_checked(&direct, row, &mut direct_arena, false);
+        assert!(
+            values_bit_equal(&cached_value, &direct_value),
+            "`{}` on {row:?}",
+            batch.expr
         );
     }
 }
