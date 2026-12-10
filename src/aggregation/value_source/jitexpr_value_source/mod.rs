@@ -325,6 +325,8 @@ fn empty_source(
 
 #[cfg(test)]
 mod tests {
+    use ephyra::GenExt;
+    use jitexpr::types::SafeF64;
     use serde_json::{json, Value};
 
     use super::*;
@@ -1220,5 +1222,157 @@ mod tests {
             );
         }
         assert_eq!(expected["tripled_stats"]["count"], 398);
+    }
+
+    /// Expressions over a text field `msg` and a bool field `flag`, and their value on a doc,
+    /// computed without jitexpr: the result of a string function is parsed as `f64` by numerical
+    /// aggregations.
+    const STATS_EXPRESSIONS: &[&str] = &[
+        r#"(REGEXP_EXTRACT msg "latency=(\\S+)" 1u64)"#,
+        r#"(IF flag (REGEXP_EXTRACT msg "latency=(\\S+)" 1u64) 0i64)"#,
+        r#"(SPLIT_AFTER msg "=" 0i64)"#,
+        r#"(TRIM msg " " "both")"#,
+        r#"(ADD (REGEXP_EXTRACT msg "latency=(\\S+)" 1u64) 1i64)"#,
+    ];
+
+    fn expected_stats_value(
+        expression: usize,
+        msg: Option<&str>,
+        flag: Option<bool>,
+    ) -> Option<f64> {
+        fn parse(s: &str) -> Option<f64> {
+            s.parse::<f64>()
+                .ok()
+                .and_then(SafeF64::new)
+                .map(SafeF64::get)
+        }
+        let latency = |msg: &str| {
+            let rest = &msg[msg.find("latency=")? + "latency=".len()..];
+            let value: String = rest.chars().take_while(|c| !c.is_whitespace()).collect();
+            if value.is_empty() {
+                None
+            } else {
+                parse(&value)
+            }
+        };
+        match expression {
+            0 => latency(msg?),
+            1 => match flag? {
+                true => latency(msg?),
+                false => Some(0.0),
+            },
+            2 => {
+                let msg = msg?;
+                parse(msg.split_once('=').map_or("", |(_, after)| after))
+            }
+            3 => {
+                let msg = msg?;
+                let msg = msg.strip_prefix(' ').unwrap_or(msg);
+                parse(msg.strip_suffix(' ').unwrap_or(msg))
+            }
+            _ => latency(msg?).map(|value| value + 1.0),
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct StatsCase {
+        expression: usize,
+        /// The docs of each segment: `(msg, flag)`.
+        segments: Vec<Vec<(Option<String>, Option<bool>)>>,
+    }
+
+    fn gen_msg(g: &mut ephyra::Source) -> String {
+        let number = match g.index(6) {
+            0 => g.int(-1000i64..=1000).to_string(),
+            1 => format!("{}", g.int(-1_000_000i64..=1_000_000) as f64 / 64.0),
+            2 => format!("{:e}", g.int(1i64..=1000) as f64 * 1e10),
+            3 => (*g.pick(&["-0.0", "inf", "NaN", "1e309", "", "x", "12ms", "+3"])).to_string(),
+            4 => format!(" {}", g.int(0u32..=99)),
+            _ => format!("{}", g.int(0u64..=u64::MAX)),
+        };
+        match g.index(5) {
+            0 => format!("latency={number}"),
+            1 => format!("GET /a latency={number} status=200"),
+            2 => format!("{number} "),
+            3 => format!("v={number}"),
+            _ => number,
+        }
+    }
+
+    fn gen_stats_case(g: &mut ephyra::Source) -> StatsCase {
+        let expression = g.index(STATS_EXPRESSIONS.len());
+        let segments = (0..g.int(1usize..=3))
+            .map(|_| {
+                (0..g.int(0usize..=12))
+                    .map(|_| {
+                        let msg = g.bool_with(0.9).then(|| gen_msg(g));
+                        let flag = g.bool_with(0.9).then(|| g.bool());
+                        (msg, flag)
+                    })
+                    .collect()
+            })
+            .collect();
+        StatsCase {
+            expression,
+            segments,
+        }
+    }
+
+    /// A `stats` aggregation over a string function counts and sums the docs where its result
+    /// parses as `f64`, on every segment.
+    #[test]
+    fn prop_stats_over_string_functions() {
+        let generator = (|g: &mut ephyra::Source| gen_stats_case(g)).boxed();
+        ephyra::check(
+            &ephyra::Config::default().tests(60).no_regressions(),
+            generator,
+            |case: StatsCase| {
+                let mut schema_builder = Schema::builder();
+                let msg_field = schema_builder.add_text_field("msg", STRING | FAST);
+                let flag_field = schema_builder.add_bool_field("flag", FAST);
+                let index = Index::create_in_ram(schema_builder.build());
+                let mut writer = index.writer_for_tests().unwrap();
+                let mut expected = Vec::new();
+                for segment in &case.segments {
+                    for (msg, flag) in segment {
+                        let mut doc = TantivyDocument::new();
+                        if let Some(msg) = msg {
+                            doc.add_text(msg_field, msg);
+                        }
+                        if let Some(flag) = flag {
+                            doc.add_bool(flag_field, *flag);
+                        }
+                        writer.add_document(doc).unwrap();
+                        expected.extend(expected_stats_value(
+                            case.expression,
+                            msg.as_deref(),
+                            *flag,
+                        ));
+                    }
+                    writer.commit().unwrap();
+                }
+                let result = run_agg(
+                    &index,
+                    &[("#f", STATS_EXPRESSIONS[case.expression])],
+                    json!({ "s": { "stats": { "field": "#f" } } }),
+                );
+                let stats = &result["s"];
+                assert_eq!(stats["count"], expected.len(), "{case:?}: {stats}");
+                if expected.is_empty() {
+                    return;
+                }
+                let min = expected.iter().copied().fold(f64::INFINITY, f64::min);
+                let max = expected.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let sum: f64 = expected.iter().sum();
+                assert_eq!(stats["min"].as_f64(), Some(min), "{case:?}: {stats}");
+                assert_eq!(stats["max"].as_f64(), Some(max), "{case:?}: {stats}");
+                let actual_sum = stats["sum"].as_f64().unwrap();
+                assert!(
+                    (actual_sum - sum).abs() <= 1e-9 * sum.abs().max(1.0),
+                    "{case:?}: {stats}, expected sum {sum}"
+                );
+            },
+        )
+        .assert_passed();
     }
 }

@@ -102,6 +102,7 @@ winapi = "0.3.9"
 
 [dev-dependencies]
 binggan = "0.17.0"
+ephyra = "0.0.1"
 rand = "0.9"
 maplit = "1.0.2"
 matches = "0.1.9"
