@@ -301,7 +301,25 @@ pub const EDGE_REGEXES: &[&str] = &[
     "^a",
     "z+",
     "[\\p{L}]+",
+    // Patterns matching most strings, repeated to be picked more often.
+    "(.*)",
+    "(.*)",
+    "(\\S+)",
+    "(\\S+)",
+    "([^=]*)=(.*)",
+    "([-+]?\\d+(?:\\.\\d+)?(?:e[-+]?\\d+)?)",
+    "([-+]?\\d+(?:\\.\\d+)?(?:e[-+]?\\d+)?)",
 ];
+
+/// The capture group to extract with `pattern`: mostly an existing group.
+fn gen_capture_group(g: &mut Source, pattern: &str) -> u64 {
+    let groups = regex::Regex::new(pattern).unwrap().captures_len() as u64 - 1;
+    if g.bool_with(0.85) {
+        g.int(0u64..=groups)
+    } else {
+        g.int(0u64..=groups + 2)
+    }
+}
 
 pub const EDGE_DELIMS: &[&str] = &[".", " ", "=", "", "x", "-", "🦀", "\""];
 
@@ -361,16 +379,65 @@ fn gen_finite_f64_value(g: &mut Source, allow_neg_zero: bool) -> f64 {
     }
 }
 
-fn gen_str_value(g: &mut Source) -> String {
-    if g.bool_with(0.65) {
-        (*g.pick(EDGE_STR)).to_string()
-    } else {
+/// Generates a string that parses as a number (or almost does), to exercise the `Str -> F64`
+/// coercion of string functions.
+fn gen_numeric_string(g: &mut Source) -> String {
+    let number = match g.index(4) {
+        0 => gen_i64_value(g).to_string(),
+        1 => gen_u64_value(g).to_string(),
+        2 => format!("{}", gen_finite_f64_value(g, true)),
+        _ => format!("{:e}", gen_finite_f64_value(g, true)),
+    };
+    match g.index(8) {
+        0 => format!("latency={number}"),
+        1 => format!("v={number}ms"),
+        2 => format!(" {number}"),
+        3 => format!("+{number}"),
+        4 => format!("{number}-{}", g.int(0u32..=99)),
+        _ => number,
+    }
+}
+
+/// Generates a long string (64 bytes to 4 KiB), repeating a short pattern.
+fn gen_long_string(g: &mut Source) -> String {
+    let pattern = if g.bool() {
         gen_random_string(g)
+    } else {
+        gen_numeric_string(g)
+    };
+    let pattern = if pattern.is_empty() {
+        "a".to_string()
+    } else {
+        pattern
+    };
+    let target_len = g.int(64usize..=4096);
+    let mut out = String::with_capacity(target_len + pattern.len());
+    while out.len() < target_len {
+        out.push_str(&pattern);
+    }
+    out
+}
+
+fn gen_str_value(g: &mut Source) -> String {
+    match g.index(20) {
+        0..=8 => (*g.pick(EDGE_STR)).to_string(),
+        9..=14 => gen_numeric_string(g),
+        15 if g.bool_with(0.3) => gen_long_string(g),
+        _ => gen_random_string(g),
+    }
+}
+
+/// Same as [`gen_str_value`], without long strings.
+pub fn gen_short_str_value(g: &mut Source) -> String {
+    match g.index(20) {
+        0..=8 => (*g.pick(EDGE_STR)).to_string(),
+        9..=14 => gen_numeric_string(g),
+        _ => gen_random_string(g),
     }
 }
 
 pub fn gen_literal(g: &mut Source, kind: ExprKind) -> UntypedExpr {
-    if g.bool_with(0.1) {
+    if g.bool_with(0.02) {
         return UntypedExpr::literal(Literal::None);
     }
     match kind {
@@ -383,7 +450,7 @@ pub fn gen_literal(g: &mut Source, kind: ExprKind) -> UntypedExpr {
                 UntypedExpr::literal(Literal::try_from(v).unwrap())
             }
         },
-        ExprKind::Str => UntypedExpr::literal(gen_str_value(g)),
+        ExprKind::Str => UntypedExpr::literal(gen_short_str_value(g)),
     }
 }
 
@@ -395,11 +462,20 @@ pub fn gen_variable(g: &mut Source, kind: ExprKind) -> UntypedExpr {
     }
 }
 
+/// Generates an integer constant argument (e.g. the length of `LEFT`), in any of the literal forms
+/// accepted for an `i64` constant: `i64`, `u64` or integral `f64`, or `none`.
 fn gen_const_i64_arg(g: &mut Source, small_range: std::ops::RangeInclusive<i64>) -> UntypedExpr {
-    match g.index(10) {
-        0 => UntypedExpr::literal(Literal::None),
-        1 => UntypedExpr::literal(*g.pick(&[-5i64, -1, 0, 100, i64::MIN, i64::MAX])),
-        _ => UntypedExpr::literal(g.int(small_range)),
+    let value = match g.index(25) {
+        0 => return UntypedExpr::literal(Literal::None),
+        1 | 2 => *g.pick(&[-5i64, -1, 0, 100, i64::MIN, i64::MAX]),
+        _ => g.int(small_range),
+    };
+    match g.index(5) {
+        0 if value >= 0 => UntypedExpr::literal(value as u64),
+        1 if value.unsigned_abs() < 1 << 53 => {
+            UntypedExpr::literal(Literal::try_from(value as f64).unwrap())
+        }
+        _ => UntypedExpr::literal(value),
     }
 }
 
@@ -412,7 +488,7 @@ fn split_budget(g: &mut Source, total: usize, n: usize, skewed: bool) -> Vec<usi
         return Vec::new();
     }
     let mut parts = vec![1usize; n];
-    let mut rem = total.saturating_sub(n);
+    let rem = total.saturating_sub(n);
     if rem == 0 {
         return parts;
     }
@@ -421,17 +497,13 @@ fn split_budget(g: &mut Source, total: usize, n: usize, skewed: bool) -> Vec<usi
         parts[hot] += rem;
         return parts;
     }
-    for (i, part) in parts.iter_mut().enumerate() {
-        if rem == 0 {
-            break;
-        }
-        if i + 1 == n {
-            *part += rem;
-        } else {
-            let take = g.int(0usize..=rem);
-            *part += take;
-            rem -= take;
-        }
+    // Uniform random cut points, so that no argument position is favored.
+    let mut cuts: Vec<usize> = (0..n - 1).map(|_| g.int(0usize..=rem)).collect();
+    cuts.sort_unstable();
+    let mut previous = 0;
+    for (part, cut) in parts.iter_mut().zip(cuts.iter().copied().chain([rem])) {
+        *part += cut - previous;
+        previous = cut;
     }
     parts
 }
@@ -503,14 +575,18 @@ fn gen_concrete_str_fn(g: &mut Source, func: Function, input: UntypedExpr) -> Un
                 gen_variable(g, ExprKind::Str),
             ],
         ),
-        Function::RegexpExtract => UntypedExpr::new_fn_call(
-            Function::RegexpExtract,
-            vec![
-                input,
-                UntypedExpr::literal(*g.pick(EDGE_REGEXES)),
-                UntypedExpr::literal(g.int(0u64..=2)),
-            ],
-        ),
+        Function::RegexpExtract => {
+            let pattern = *g.pick(EDGE_REGEXES);
+            let group = gen_capture_group(g, pattern);
+            UntypedExpr::new_fn_call(
+                Function::RegexpExtract,
+                vec![
+                    input,
+                    UntypedExpr::literal(pattern),
+                    UntypedExpr::literal(group),
+                ],
+            )
+        }
         _ => unreachable!("non-string function passed to gen_concrete_str_fn: {func:?}"),
     };
     res.expect("gen_concrete_str_fn always builds valid FnCall")
@@ -544,6 +620,13 @@ pub fn gen_expr_with_budget(
 
 fn gen_fn_call_of_kind(g: &mut Source, kind: ExprKind, budget: usize, skewed: bool) -> UntypedExpr {
     let child_budget = budget.saturating_sub(1).max(1);
+    // Half of the time, the string input of a single-input string function gets a fraction of the
+    // budget: chains of string functions would otherwise dominate the generated expressions.
+    let str_input_budget = if skewed || g.bool() {
+        child_budget
+    } else {
+        g.int(1usize..=(child_budget / 2).max(1))
+    };
     let func = match kind {
         ExprKind::Bool => *g.pick(BOOL_FUNCTIONS),
         ExprKind::Num => *g.pick(NUM_FUNCTIONS),
@@ -688,12 +771,17 @@ fn gen_fn_call_of_kind(g: &mut Source, kind: ExprKind, budget: usize, skewed: bo
         // ---- Str producers ----
         Function::Lower | Function::Upper => UntypedExpr::new_fn_call(
             func,
-            vec![gen_expr_with_budget(g, ExprKind::Str, child_budget, skewed)],
+            vec![gen_expr_with_budget(
+                g,
+                ExprKind::Str,
+                str_input_budget,
+                skewed,
+            )],
         ),
         Function::Trim => UntypedExpr::new_fn_call(
             Function::Trim,
             vec![
-                gen_expr_with_budget(g, ExprKind::Str, child_budget, skewed),
+                gen_expr_with_budget(g, ExprKind::Str, str_input_budget, skewed),
                 UntypedExpr::literal(*g.pick(EDGE_DELIMS)),
                 UntypedExpr::literal(*g.pick(&["leading", "trailing", "both", "LEADING", "Both"])),
             ],
@@ -701,14 +789,14 @@ fn gen_fn_call_of_kind(g: &mut Source, kind: ExprKind, budget: usize, skewed: bo
         Function::Left | Function::Right => UntypedExpr::new_fn_call(
             func,
             vec![
-                gen_expr_with_budget(g, ExprKind::Str, child_budget, skewed),
+                gen_expr_with_budget(g, ExprKind::Str, str_input_budget, skewed),
                 gen_const_i64_arg(g, 0i64..=12),
             ],
         ),
         Function::Substring => UntypedExpr::new_fn_call(
             Function::Substring,
             vec![
-                gen_expr_with_budget(g, ExprKind::Str, child_budget, skewed),
+                gen_expr_with_budget(g, ExprKind::Str, str_input_budget, skewed),
                 gen_const_i64_arg(g, 0i64..=8),
                 gen_const_i64_arg(g, 0i64..=8),
             ],
@@ -720,7 +808,7 @@ fn gen_fn_call_of_kind(g: &mut Source, kind: ExprKind, budget: usize, skewed: bo
                 UntypedExpr::literal(*g.pick(EDGE_DELIMS))
             };
             let mut args = vec![
-                gen_expr_with_budget(g, ExprKind::Str, child_budget, skewed),
+                gen_expr_with_budget(g, ExprKind::Str, str_input_budget, skewed),
                 delim,
             ];
             if g.bool() {
@@ -742,12 +830,13 @@ fn gen_fn_call_of_kind(g: &mut Source, kind: ExprKind, budget: usize, skewed: bo
             UntypedExpr::new_fn_call(func, args)
         }
         Function::RegexpExtract => {
+            let pattern = *g.pick(EDGE_REGEXES);
             let mut args = vec![
-                gen_expr_with_budget(g, ExprKind::Str, child_budget, skewed),
-                UntypedExpr::literal(*g.pick(EDGE_REGEXES)),
+                gen_expr_with_budget(g, ExprKind::Str, str_input_budget, skewed),
+                UntypedExpr::literal(pattern),
             ];
             if g.bool() {
-                args.push(UntypedExpr::literal(g.int(0u64..=3)));
+                args.push(UntypedExpr::literal(gen_capture_group(g, pattern)));
             }
             UntypedExpr::new_fn_call(Function::RegexpExtract, args)
         }
@@ -780,17 +869,71 @@ pub fn gen_valid_expr(g: &mut Source) -> UntypedExpr {
     gen_valid_expr_of_kind(g, kind)
 }
 
+/// Generates a well-typed expression of `kind`, where a variable is sometimes used in a context of
+/// another kind (e.g. the string variable `s0` in `(ADD s0 1i64)`).
 pub fn gen_valid_expr_of_kind(g: &mut Source, kind: ExprKind) -> UntypedExpr {
+    let expr = gen_unaliased_expr_of_kind(g, kind);
+    if g.bool_with(0.1) {
+        alias_variable(g, expr)
+    } else {
+        expr
+    }
+}
+
+/// Generates a well-typed expression of `kind`, where variables are only used in a context of their
+/// kind (`b*` booleans, `n*` numbers, `s*` strings).
+pub fn gen_unaliased_expr_of_kind(g: &mut Source, kind: ExprKind) -> UntypedExpr {
     let skewed = g.bool_with(0.2);
-    let max_budget = (g.size() * 2 + 1).clamp(1, 22);
+    // The budget does not depend on the size of ephyra only: `cargo test` runs a few hundred
+    // tests, and the size of ephyra stays below 9.
+    let max_budget = (10 + g.size() * 2).min(26);
     let budget = if skewed {
-        g.int(6usize..=max_budget.max(10))
-    } else if g.bool_with(0.08) {
+        g.int(6usize..=max_budget)
+    } else if g.bool_with(0.06) {
         1
     } else {
-        g.int(2usize..=max_budget.max(2))
+        g.int(2usize..=max_budget)
     };
     gen_expr_with_budget(g, kind, budget, skewed)
+}
+
+/// Renames one variable of `expr` to a variable of another kind, if the result is well typed.
+fn alias_variable(g: &mut Source, expr: UntypedExpr) -> UntypedExpr {
+    let mut variables = Vec::new();
+    collect_variables(&expr, &mut variables);
+    if variables.is_empty() {
+        return expr;
+    }
+    let from = variables[g.index(variables.len())].clone();
+    let to = *g.pick(ALL_VARS);
+    let aliased = rename_variable(&expr, &from, to);
+    if infer_types(&aliased).is_ok() {
+        aliased
+    } else {
+        expr
+    }
+}
+
+fn collect_variables(expr: &UntypedExpr, out: &mut Vec<String>) {
+    match expr {
+        UntypedExpr::Variable(name) => out.push(name.to_string()),
+        UntypedExpr::Literal(_) => {}
+        UntypedExpr::FnCall { args, .. } => args.iter().for_each(|arg| collect_variables(arg, out)),
+    }
+}
+
+fn rename_variable(expr: &UntypedExpr, from: &str, to: &str) -> UntypedExpr {
+    match expr {
+        UntypedExpr::Variable(name) if name.as_ref() == from => UntypedExpr::variable(to),
+        UntypedExpr::Variable(_) | UntypedExpr::Literal(_) => expr.clone(),
+        UntypedExpr::FnCall { function, args } => UntypedExpr::new_fn_call(
+            *function,
+            args.iter()
+                .map(|arg| rename_variable(arg, from, to))
+                .collect(),
+        )
+        .expect("renaming a variable keeps the arguments valid"),
+    }
 }
 
 pub fn expr_size(expr: &UntypedExpr) -> u64 {
@@ -809,11 +952,13 @@ pub fn expr_depth(expr: &UntypedExpr) -> usize {
 
 /// Returns a `Config` with `tests` iterations and `.no_regressions()` so `cargo test` never
 /// writes `.ephyra/regressions/*.jsonl` into the working tree.
+///
+/// The seed comes from `EPHYRA_SEED` when it is set (CI sets it, so that runs are reproducible).
 pub fn test_config(tests: u64) -> Config {
     Config::default().tests(tests).no_regressions()
 }
 
-#[ephyra::generator]
+/// The values generated by the generators of expressions: well-typed expressions.
 pub fn is_valid_expr(expr: &UntypedExpr) -> bool {
     infer_types(expr).is_ok()
 }
@@ -825,8 +970,8 @@ pub fn expr_metrics(expr: &UntypedExpr, _size: usize) -> Vec<(&'static str, f64)
     ]
 }
 
-#[ephyra::generator(is_valid_expr, metrics = expr_metrics)]
-pub fn valid_expr_gen() -> BoxGen<UntypedExpr> {
+/// Well-typed expressions, shrunk with [`shrink_expr_full`].
+pub fn valid_expr_boxgen() -> BoxGen<UntypedExpr> {
     (|g: &mut Source| gen_valid_expr(g))
         .with_shrink(shrink_expr_full)
         .boxed()
@@ -890,63 +1035,185 @@ pub fn shrink_expr_size(
     }
 }
 
-fn shrink_literal_candidates(lit: &Literal) -> Vec<Literal> {
-    let mut out = Vec::new();
+/// Simpler literals than `lit`: smaller magnitudes, shorter strings, `false`.
+///
+/// Every candidate is strictly simpler, so that shrinking terminates.
+pub fn shrink_literal_candidates(lit: &Literal) -> Vec<Literal> {
     match lit {
-        Literal::Bool(true) => out.push(Literal::Bool(false)),
-        Literal::I64(v) if *v != 0 => {
-            out.push(Literal::I64(0));
-            if *v != 1 && *v != -1 {
-                out.push(Literal::I64(v / 2));
-            }
+        Literal::None | Literal::Bool(false) => Vec::new(),
+        Literal::Bool(true) => vec![Literal::Bool(false)],
+        Literal::I64(v) => shrink_i64(*v).into_iter().map(Literal::I64).collect(),
+        Literal::U64(v) => shrink_u64(*v).into_iter().map(Literal::U64).collect(),
+        Literal::F64(v) => shrink_f64(v.get())
+            .into_iter()
+            .filter_map(|value| Literal::try_from(value).ok())
+            .collect(),
+        Literal::String(s) => shrink_string(s).into_iter().map(Literal::from).collect(),
+    }
+}
+
+/// Integers closer to zero: 0, ±1, half, and a power of ten with half the digits.
+pub fn shrink_i64(v: i64) -> Vec<i64> {
+    let mut candidates = vec![0, v.signum(), v / 2];
+    let magnitude = v.unsigned_abs();
+    if magnitude >= 100 {
+        let digits = magnitude.ilog10();
+        candidates.push(v.signum() * 10i64.pow(digits / 2));
+    }
+    dedup_simpler(candidates, |c| c.unsigned_abs() < magnitude)
+}
+
+pub fn shrink_u64(v: u64) -> Vec<u64> {
+    let mut candidates = vec![0, 1, v / 2];
+    if v >= 100 {
+        candidates.push(10u64.pow(v.ilog10() / 2));
+    }
+    dedup_simpler(candidates, |c| *c < v)
+}
+
+/// Floats closer to zero: 0, ±1, the integral part, a power of ten with half the exponent, half.
+pub fn shrink_f64(v: f64) -> Vec<f64> {
+    if v.is_nan() || v.is_infinite() {
+        return vec![0.0];
+    }
+    if v == 0.0 {
+        // `-0.0` shrinks to `0.0`.
+        return if v.is_sign_negative() {
+            vec![0.0]
+        } else {
+            Vec::new()
+        };
+    }
+    let magnitude = v.abs();
+    let mut candidates = vec![0.0, 1.0f64.copysign(v), v.trunc()];
+    if magnitude >= 100.0 {
+        let exponent = magnitude.log10().floor() as i32;
+        candidates.push(10f64.powi(exponent / 2).copysign(v));
+    }
+    if magnitude < 1e6 {
+        candidates.push(v / 2.0);
+    }
+    dedup_simpler(candidates, |c| c.abs() < magnitude)
+}
+
+/// Shorter strings: empty, halves, without the first or last character; and the same string with
+/// non-ASCII characters replaced by `a`.
+pub fn shrink_string(s: &str) -> Vec<String> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut candidates = vec![String::new()];
+    if chars.len() > 1 {
+        let half = chars.len() / 2;
+        candidates.push(chars[..half].iter().collect());
+        candidates.push(chars[half..].iter().collect());
+        candidates.push(chars[1..].iter().collect());
+        candidates.push(chars[..chars.len() - 1].iter().collect());
+    }
+    let mut candidates = dedup_simpler(candidates, |c| c.chars().count() < chars.len());
+    if !s.is_ascii() {
+        candidates.push(
+            chars
+                .iter()
+                .map(|c| if c.is_ascii() { *c } else { 'a' })
+                .collect(),
+        );
+    }
+    candidates
+}
+
+fn dedup_simpler<T: PartialEq>(candidates: Vec<T>, is_simpler: impl Fn(&T) -> bool) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    for candidate in candidates {
+        if is_simpler(&candidate) && !out.contains(&candidate) {
+            out.push(candidate);
         }
-        Literal::U64(v) if *v != 0 => {
-            out.push(Literal::U64(0));
-            if *v != 1 {
-                out.push(Literal::U64(v / 2));
-            }
-        }
-        Literal::F64(v) if v.get() != 0.0 => out.push(Literal::try_from(0.0).unwrap()),
-        Literal::String(s) if !s.is_empty() => out.push(Literal::from("")),
-        _ => {}
     }
     out
 }
 
-/// Shrinks an `UntypedExpr` structurally (like [`shrink_expr_size`]) and also simplifies literals.
+/// Leaves that may replace a call returning `kind`: `none`, and a literal and a variable of `kind`.
+fn replacement_leaves(function: Function) -> Vec<UntypedExpr> {
+    let mut leaves = vec![UntypedExpr::literal(Literal::None)];
+    match function_return_kind(function) {
+        Some(ExprKind::Bool) => {
+            leaves.push(UntypedExpr::literal(false));
+            leaves.push(UntypedExpr::variable(VARS_BOOL[0]));
+        }
+        Some(ExprKind::Num) => {
+            leaves.push(UntypedExpr::literal(0i64));
+            leaves.push(UntypedExpr::variable(VARS_NUM[0]));
+        }
+        Some(ExprKind::Str) => {
+            leaves.push(UntypedExpr::literal(""));
+            leaves.push(UntypedExpr::variable(VARS_STR[0]));
+        }
+        None => {}
+    }
+    leaves
+}
+
+/// Candidates replacing one node of `expr` (at any depth) by the result of `rewrite`, rebuilding
+/// the parents. Candidates are not type-checked.
+fn rewrite_one_node(
+    expr: &UntypedExpr,
+    rewrite: &dyn Fn(&UntypedExpr) -> Vec<UntypedExpr>,
+    out: &mut Vec<UntypedExpr>,
+) {
+    out.extend(rewrite(expr));
+    if let UntypedExpr::FnCall { function, args } = expr {
+        for (idx, arg) in args.iter().enumerate() {
+            let mut rewritten_args = Vec::new();
+            rewrite_one_node(arg, rewrite, &mut rewritten_args);
+            for rewritten_arg in rewritten_args {
+                let mut new_args = args.clone();
+                new_args[idx] = rewritten_arg;
+                if let Ok(candidate) = UntypedExpr::new_fn_call(*function, new_args) {
+                    out.push(candidate);
+                }
+            }
+        }
+    }
+}
+
+/// Shrinks an `UntypedExpr` structurally (like [`shrink_expr_size`]), then replaces calls by leaves
+/// (`none`, or a literal or variable of the same kind) and simplifies literals, at any depth.
+///
+/// Every candidate is well typed, and simpler: smaller, or the same size with simpler literals.
 pub fn shrink_expr_full(
     expr: &UntypedExpr,
     visitor: &mut dyn FnMut(UntypedExpr) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     shrink_expr_size(expr, visitor)?;
-    match expr {
-        UntypedExpr::Literal(lit) => {
-            for smaller in shrink_literal_candidates(lit) {
-                let candidate = UntypedExpr::literal(smaller);
-                if infer_types(&candidate).is_ok() {
-                    visitor(candidate)?;
-                }
-            }
-            ControlFlow::Continue(())
-        }
-        UntypedExpr::Variable(_) => ControlFlow::Continue(()),
-        UntypedExpr::FnCall { function, args } => {
-            for (idx, arg) in args.iter().enumerate() {
-                if let UntypedExpr::Literal(lit) = arg {
-                    for smaller in shrink_literal_candidates(lit) {
-                        let mut new_args = args.clone();
-                        new_args[idx] = UntypedExpr::literal(smaller);
-                        if let Ok(candidate) = UntypedExpr::new_fn_call(*function, new_args)
-                            && infer_types(&candidate).is_ok()
-                        {
-                            visitor(candidate)?;
-                        }
-                    }
-                }
-            }
-            ControlFlow::Continue(())
+    let mut candidates = Vec::new();
+    // Calls replaced by leaves: smaller.
+    rewrite_one_node(
+        expr,
+        &|node| match node {
+            UntypedExpr::FnCall { function, .. } => replacement_leaves(*function),
+            _ => Vec::new(),
+        },
+        &mut candidates,
+    );
+    // Simpler literals: same size.
+    rewrite_one_node(
+        expr,
+        &|node| match node {
+            UntypedExpr::Literal(lit) => shrink_literal_candidates(lit)
+                .into_iter()
+                .map(UntypedExpr::literal)
+                .collect(),
+            _ => Vec::new(),
+        },
+        &mut candidates,
+    );
+    for candidate in candidates {
+        if infer_types(&candidate).is_ok() {
+            visitor(candidate)?;
         }
     }
+    ControlFlow::Continue(())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1015,8 +1282,9 @@ pub struct EvalBatch {
     pub rows: Vec<Vec<(String, OwnedValue)>>,
 }
 
-pub fn gen_value_for_type(g: &mut Source, var_type: VarType) -> OwnedValue {
-    if g.bool_with(0.22) {
+/// Generates a value of `var_type`, absent with probability `null_rate`.
+pub fn gen_value_for_type(g: &mut Source, var_type: VarType, null_rate: f64) -> OwnedValue {
+    if null_rate > 0.0 && g.bool_with(null_rate) {
         return OwnedValue::None;
     }
     match var_type {
@@ -1026,6 +1294,32 @@ pub fn gen_value_for_type(g: &mut Source, var_type: VarType) -> OwnedValue {
         VarType::F64 => OwnedValue::F64(gen_finite_f64_value(g, true)),
         VarType::Str => OwnedValue::Str(gen_str_value(g)),
         VarType::None => OwnedValue::None,
+    }
+}
+
+/// The rate of absent values of a batch: most batches have few absent values, so that expressions
+/// (which propagate absent values) are present on most rows.
+pub fn gen_null_rate(g: &mut Source) -> f64 {
+    *g.pick(&[0.0, 0.05, 0.05, 0.15, 0.4])
+}
+
+/// The kind of the values of the variable `name` (`b*`, `n*` or `s*`).
+pub fn kind_of_variable(name: &str) -> ExprKind {
+    if name.starts_with('b') {
+        ExprKind::Bool
+    } else if name.starts_with('s') {
+        ExprKind::Str
+    } else {
+        ExprKind::Num
+    }
+}
+
+/// Whether `var_type` is a type of the kind of the variable `name`.
+pub fn is_default_type(name: &str, var_type: VarType) -> bool {
+    match kind_of_variable(name) {
+        ExprKind::Bool => var_type == VarType::Bool,
+        ExprKind::Str => var_type == VarType::Str,
+        ExprKind::Num => var_type.is_numerical(),
     }
 }
 
@@ -1049,7 +1343,7 @@ pub fn gen_eval_batch(
     let expr = gen_valid_expr_of_kind(g, kind);
     let mut var_types = Vec::new();
     for &var in ALL_VARS {
-        if g.bool_with(0.18) {
+        if g.bool_with(0.08) {
             continue;
         }
         let var_type = if allow_mismatched_types && g.bool_with(0.25) {
@@ -1065,11 +1359,14 @@ pub fn gen_eval_batch(
         };
         var_types.push((var.to_string(), var_type));
     }
+    let null_rate = gen_null_rate(g);
     let mut rows = Vec::with_capacity(row_count);
-    for _ in 0..row_count {
+    for row_index in 0..row_count {
+        // The first row has all of its values.
+        let row_null_rate = if row_index == 0 { 0.0 } else { null_rate };
         let row = var_types
             .iter()
-            .map(|(name, ty)| (name.clone(), gen_value_for_type(g, *ty)))
+            .map(|(name, ty)| (name.clone(), gen_value_for_type(g, *ty, row_null_rate)))
             .collect();
         rows.push(row);
     }
@@ -1080,16 +1377,53 @@ pub fn gen_eval_batch(
     }
 }
 
-#[ephyra::generator]
+/// Whether `value` can be passed for a column of `var_type`.
+pub fn value_matches_type(value: &OwnedValue, var_type: VarType) -> bool {
+    matches!(
+        (value, var_type),
+        (OwnedValue::None, _)
+            | (OwnedValue::Bool(_), VarType::Bool)
+            | (OwnedValue::I64(_), VarType::I64)
+            | (OwnedValue::U64(_), VarType::U64)
+            | (OwnedValue::Str(_), VarType::Str)
+    ) || matches!((value, var_type), (OwnedValue::F64(f), VarType::F64) if f.is_finite())
+}
+
+/// The values generated by the generators of batches.
+///
+/// Besides a well-typed expression, every row has a value for each declared column, in the declared
+/// order, of the declared type: `eval_compiled_checked` relies on it to call the compiled function.
 pub fn is_valid_eval_batch(batch: &EvalBatch) -> bool {
-    infer_types(&batch.expr).is_ok() && !batch.rows.is_empty()
+    let mut names = HashSet::new();
+    infer_types(&batch.expr).is_ok()
+        && !batch.rows.is_empty()
+        && batch
+            .var_types
+            .iter()
+            .all(|(name, _)| names.insert(name.as_str()))
+        && batch.rows.iter().all(|row| {
+            row.len() == batch.var_types.len()
+                && row.iter().zip(&batch.var_types).all(
+                    |((name, value), (declared_name, var_type))| {
+                        name == declared_name && value_matches_type(value, *var_type)
+                    },
+                )
+        })
 }
 
 pub fn eval_batch_metrics(batch: &EvalBatch, _size: usize) -> Vec<(&'static str, f64)> {
+    let values = batch.rows.iter().flatten().count().max(1);
+    let absent = batch
+        .rows
+        .iter()
+        .flatten()
+        .filter(|(_, value)| *value == OwnedValue::None)
+        .count();
     vec![
         ("nodes", expr_size(&batch.expr) as f64),
         ("depth", expr_depth(&batch.expr) as f64),
         ("rows", batch.rows.len() as f64),
+        ("absent_values", absent as f64 / values as f64),
     ]
 }
 
@@ -1103,25 +1437,26 @@ pub fn eval_batch_gen(
         .boxed()
 }
 
-#[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
-pub fn eval_batch_matching_gen() -> BoxGen<EvalBatch> {
-    eval_batch_gen(false, None, 8)
-}
-
-#[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
-pub fn eval_batch_mismatched_gen() -> BoxGen<EvalBatch> {
-    eval_batch_gen(true, None, 8)
-}
-
-#[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
-pub fn bool_expr_batch_gen() -> BoxGen<EvalBatch> {
-    eval_batch_gen(false, Some(ExprKind::Bool), 8)
+/// Simpler values than `value`, of the same type: absent, smaller magnitudes, shorter strings.
+fn shrink_value(value: &OwnedValue) -> Vec<OwnedValue> {
+    let mut candidates = Vec::new();
+    match value {
+        OwnedValue::None => return candidates,
+        OwnedValue::Bool(true) => candidates.push(OwnedValue::Bool(false)),
+        OwnedValue::Bool(false) => {}
+        OwnedValue::I64(v) => candidates.extend(shrink_i64(*v).into_iter().map(OwnedValue::I64)),
+        OwnedValue::U64(v) => candidates.extend(shrink_u64(*v).into_iter().map(OwnedValue::U64)),
+        OwnedValue::F64(v) => candidates.extend(shrink_f64(*v).into_iter().map(OwnedValue::F64)),
+        OwnedValue::Str(s) => candidates.extend(shrink_string(s).into_iter().map(OwnedValue::Str)),
+    }
+    candidates.push(OwnedValue::None);
+    candidates
 }
 
 #[ephyra::shrinker]
 pub fn shrink_eval_batch(batch: &EvalBatch) -> Vec<EvalBatch> {
     let mut out = Vec::new();
-    // 1. Reduce row count down to 1.
+    // 1. Fewer rows, down to 1.
     if batch.rows.len() > 1 {
         for idx in 0..batch.rows.len() {
             let mut rows = batch.rows.clone();
@@ -1133,18 +1468,17 @@ pub fn shrink_eval_batch(batch: &EvalBatch) -> Vec<EvalBatch> {
             });
         }
     }
-    // 2. Drop one declared variable (simulating a missing column).
+    // 2. Fewer columns: a column missing from the segment.
     for idx in 0..batch.var_types.len() {
         let mut var_types = batch.var_types.clone();
-        let (removed_name, _) = var_types.remove(idx);
+        var_types.remove(idx);
         let rows = batch
             .rows
             .iter()
             .map(|row| {
-                row.iter()
-                    .filter(|(n, _)| n != &removed_name)
-                    .cloned()
-                    .collect()
+                let mut row = row.clone();
+                row.remove(idx);
+                row
             })
             .collect();
         out.push(EvalBatch {
@@ -1153,21 +1487,38 @@ pub fn shrink_eval_batch(batch: &EvalBatch) -> Vec<EvalBatch> {
             rows,
         });
     }
-    // 3. Simplify individual cell values inside rows.
-    for (r_idx, row) in batch.rows.iter().enumerate() {
-        for (c_idx, (name, val)) in row.iter().enumerate() {
-            let simpler = match val {
-                OwnedValue::None => None,
-                OwnedValue::Bool(true) => Some(OwnedValue::Bool(false)),
-                OwnedValue::I64(v) if *v != 0 => Some(OwnedValue::I64(0)),
-                OwnedValue::U64(v) if *v != 0 => Some(OwnedValue::U64(0)),
-                OwnedValue::F64(v) if v.to_bits() != 0.0f64.to_bits() => Some(OwnedValue::F64(0.0)),
-                OwnedValue::Str(s) if !s.is_empty() => Some(OwnedValue::Str(String::new())),
-                _ => Some(OwnedValue::None),
+    // 3. A column of an unexpected type back to the type of its kind, with absent values.
+    for (idx, (name, var_type)) in batch.var_types.iter().enumerate() {
+        if !is_default_type(name, *var_type) {
+            let default_type = match kind_of_variable(name) {
+                ExprKind::Bool => VarType::Bool,
+                ExprKind::Str => VarType::Str,
+                ExprKind::Num => VarType::F64,
             };
-            if let Some(new_val) = simpler {
+            let mut var_types = batch.var_types.clone();
+            var_types[idx].1 = default_type;
+            let rows = batch
+                .rows
+                .iter()
+                .map(|row| {
+                    let mut row = row.clone();
+                    row[idx].1 = OwnedValue::None;
+                    row
+                })
+                .collect();
+            out.push(EvalBatch {
+                expr: batch.expr.clone(),
+                var_types,
+                rows,
+            });
+        }
+    }
+    // 4. Simpler values.
+    for (r_idx, row) in batch.rows.iter().enumerate() {
+        for (c_idx, (name, value)) in row.iter().enumerate() {
+            for simpler in shrink_value(value) {
                 let mut rows = batch.rows.clone();
-                rows[r_idx][c_idx] = (name.clone(), new_val);
+                rows[r_idx][c_idx] = (name.clone(), simpler);
                 out.push(EvalBatch {
                     expr: batch.expr.clone(),
                     var_types: batch.var_types.clone(),
@@ -1176,19 +1527,17 @@ pub fn shrink_eval_batch(batch: &EvalBatch) -> Vec<EvalBatch> {
             }
         }
     }
-    // 4. Shrink AST.
+    // 5. A simpler expression.
     let mut expr_candidates = Vec::new();
     let _ = shrink_expr_full(&batch.expr, &mut |shrunk_expr| {
         expr_candidates.push(shrunk_expr);
         ControlFlow::Continue(())
     });
-    for shrunk_expr in expr_candidates {
-        out.push(EvalBatch {
-            expr: shrunk_expr,
-            var_types: batch.var_types.clone(),
-            rows: batch.rows.clone(),
-        });
-    }
+    out.extend(expr_candidates.into_iter().map(|expr| EvalBatch {
+        expr,
+        var_types: batch.var_types.clone(),
+        rows: batch.rows.clone(),
+    }));
     out
 }
 
