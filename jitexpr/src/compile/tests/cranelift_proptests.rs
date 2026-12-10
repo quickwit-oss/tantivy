@@ -13,15 +13,14 @@ use cranelift::codegen::{isa, settings, verify_function};
 use cranelift::prelude::{Configurable, types as cranelift_types};
 use cranelift_jit::JITBuilder;
 use cranelift_module::default_libcall_names;
-use ephyra::{Config, GenExt, Source, check};
 
 use crate as jitexpr;
 #[path = "../../../tests/common/mod.rs"]
 mod common;
 
 use common::{
-    EvalBatch, OwnedValue, eval_compiled_checked, gen_eval_batch, gen_valid_expr,
-    shrink_eval_batch, shrink_expr_full, values_bit_equal,
+    EvalBatch, OwnedValue, eval_batch_gen, eval_compiled_checked, test_config, valid_expr_gen,
+    values_bit_equal,
 };
 
 use super::super::compile_fn_builder::CompileFnBuilder;
@@ -192,65 +191,54 @@ fn assert_clif_ir_invariants(
 }
 
 /// Property 1: CLIF IR static invariants, deterministic IR generation, and `regalloc_checker`.
-#[test]
-fn prop_cranelift_ir_invariants_and_determinism() {
-    let generator = (|g: &mut Source| gen_eval_batch(g, true, None, 1))
-        .with_shrink(shrink_eval_batch)
-        .boxed();
+#[ephyra::test(config = test_config(200), gen = eval_batch_gen(true, None, 1))]
+fn prop_cranelift_ir_invariants_and_determinism(batch: EvalBatch) {
+    let var_types = var_type_map(&batch.var_types);
+    let expr_str = batch.expr.to_string();
 
-    check(
-        &Config::default().tests(200).no_regressions(),
-        generator,
-        |batch: EvalBatch| {
-            let var_types = var_type_map(&batch.var_types);
-            let expr_str = batch.expr.to_string();
+    let mut b1 = CompileFnBuilder::new(&var_types);
+    let typed1 = b1
+        .build_typed_expr(&batch.expr)
+        .expect("valid expr must typecheck");
+    let lowered1 = b1
+        .lower_typed_expr_with_builder(typed1, make_test_jit_builder("speed", true))
+        .expect("lowering must succeed");
+    assert_clif_ir_invariants(&lowered1.context.func, lowered1.input_vars.len(), &expr_str);
+    let ir1 = lowered1.context.func.display().to_string();
 
-            let mut b1 = CompileFnBuilder::new(&var_types);
-            let typed1 = b1
-                .build_typed_expr(&batch.expr)
-                .expect("valid expr must typecheck");
-            let lowered1 = b1
-                .lower_typed_expr_with_builder(typed1, make_test_jit_builder("speed", true))
-                .expect("lowering must succeed");
-            assert_clif_ir_invariants(&lowered1.context.func, lowered1.input_vars.len(), &expr_str);
-            let ir1 = lowered1.context.func.display().to_string();
+    // Compiling with `regalloc_checker = true` verifies register allocation on native ISA.
+    let _compiled = lowered1
+        .into_compiled_fn()
+        .expect("regalloc_checker + JIT compile must succeed");
 
-            // Compiling with `regalloc_checker = true` verifies register allocation on native ISA.
-            let _compiled = lowered1
-                .into_compiled_fn()
-                .expect("regalloc_checker + JIT compile must succeed");
+    // Second lowering of a freshly typed expression must produce identical CLIF IR up to embedded
+    // heap-pointer addresses (e.g. boxed string literals or compiled `Regex` pointers). Lowering
+    // the exact same `TypedExpr` twice must match byte-for-byte.
+    let mut b2 = CompileFnBuilder::new(&var_types);
+    let typed2 = b2.build_typed_expr(&batch.expr).unwrap();
+    let typed2_clone = typed2.clone();
+    let lowered2 = b2
+        .lower_typed_expr_with_builder(typed2, make_test_jit_builder("speed", false))
+        .unwrap();
+    let ir2 = lowered2.context.func.display().to_string();
+    assert_eq!(
+        normalize_clif_pointers(&ir1),
+        normalize_clif_pointers(&ir2),
+        "CLIF IR structure must be deterministic across fresh builds for `{expr_str}`"
+    );
 
-            // Second lowering of a freshly typed expression must produce identical CLIF IR up to
-            // embedded heap-pointer addresses (e.g. boxed string literals or compiled `Regex`
-            // pointers). Lowering the exact same `TypedExpr` twice must match byte-for-byte.
-            let mut b2 = CompileFnBuilder::new(&var_types);
-            let typed2 = b2.build_typed_expr(&batch.expr).unwrap();
-            let typed2_clone = typed2.clone();
-            let lowered2 = b2
-                .lower_typed_expr_with_builder(typed2, make_test_jit_builder("speed", false))
-                .unwrap();
-            let ir2 = lowered2.context.func.display().to_string();
-            assert_eq!(
-                normalize_clif_pointers(&ir1),
-                normalize_clif_pointers(&ir2),
-                "CLIF IR structure must be deterministic across fresh builds for `{expr_str}`"
-            );
-
-            let mut b3 = CompileFnBuilder::new(&var_types);
-            let mut typed3 = typed2_clone;
-            b3.assign_variable_ids(&mut typed3);
-            let lowered3 = b3
-                .lower_typed_expr_with_builder(typed3, make_test_jit_builder("speed", false))
-                .unwrap();
-            let ir3 = lowered3.context.func.display().to_string();
-            assert_eq!(
-                normalize_clif_pointers(&ir2),
-                normalize_clif_pointers(&ir3),
-                "CLIF IR must be deterministic for `{expr_str}`"
-            );
-        },
-    )
-    .assert_passed();
+    let mut b3 = CompileFnBuilder::new(&var_types);
+    let mut typed3 = typed2_clone;
+    b3.assign_variable_ids(&mut typed3);
+    let lowered3 = b3
+        .lower_typed_expr_with_builder(typed3, make_test_jit_builder("speed", false))
+        .unwrap();
+    let ir3 = lowered3.context.func.display().to_string();
+    assert_eq!(
+        normalize_clif_pointers(&ir2),
+        normalize_clif_pointers(&ir3),
+        "CLIF IR must be deterministic for `{expr_str}`"
+    );
 }
 
 /// Replaces 64-bit hex pointer immediates (8+ hex digits with optional `_` separators, such as
@@ -264,96 +252,80 @@ fn normalize_clif_pointers(clif: &str) -> String {
 /// Property 2: `opt_level = "none"` vs `"speed"` vs `"speed_and_size"` produce bit-exact results,
 /// poisoned absent inputs never leak or crash, and multi-row `StringArena` reuse matches fresh
 /// per-row arenas (including pointer-provenance checks).
-#[test]
-fn prop_cranelift_opt_level_equivalence_and_abi() {
-    let generator = (|g: &mut Source| gen_eval_batch(g, true, None, 10))
-        .with_shrink(shrink_eval_batch)
-        .boxed();
+#[ephyra::test(config = test_config(150), gen = eval_batch_gen(true, None, 10))]
+fn prop_cranelift_opt_level_equivalence_and_abi(batch: EvalBatch) {
+    let var_types = var_type_map(&batch.var_types);
+    let expr_str = batch.expr.to_string();
 
-    check(
-        &Config::default().tests(150).no_regressions(),
-        generator,
-        |batch: EvalBatch| {
-            let var_types = var_type_map(&batch.var_types);
-            let expr_str = batch.expr.to_string();
+    let compile_opt = |opt_level: &str| {
+        let mut builder = CompileFnBuilder::new(&var_types);
+        let typed = builder.build_typed_expr(&batch.expr).unwrap();
+        builder
+            .lower_typed_expr_with_builder(typed, make_test_jit_builder(opt_level, true))
+            .unwrap()
+            .into_compiled_fn()
+            .unwrap_or_else(|e| {
+                panic!("compile failed at opt_level={opt_level} for `{expr_str}`: {e}")
+            })
+    };
 
-            let compile_opt = |opt_level: &str| {
-                let mut builder = CompileFnBuilder::new(&var_types);
-                let typed = builder.build_typed_expr(&batch.expr).unwrap();
-                builder
-                    .lower_typed_expr_with_builder(typed, make_test_jit_builder(opt_level, true))
-                    .unwrap()
-                    .into_compiled_fn()
-                    .unwrap_or_else(|e| {
-                        panic!("compile failed at opt_level={opt_level} for `{expr_str}`: {e}")
-                    })
-            };
+    let fn_none = compile_opt("none");
+    let fn_speed = compile_opt("speed");
+    let fn_size = compile_opt("speed_and_size");
 
-            let fn_none = compile_opt("none");
-            let fn_speed = compile_opt("speed");
-            let fn_size = compile_opt("speed_and_size");
+    assert_eq!(fn_none.result_type(), fn_speed.result_type());
+    assert_eq!(fn_none.result_type(), fn_size.result_type());
 
-            assert_eq!(fn_none.result_type(), fn_speed.result_type());
-            assert_eq!(fn_none.result_type(), fn_size.result_type());
+    let mut shared_arena_none = StringArena::new();
+    let mut shared_arena_speed = StringArena::new();
+    let mut shared_arena_size = StringArena::new();
+    let mut shared_arena_poisoned = StringArena::new();
 
-            let mut shared_arena_none = StringArena::new();
-            let mut shared_arena_speed = StringArena::new();
-            let mut shared_arena_size = StringArena::new();
-            let mut shared_arena_poisoned = StringArena::new();
+    for (row_idx, row) in batch.rows.iter().enumerate() {
+        let (v_none, raw_none) =
+            eval_compiled_checked(&fn_none, row, &mut shared_arena_none, false);
+        let (v_speed, raw_speed) =
+            eval_compiled_checked(&fn_speed, row, &mut shared_arena_speed, false);
+        let (v_size, raw_size) =
+            eval_compiled_checked(&fn_size, row, &mut shared_arena_size, false);
+        let (v_poisoned, _) =
+            eval_compiled_checked(&fn_speed, row, &mut shared_arena_poisoned, true);
 
-            for (row_idx, row) in batch.rows.iter().enumerate() {
-                let (v_none, raw_none) =
-                    eval_compiled_checked(&fn_none, row, &mut shared_arena_none, false);
-                let (v_speed, raw_speed) =
-                    eval_compiled_checked(&fn_speed, row, &mut shared_arena_speed, false);
-                let (v_size, raw_size) =
-                    eval_compiled_checked(&fn_size, row, &mut shared_arena_size, false);
-                let (v_poisoned, _) =
-                    eval_compiled_checked(&fn_speed, row, &mut shared_arena_poisoned, true);
+        // Fresh-arena isolation check: shared arena across rows must never drift.
+        let mut fresh_arena = StringArena::new();
+        let (v_fresh, _) = eval_compiled_checked(&fn_speed, row, &mut fresh_arena, false);
 
-                // Fresh-arena isolation check: shared arena across rows must never drift.
-                let mut fresh_arena = StringArena::new();
-                let (v_fresh, _) = eval_compiled_checked(&fn_speed, row, &mut fresh_arena, false);
+        assert!(
+            values_bit_equal(&v_none, &v_speed),
+            "opt_level none vs speed mismatch on row {row_idx} for `{expr_str}`: none={v_none:?} \
+             ({raw_none:#x?}) vs speed={v_speed:?} ({raw_speed:#x?}), row={row:?}"
+        );
+        assert!(
+            values_bit_equal(&v_none, &v_size),
+            "opt_level none vs speed_and_size mismatch on row {row_idx} for `{expr_str}`: \
+             none={v_none:?} vs size={v_size:?} ({raw_size:#x?}), row={row:?}"
+        );
+        assert!(
+            values_bit_equal(&v_speed, &v_poisoned),
+            "poisoned absent inputs diverged on row {row_idx} for `{expr_str}`: clean={v_speed:?} \
+             vs poisoned={v_poisoned:?}, row={row:?}"
+        );
+        assert!(
+            values_bit_equal(&v_speed, &v_fresh),
+            "shared StringArena diverged from fresh arena on row {row_idx} for `{expr_str}`: \
+             shared={v_speed:?} vs fresh={v_fresh:?}, row={row:?}"
+        );
 
-                assert!(
-                    values_bit_equal(&v_none, &v_speed),
-                    "opt_level none vs speed mismatch on row {row_idx} for `{expr_str}`: \
-                     none={v_none:?} ({raw_none:#x?}) vs speed={v_speed:?} ({raw_speed:#x?}), \
-                     row={row:?}"
-                );
-                assert!(
-                    values_bit_equal(&v_none, &v_size),
-                    "opt_level none vs speed_and_size mismatch on row {row_idx} for `{expr_str}`: \
-                     none={v_none:?} vs size={v_size:?} ({raw_size:#x?}), row={row:?}"
-                );
-                assert!(
-                    values_bit_equal(&v_speed, &v_poisoned),
-                    "poisoned absent inputs diverged on row {row_idx} for `{expr_str}`: \
-                     clean={v_speed:?} vs poisoned={v_poisoned:?}, row={row:?}"
-                );
-                assert!(
-                    values_bit_equal(&v_speed, &v_fresh),
-                    "shared StringArena diverged from fresh arena on row {row_idx} for \
-                     `{expr_str}`: shared={v_speed:?} vs fresh={v_fresh:?}, row={row:?}"
-                );
-
-                assert!(
-                    shared_arena_speed.used_bytes() <= STRING_ARENA_CAPACITY,
-                    "arena used_bytes {} exceeds capacity {} for `{expr_str}`",
-                    shared_arena_speed.used_bytes(),
-                    STRING_ARENA_CAPACITY
-                );
-            }
-        },
-    )
-    .assert_passed();
+        assert!(
+            shared_arena_speed.used_bytes() <= STRING_ARENA_CAPACITY,
+            "arena used_bytes {} exceeds capacity {} for `{expr_str}`",
+            shared_arena_speed.used_bytes(),
+            STRING_ARENA_CAPACITY
+        );
+    }
 }
 
-/// Property 3: Cranelift backend/flag matrix compilation (varying `is_pic`,
-/// `preserve_frame_pointers`, `enable_alias_analysis`, `opt_level`, plus any enabled cross-ISA
-/// Linux targets) with `enable_verifier = true` and `regalloc_checker = true`.
-#[test]
-fn prop_cranelift_isa_flag_matrix_and_regalloc() {
+fn build_test_isas() -> Vec<(String, std::sync::Arc<dyn isa::TargetIsa>)> {
     let configs: &[(&str, &str, &str, &str, &str)] = &[
         ("host-pic-fp", "speed", "true", "true", "true"),
         ("host-nopic-noalias", "speed", "false", "false", "false"),
@@ -394,10 +366,17 @@ fn prop_cranelift_isa_flag_matrix_and_regalloc() {
             isas.push((triple.to_string(), target_isa));
         }
     }
+    isas
+}
 
-    let generator = (|g: &mut Source| gen_valid_expr(g))
-        .with_shrink(shrink_expr_full)
-        .boxed();
+/// Property 3: Cranelift backend/flag matrix compilation (varying `is_pic`,
+/// `preserve_frame_pointers`, `enable_alias_analysis`, `opt_level`, plus any enabled cross-ISA
+/// Linux targets) with `enable_verifier = true` and `regalloc_checker = true`.
+#[ephyra::test(config = test_config(150), gen = valid_expr_gen())]
+fn prop_cranelift_isa_flag_matrix_and_regalloc(expr: UntypedExpr) {
+    static ISAS: std::sync::OnceLock<Vec<(String, std::sync::Arc<dyn isa::TargetIsa>)>> =
+        std::sync::OnceLock::new();
+    let isas = ISAS.get_or_init(build_test_isas);
 
     let default_var_types: HashMap<&str, VarType> = HashMap::from([
         ("b0", VarType::Bool),
@@ -409,31 +388,23 @@ fn prop_cranelift_isa_flag_matrix_and_regalloc() {
         ("s1", VarType::Str),
     ]);
 
-    check(
-        &Config::default().tests(150).no_regressions(),
-        generator,
-        |expr: UntypedExpr| {
-            let expr_str = expr.to_string();
-            let mut builder = CompileFnBuilder::new(&default_var_types);
-            let typed = builder.build_typed_expr(&expr).unwrap();
-            let lowered = builder
-                .lower_typed_expr_with_builder(typed, make_test_jit_builder("speed", true))
-                .unwrap();
+    let expr_str = expr.to_string();
+    let mut builder = CompileFnBuilder::new(&default_var_types);
+    let typed = builder.build_typed_expr(&expr).unwrap();
+    let lowered = builder
+        .lower_typed_expr_with_builder(typed, make_test_jit_builder("speed", true))
+        .unwrap();
 
-            for (label, target_isa) in &isas {
-                let mut ctx =
-                    cranelift::codegen::Context::for_function(lowered.context.func.clone());
-                ctx.compile(target_isa.as_ref(), &mut ControlPlane::default())
-                    .unwrap_or_else(|err| {
-                        panic!(
-                            "ISA compilation ({label}) failed for `{expr_str}`:\n{err:?}\nIR:\n{}",
-                            lowered.context.func
-                        );
-                    });
-            }
-        },
-    )
-    .assert_passed();
+    for (label, target_isa) in isas {
+        let mut ctx = cranelift::codegen::Context::for_function(lowered.context.func.clone());
+        ctx.compile(target_isa.as_ref(), &mut ControlPlane::default())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "ISA compilation ({label}) failed for `{expr_str}`:\n{err:?}\nIR:\n{}",
+                    lowered.context.func
+                );
+            });
+    }
 }
 
 /// Verifies `StringArena` exhaustion returns `None` cleanly and does not corrupt subsequent rows.

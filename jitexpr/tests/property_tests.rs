@@ -25,11 +25,12 @@ use std::collections::{HashMap, HashSet};
 use common::{
     ALL_FUNCTIONS, ALL_VARS, BOOL_FUNCTIONS, CONCRETE_STR_FUNCTIONS, EDGE_F64_RUNTIME, EDGE_I64,
     EDGE_STR, EDGE_U64, EvalBatch, ExprKind, NUM_FUNCTIONS, OwnedValue, STR_FUNCTIONS,
-    collect_functions, eval_compiled_checked, expr_depth, expr_size, function_return_kind,
-    gen_eval_batch, gen_valid_expr, shrink_eval_batch, shrink_expr_full, shrink_expr_size,
-    values_bit_equal,
+    bool_expr_batch_gen, collect_functions, eval_batch_matching_gen, eval_batch_metrics,
+    eval_batch_mismatched_gen, eval_compiled_checked, expr_depth, expr_size, function_return_kind,
+    gen_eval_batch, gen_valid_expr, is_valid_eval_batch, shrink_eval_batch, shrink_expr_size,
+    test_config, valid_expr_gen, values_bit_equal,
 };
-use ephyra::{Config, GenExt, Source, check, check_generator, check_shrinker, classify};
+use ephyra::{BoxGen, Config, GenExt, Source, check, check_generator, check_shrinker, classify};
 use jitexpr::ast::{
     Function, Literal, UntypedExpr, VariablePresenceCondition, deserialize, infer_types,
     required_presence_for_true, serialize,
@@ -652,185 +653,142 @@ fn test_exhaustive_function_and_coercion_matrix() {
     }
 }
 
-#[test]
-fn prop_ast_serde_roundtrip() {
-    let generator = (|g: &mut Source| gen_valid_expr(g))
-        .with_shrink(shrink_expr_full)
-        .boxed();
-    check(
-        &Config::default().tests(500).no_regressions(),
-        generator,
-        |expr| {
-            let serialized = serialize(&expr);
-            assert_eq!(expr.to_string(), serialized);
-            let reparsed = deserialize(&serialized).expect("serialized AST must deserialize");
-            reparsed == expr
-        },
-    )
-    .assert_passed();
+#[ephyra::test(config = test_config(500), gen = valid_expr_gen())]
+fn prop_ast_serde_roundtrip(expr: UntypedExpr) -> bool {
+    let serialized = serialize(&expr);
+    assert_eq!(expr.to_string(), serialized);
+    let reparsed = deserialize(&serialized).expect("serialized AST must deserialize");
+    reparsed == expr
 }
 
-#[test]
-fn prop_compile_and_eval_sound_matching_types() {
-    let generator = (|g: &mut Source| gen_eval_batch(g, false, None, 8))
-        .with_shrink(shrink_eval_batch)
-        .boxed();
-    check(
-        &Config::default().tests(250).no_regressions(),
-        generator,
-        |batch: EvalBatch| {
-            let var_types: HashMap<&str, VarType> = batch
-                .var_types
-                .iter()
-                .map(|(name, ty)| (name.as_str(), *ty))
-                .collect();
-            let compiled = compile(&batch.expr, &var_types).expect("valid expr must compile");
-            classify(compiled.result_type() == VarType::None, "result_none");
-            let mut arena = StringArena::new();
-            let mut poisoned_arena = StringArena::new();
-            let mut coerced_arena = StringArena::new();
+#[ephyra::test(config = test_config(250), gen = eval_batch_matching_gen())]
+fn prop_compile_and_eval_sound_matching_types(batch: EvalBatch) {
+    let var_types: HashMap<&str, VarType> = batch
+        .var_types
+        .iter()
+        .map(|(name, ty)| (name.as_str(), *ty))
+        .collect();
+    let compiled = compile(&batch.expr, &var_types).expect("valid expr must compile");
+    classify(compiled.result_type() == VarType::None, "result_none");
+    let mut arena = StringArena::new();
+    let mut poisoned_arena = StringArena::new();
+    let mut coerced_arena = StringArena::new();
 
-            let coerced_res = compiled.coerce_result_to_f64();
-            match compiled.result_type() {
-                VarType::I64 | VarType::U64 | VarType::F64 | VarType::Str => {
+    let coerced_res = compiled.coerce_result_to_f64();
+    match compiled.result_type() {
+        VarType::I64 | VarType::U64 | VarType::F64 | VarType::Str => {
+            assert!(
+                coerced_res.is_ok(),
+                "numeric or string result must coerce to f64"
+            );
+        }
+        VarType::Bool | VarType::None => {
+            assert!(coerced_res.is_err());
+        }
+    }
+
+    for row in &batch.rows {
+        let (result, _) = eval_compiled_checked(&compiled, row, &mut arena, false);
+        let (poisoned, _) = eval_compiled_checked(&compiled, row, &mut poisoned_arena, true);
+        assert!(
+            values_bit_equal(&result, &poisoned),
+            "poisoned absent inputs diverged for `{}`: {result:?} vs {poisoned:?}",
+            batch.expr
+        );
+
+        if let Ok(ref coerced) = coerced_res {
+            let (coerced_result, _) = eval_compiled_checked(coerced, row, &mut coerced_arena, true);
+            match (&result, &coerced_result) {
+                (OwnedValue::None, OwnedValue::None) => {}
+                (OwnedValue::I64(v), OwnedValue::F64(f)) => {
+                    assert_eq!((*v as f64).to_bits(), f.to_bits());
+                }
+                (OwnedValue::U64(v), OwnedValue::F64(f)) => {
+                    assert_eq!((*v as f64).to_bits(), f.to_bits());
+                }
+                (OwnedValue::F64(a), OwnedValue::F64(b)) => {
                     assert!(
-                        coerced_res.is_ok(),
-                        "numeric or string result must coerce to f64"
+                        (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits(),
+                        "f64 coercion mismatch: {a:?} vs {b:?}"
                     );
                 }
-                VarType::Bool | VarType::None => {
-                    assert!(coerced_res.is_err());
-                }
-            }
-
-            for row in &batch.rows {
-                let (result, _) = eval_compiled_checked(&compiled, row, &mut arena, false);
-                let (poisoned, _) =
-                    eval_compiled_checked(&compiled, row, &mut poisoned_arena, true);
-                assert!(
-                    values_bit_equal(&result, &poisoned),
-                    "poisoned absent inputs diverged for `{}`: {result:?} vs {poisoned:?}",
-                    batch.expr
-                );
-
-                if let Ok(ref coerced) = coerced_res {
-                    let (coerced_result, _) =
-                        eval_compiled_checked(coerced, row, &mut coerced_arena, true);
-                    match (&result, &coerced_result) {
-                        (OwnedValue::None, OwnedValue::None) => {}
-                        (OwnedValue::I64(v), OwnedValue::F64(f)) => {
-                            assert_eq!((*v as f64).to_bits(), f.to_bits());
+                (OwnedValue::Str(s), coerced_val) => {
+                    let expected = s
+                        .parse::<f64>()
+                        .ok()
+                        .and_then(SafeF64::new)
+                        .map(SafeF64::get);
+                    match (expected, coerced_val) {
+                        (None, OwnedValue::None) => {}
+                        (Some(e), OwnedValue::F64(a)) => {
+                            assert_eq!(e.to_bits(), a.to_bits(), "str={s:?}");
                         }
-                        (OwnedValue::U64(v), OwnedValue::F64(f)) => {
-                            assert_eq!((*v as f64).to_bits(), f.to_bits());
-                        }
-                        (OwnedValue::F64(a), OwnedValue::F64(b)) => {
-                            assert!(
-                                (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits(),
-                                "f64 coercion mismatch: {a:?} vs {b:?}"
-                            );
-                        }
-                        (OwnedValue::Str(s), coerced_val) => {
-                            let expected = s
-                                .parse::<f64>()
-                                .ok()
-                                .and_then(SafeF64::new)
-                                .map(SafeF64::get);
-                            match (expected, coerced_val) {
-                                (None, OwnedValue::None) => {}
-                                (Some(e), OwnedValue::F64(a)) => {
-                                    assert_eq!(e.to_bits(), a.to_bits(), "str={s:?}");
-                                }
-                                _ => panic!(
-                                    "str coercion mismatch for {s:?}: expected {expected:?}, got \
-                                     {coerced_val:?}"
-                                ),
-                            }
-                        }
-                        _ => panic!("unexpected coerced pair: {result:?} vs {coerced_result:?}"),
+                        _ => panic!(
+                            "str coercion mismatch for {s:?}: expected {expected:?}, got \
+                             {coerced_val:?}"
+                        ),
                     }
                 }
+                _ => panic!("unexpected coerced pair: {result:?} vs {coerced_result:?}"),
             }
-        },
-    )
-    .assert_passed();
+        }
+    }
 }
 
-#[test]
-fn prop_compile_and_eval_sound_mismatched_types() {
-    let generator = (|g: &mut Source| gen_eval_batch(g, true, None, 8))
-        .with_shrink(shrink_eval_batch)
-        .boxed();
-    check(
-        &Config::default().tests(250).no_regressions(),
-        generator,
-        |batch: EvalBatch| {
-            let var_types: HashMap<&str, VarType> = batch
-                .var_types
-                .iter()
-                .map(|(name, ty)| (name.as_str(), *ty))
-                .collect();
-            // Valid expressions with mismatched column types must still compile (degrading
-            // incompatible columns to absent rather than failing compilation).
-            let compiled = compile(&batch.expr, &var_types).unwrap_or_else(|err| {
-                panic!(
-                    "mismatched-column compile unexpectedly failed for `{}` with {:?}: {err}",
-                    batch.expr, batch.var_types
-                )
-            });
-            let mut arena = StringArena::new();
-            let mut poisoned_arena = StringArena::new();
-            for row in &batch.rows {
-                let (v1, _) = eval_compiled_checked(&compiled, row, &mut arena, false);
-                let (v2, _) = eval_compiled_checked(&compiled, row, &mut poisoned_arena, true);
-                assert!(
-                    values_bit_equal(&v1, &v2),
-                    "poisoned absent inputs diverged on mismatched types for `{}`: {v1:?} vs \
-                     {v2:?}",
-                    batch.expr
-                );
-            }
-        },
-    )
-    .assert_passed();
+#[ephyra::test(config = test_config(250), gen = eval_batch_mismatched_gen())]
+fn prop_compile_and_eval_sound_mismatched_types(batch: EvalBatch) {
+    let var_types: HashMap<&str, VarType> = batch
+        .var_types
+        .iter()
+        .map(|(name, ty)| (name.as_str(), *ty))
+        .collect();
+    // Valid expressions with mismatched column types must still compile (degrading incompatible
+    // columns to absent rather than failing compilation).
+    let compiled = compile(&batch.expr, &var_types).unwrap_or_else(|err| {
+        panic!(
+            "mismatched-column compile unexpectedly failed for `{}` with {:?}: {err}",
+            batch.expr, batch.var_types
+        )
+    });
+    let mut arena = StringArena::new();
+    let mut poisoned_arena = StringArena::new();
+    for row in &batch.rows {
+        let (v1, _) = eval_compiled_checked(&compiled, row, &mut arena, false);
+        let (v2, _) = eval_compiled_checked(&compiled, row, &mut poisoned_arena, true);
+        assert!(
+            values_bit_equal(&v1, &v2),
+            "poisoned absent inputs diverged on mismatched types for `{}`: {v1:?} vs {v2:?}",
+            batch.expr
+        );
+    }
 }
 
-#[test]
-fn prop_required_presence_for_true_sound() {
-    let generator = (|g: &mut Source| gen_eval_batch(g, false, Some(ExprKind::Bool), 8))
-        .with_shrink(shrink_eval_batch)
-        .boxed();
-    check(
-        &Config::default().tests(250).no_regressions(),
-        generator,
-        |batch: EvalBatch| {
-            let var_types: HashMap<&str, VarType> = batch
-                .var_types
+#[ephyra::test(config = test_config(250), gen = bool_expr_batch_gen())]
+fn prop_required_presence_for_true_sound(batch: EvalBatch) {
+    let var_types: HashMap<&str, VarType> = batch
+        .var_types
+        .iter()
+        .map(|(name, ty)| (name.as_str(), *ty))
+        .collect();
+    let compiled = compile(&batch.expr, &var_types).expect("bool expr must compile");
+    let cond = required_presence_for_true(&batch.expr);
+    let mut arena = StringArena::new();
+    for row in &batch.rows {
+        let (result, _) = eval_compiled_checked(&compiled, row, &mut arena, false);
+        if result == OwnedValue::Bool(true) {
+            let present: HashSet<&str> = row
                 .iter()
-                .map(|(name, ty)| (name.as_str(), *ty))
+                .filter(|(_, v)| *v != OwnedValue::None)
+                .map(|(name, _)| name.as_str())
                 .collect();
-            let compiled = compile(&batch.expr, &var_types).expect("bool expr must compile");
-            let cond = required_presence_for_true(&batch.expr);
-            let mut arena = StringArena::new();
-            for row in &batch.rows {
-                let (result, _) = eval_compiled_checked(&compiled, row, &mut arena, false);
-                if result == OwnedValue::Bool(true) {
-                    let present: HashSet<&str> = row
-                        .iter()
-                        .filter(|(_, v)| *v != OwnedValue::None)
-                        .map(|(name, _)| name.as_str())
-                        .collect();
-                    assert!(
-                        presence_holds(&cond, &present),
-                        "expr `{}` returned true with present={present:?}, but \
-                         required_presence_for_true={cond:?}",
-                        batch.expr
-                    );
-                }
-            }
-        },
-    )
-    .assert_passed();
+            assert!(
+                presence_holds(&cond, &present),
+                "expr `{}` returned true with present={present:?}, but \
+                 required_presence_for_true={cond:?}",
+                batch.expr
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1474,53 +1432,49 @@ fn rewrite_num_literals_to_pure_f64(expr: UntypedExpr) -> UntypedExpr {
     }
 }
 
-#[test]
-fn prop_compile_matches_reference_evaluator_all_38_functions() {
-    let generator = (|g: &mut Source| gen_ref_f64_batch(g))
+#[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
+fn ref_f64_batch_gen() -> BoxGen<EvalBatch> {
+    (|g: &mut Source| gen_ref_f64_batch(g))
         .with_shrink(shrink_eval_batch)
-        .boxed();
+        .boxed()
+}
 
-    check(
-        &Config::default().tests(350).no_regressions(),
-        generator,
-        |batch: EvalBatch| {
-            let var_types: HashMap<&str, VarType> = batch
-                .var_types
-                .iter()
-                .map(|(name, ty)| (name.as_str(), *ty))
-                .collect();
-            let compiled = compile(&batch.expr, &var_types).expect("ref expr must compile");
-            let mut arena = StringArena::new();
+#[ephyra::test(config = test_config(350), gen = ref_f64_batch_gen())]
+fn prop_compile_matches_reference_evaluator_all_38_functions(batch: EvalBatch) {
+    let var_types: HashMap<&str, VarType> = batch
+        .var_types
+        .iter()
+        .map(|(name, ty)| (name.as_str(), *ty))
+        .collect();
+    let compiled = compile(&batch.expr, &var_types).expect("ref expr must compile");
+    let mut arena = StringArena::new();
 
-            for row in &batch.rows {
-                let (actual, _) = eval_compiled_checked(&compiled, row, &mut arena, true);
-                let env: HashMap<&str, OwnedValue> =
-                    row.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
-                let expected = eval_ref_all_38(&batch.expr, &env);
+    for row in &batch.rows {
+        let (actual, _) = eval_compiled_checked(&compiled, row, &mut arena, true);
+        let env: HashMap<&str, OwnedValue> =
+            row.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        let expected = eval_ref_all_38(&batch.expr, &env);
 
-                // Normalize `I64` -> `F64` only when compiled result is `F64` (e.g. `ADD(CEIL(x),
-                // 1f64)` or `IF(flag, CEIL(x), 1f64)`).
-                let expected_norm = match (&actual, &expected) {
-                    (OwnedValue::F64(_), OwnedValue::I64(v)) => OwnedValue::F64(*v as f64),
-                    _ => expected,
-                };
-                let actual_norm = match (&actual, &expected_norm) {
-                    (OwnedValue::I64(v), OwnedValue::F64(_)) => OwnedValue::F64(*v as f64),
-                    _ => actual,
-                };
+        // Normalize `I64` -> `F64` only when compiled result is `F64` (e.g. `ADD(CEIL(x), 1f64)`
+        // or `IF(flag, CEIL(x), 1f64)`).
+        let expected_norm = match (&actual, &expected) {
+            (OwnedValue::F64(_), OwnedValue::I64(v)) => OwnedValue::F64(*v as f64),
+            _ => expected,
+        };
+        let actual_norm = match (&actual, &expected_norm) {
+            (OwnedValue::I64(v), OwnedValue::F64(_)) => OwnedValue::F64(*v as f64),
+            _ => actual,
+        };
 
-                assert!(
-                    values_bit_equal(&actual_norm, &expected_norm),
-                    "mismatch for `{}` with var_types={:?}, row={:?}: actual={actual_norm:?} vs \
-                     expected={expected_norm:?}",
-                    batch.expr,
-                    batch.var_types,
-                    row
-                );
-            }
-        },
-    )
-    .assert_passed();
+        assert!(
+            values_bit_equal(&actual_norm, &expected_norm),
+            "mismatch for `{}` with var_types={:?}, row={:?}: actual={actual_norm:?} vs \
+             expected={expected_norm:?}",
+            batch.expr,
+            batch.var_types,
+            row
+        );
+    }
 }
 
 /// Exact comparison between any pair of (`i64`, `u64`, `f64`) matching IEEE-754 + exact integer
@@ -1579,11 +1533,8 @@ fn exact_num_cmp(a: &OwnedValue, b: &OwnedValue) -> Option<Ordering> {
     }
 }
 
-/// Dedicated differential test for mixed `i64`/`u64`/`f64` boundary comparisons (`2^53 ± 1`,
-/// `i64::MIN`, `i64::MAX`, `u64::MAX`, `-0.0`, `1e308`), directly exercising `f64_i64_compare`,
-/// `f64_u64_compare`, and signed-vs-unsigned integer comparisons.
-#[test]
-fn prop_mixed_numeric_comparisons_exact() {
+#[ephyra::generator(is_valid_eval_batch, metrics = eval_batch_metrics)]
+fn mixed_numeric_cmp_batch_gen() -> BoxGen<EvalBatch> {
     let cmp_funcs = [
         Function::Eq,
         Function::Neq,
@@ -1592,7 +1543,7 @@ fn prop_mixed_numeric_comparisons_exact() {
         Function::Lt,
         Function::LtEq,
     ];
-    let generator = (move |g: &mut Source| {
+    (move |g: &mut Source| {
         let func = *g.pick(&cmp_funcs);
         let t0 = *g.pick(&[VarType::I64, VarType::U64, VarType::F64]);
         let t1 = *g.pick(&[VarType::I64, VarType::U64, VarType::F64]);
@@ -1628,55 +1579,54 @@ fn prop_mixed_numeric_comparisons_exact() {
         }
     })
     .with_shrink(shrink_eval_batch)
-    .boxed();
+    .boxed()
+}
 
-    check(
-        &Config::default().tests(250).no_regressions(),
-        generator,
-        |batch: EvalBatch| {
-            let UntypedExpr::FnCall { function, .. } = batch.expr else {
-                return;
-            };
-            let var_types: HashMap<&str, VarType> = batch
-                .var_types
-                .iter()
-                .map(|(name, ty)| (name.as_str(), *ty))
-                .collect();
-            let compiled = compile(&batch.expr, &var_types).unwrap();
-            let mut arena = StringArena::new();
+/// Dedicated differential test for mixed `i64`/`u64`/`f64` boundary comparisons (`2^53 ± 1`,
+/// `i64::MIN`, `i64::MAX`, `u64::MAX`, `-0.0`, `1e308`), directly exercising `f64_i64_compare`,
+/// `f64_u64_compare`, and signed-vs-unsigned integer comparisons.
+#[ephyra::test(config = test_config(250), gen = mixed_numeric_cmp_batch_gen())]
+fn prop_mixed_numeric_comparisons_exact(batch: EvalBatch) {
+    let UntypedExpr::FnCall { function, .. } = batch.expr else {
+        return;
+    };
+    let var_types: HashMap<&str, VarType> = batch
+        .var_types
+        .iter()
+        .map(|(name, ty)| (name.as_str(), *ty))
+        .collect();
+    let compiled = compile(&batch.expr, &var_types).unwrap();
+    let mut arena = StringArena::new();
 
-            for row in &batch.rows {
-                let (actual, _) = eval_compiled_checked(&compiled, row, &mut arena, true);
-                let a = &row[0].1;
-                let b = &row[1].1;
-                let expected = if *a == OwnedValue::None || *b == OwnedValue::None {
-                    if function == Function::Neq {
-                        OwnedValue::Bool(true)
-                    } else {
-                        OwnedValue::None
-                    }
-                } else {
-                    let ord = exact_num_cmp(a, b);
-                    let res = match (function, ord) {
-                        (Function::Eq, Some(o)) => o.is_eq(),
-                        (Function::Neq, Some(o)) => o.is_ne(),
-                        (Function::Gt, Some(o)) => o.is_gt(),
-                        (Function::GtEq, Some(o)) => o.is_ge(),
-                        (Function::Lt, Some(o)) => o.is_lt(),
-                        (Function::LtEq, Some(o)) => o.is_le(),
-                        (Function::Neq, None) => true,
-                        (_, None) => false,
-                        _ => unreachable!(),
-                    };
-                    OwnedValue::Bool(res)
-                };
-                assert_eq!(
-                    actual, expected,
-                    "mixed numeric cmp mismatch for `{}` ({:?}) on {a:?} vs {b:?}",
-                    batch.expr, batch.var_types
-                );
+    for row in &batch.rows {
+        let (actual, _) = eval_compiled_checked(&compiled, row, &mut arena, true);
+        let a = &row[0].1;
+        let b = &row[1].1;
+        let expected = if *a == OwnedValue::None || *b == OwnedValue::None {
+            if function == Function::Neq {
+                OwnedValue::Bool(true)
+            } else {
+                OwnedValue::None
             }
-        },
-    )
-    .assert_passed();
+        } else {
+            let ord = exact_num_cmp(a, b);
+            let res = match (function, ord) {
+                (Function::Eq, Some(o)) => o.is_eq(),
+                (Function::Neq, Some(o)) => o.is_ne(),
+                (Function::Gt, Some(o)) => o.is_gt(),
+                (Function::GtEq, Some(o)) => o.is_ge(),
+                (Function::Lt, Some(o)) => o.is_lt(),
+                (Function::LtEq, Some(o)) => o.is_le(),
+                (Function::Neq, None) => true,
+                (_, None) => false,
+                _ => unreachable!(),
+            };
+            OwnedValue::Bool(res)
+        };
+        assert_eq!(
+            actual, expected,
+            "mixed numeric cmp mismatch for `{}` ({:?}) on {a:?} vs {b:?}",
+            batch.expr, batch.var_types
+        );
+    }
 }
