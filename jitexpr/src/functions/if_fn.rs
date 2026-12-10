@@ -132,6 +132,26 @@ impl FnCall for IfFnCall {
                 got: combined,
             });
         }
+        // Propagate the resolved branch type back into the branches so variables constrained by
+        // their sibling branch (e.g. `s0` in `(IF flag s0 "abc")`) receive the narrowed type.
+        // Numerical results widen to `NUMERICAL` because any numeric column can promote to `f64`,
+        // and a coercible string-function branch can bridge with a numeric sibling when
+        // `target.f64` (including across nested `IF`s).
+        let has_coercible_str = target.f64
+            && ((left == InferredTypeSet::STRING
+                && super::comparison::is_function_result(&args[1]))
+                || (right == InferredTypeSet::STRING
+                    && super::comparison::is_function_result(&args[2])));
+        let narrowed_target =
+            if !result.intersect(InferredTypeSet::NUMERICAL).is_none() || has_coercible_str {
+                result.union(InferredTypeSet::NUMERICAL)
+            } else {
+                result
+            };
+        if narrowed_target != target {
+            crate::ast::infer_types_aux(&args[1], narrowed_target, inferred)?;
+            crate::ast::infer_types_aux(&args[2], narrowed_target, inferred)?;
+        }
         Ok(result)
     }
 
@@ -327,22 +347,33 @@ mod tests {
         check(result_type, unsafe { compiled.call(&args) });
     }
 
-    // Found by the property tests: a column of an unexpected type on a segment makes the
-    // sub-expressions that cannot be typed absent, instead of failing the compilation.
+    // Found by the property tests: a column whose segment type violates the expression's static
+    // type constraints is dropped (treated as missing on this segment) so enclosing `IF`s keep
+    // their static return type instead of failing compilation or hijacking to the mismatched type.
     #[test]
     fn test_nested_if_with_unexpected_column_types_is_absent() {
-        // `s0` is a bool column: the inner IF mixes a string and a bool.
+        // `s0` is statically Str (paired with `"-3.5"`), so a Bool column `s0` is absent on this
+        // segment and the expression stays Str (not Bool).
         eval_with_columns(
             r#"(IF false (IF true "-3.5" s0) s0)"#,
             &[("s0", VarType::Bool, VariableValue::some(true))],
             |result_type, value| {
-                assert_eq!(result_type, VarType::Bool);
-                assert_eq!(unsafe { value.as_bool() }, Some(true));
+                assert_eq!(result_type, VarType::Str);
+                assert_eq!(unsafe { value.as_str() }, None);
+            },
+        );
+        eval_with_columns(
+            r#"(IF true (IF true "-3.5" s0) s0)"#,
+            &[("s0", VarType::Bool, VariableValue::some(true))],
+            |result_type, value| {
+                assert_eq!(result_type, VarType::Str);
+                assert_eq!(unsafe { value.as_str() }, Some("-3.5"));
             },
         );
 
-        // `b1` is a u64 column: the inner IF mixes a bool and a u64.
-        for (b0, expected) in [(false, Some(7)), (true, None)] {
+        // `b1` is statically Bool (paired with `true`), so a U64 column `b1` is absent and the
+        // expression stays Bool (not U64).
+        for (b0, expected) in [(false, None), (true, None)] {
             eval_with_columns(
                 "(IF b0 (IF false true b1) b1)",
                 &[
@@ -350,13 +381,14 @@ mod tests {
                     ("b1", VarType::U64, VariableValue::some(7u64)),
                 ],
                 |result_type, value| {
-                    assert_eq!(result_type, VarType::U64);
-                    assert_eq!(unsafe { value.as_u64() }, expected);
+                    assert_eq!(result_type, VarType::Bool);
+                    assert_eq!(unsafe { value.as_bool() }, expected);
                 },
             );
         }
 
-        // The branch is a comparison, which can only be typed as bool.
+        // `b1` is statically Bool (paired with `LT_EQ`), so `b1: U64` is absent and the comparison
+        // branch is typed as Bool (no `debug_assert!` panic in `lt_eq.rs`).
         eval_with_columns(
             "(IF b0 (IF true b1 (LT_EQ 1u64 n2)) b1)",
             &[
@@ -365,12 +397,13 @@ mod tests {
                 ("n2", VarType::F64, VariableValue::some(2.0)),
             ],
             |result_type, value| {
-                assert_eq!(result_type, VarType::U64);
-                assert_eq!(unsafe { value.as_u64() }, Some(3));
+                assert_eq!(result_type, VarType::Bool);
+                assert_eq!(unsafe { value.as_bool() }, None);
             },
         );
 
-        // Under `ABS`: the absent inner IF makes `REGEXP_LIKE` false.
+        // `s1` is statically Str (paired with `"x"`), so `s1: U64` is absent; when `b0` is true
+        // the inner IF is absent and `REGEXP_LIKE` returns false -> outer IF picks `1.5f64`.
         eval_with_columns(
             r#"(ABS (IF (REGEXP_LIKE (IF b0 s1 "x") "a") n2 1.5f64))"#,
             &[
@@ -384,7 +417,15 @@ mod tests {
             },
         );
 
-        // `s0` is an i64 column.
+        // `s0` is statically Str, so `s0: I64` is absent and the fallback `"abc"` / `""` works.
+        eval_with_columns(
+            r#"(IF false s0 "abc")"#,
+            &[("s0", VarType::I64, VariableValue::some(1i64))],
+            |result_type, value| {
+                assert_eq!(result_type, VarType::Str);
+                assert_eq!(unsafe { value.as_str() }, Some("abc"));
+            },
+        );
         eval_with_columns(
             r#"(IF false (IF flag s0 "abc") "")"#,
             &[
@@ -394,6 +435,24 @@ mod tests {
             |result_type, value| {
                 assert_eq!(result_type, VarType::Str);
                 assert_eq!(unsafe { value.as_str() }, Some(""));
+            },
+        );
+
+        // Genuinely polymorphic variables (`x`, `y`, `z` all have static type `ALL`): on a segment
+        // where `x: Str` and `y: I64`, the inner IF has no common type and degrades to absent, so
+        // the outer IF takes `z`'s type (`Bool`).
+        eval_with_columns(
+            "(IF b0 (IF b1 x y) z)",
+            &[
+                ("b0", VarType::Bool, VariableValue::some(false)),
+                ("b1", VarType::Bool, VariableValue::some(true)),
+                ("x", VarType::Str, VariableValue::some("hi")),
+                ("y", VarType::I64, VariableValue::some(1i64)),
+                ("z", VarType::Bool, VariableValue::some(true)),
+            ],
+            |result_type, value| {
+                assert_eq!(result_type, VarType::Bool);
+                assert_eq!(unsafe { value.as_bool() }, Some(true));
             },
         );
     }

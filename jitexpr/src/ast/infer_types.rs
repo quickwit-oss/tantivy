@@ -181,7 +181,17 @@ pub fn infer_types_with_target(
     target_type: InferredTypeSet,
 ) -> Result<HashMap<&str, InferredTypeSet>, TypeError> {
     let mut inferred_type_res = HashMap::default();
-    infer_types_aux(expr, target_type, &mut inferred_type_res)?;
+    // Iterate until a fixed point so constraints discovered in later operands propagate back into
+    // earlier polymorphic sub-expressions (e.g. `(NEQ (IF b s0 s1) (LOWER s0))` narrows `s1` to
+    // `STRING` regardless of operand order). Every pass can only shrink the 5-bit type sets, so
+    // termination is guaranteed.
+    loop {
+        let before = inferred_type_res.clone();
+        infer_types_aux(expr, target_type, &mut inferred_type_res)?;
+        if inferred_type_res == before {
+            break;
+        }
+    }
     Ok(inferred_type_res)
 }
 
