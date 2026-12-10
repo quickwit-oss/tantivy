@@ -37,7 +37,7 @@ const SYMBOL: &str = "jitexpr_regexp_extract";
 const MULTI_SYMBOL: &str = "jitexpr_regexp_extract_multi";
 const CAPTURE_CACHE_SLOTS: usize = 8;
 
-static NEXT_REGEX_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_REGEX_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Compiled regex paired with a process-unique monotonic id so thread-local `CaptureLocations`
 /// scratch entries cannot collide after a `Regex` is dropped and its address is reused.
