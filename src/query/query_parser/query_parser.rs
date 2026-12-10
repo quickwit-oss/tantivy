@@ -241,6 +241,27 @@ fn make_non_negative(ast: &mut LogicalAst) {
     }
 }
 
+/// Makes every nested all-negative clause match "everything except ...".
+///
+/// A `BooleanQuery` made only of `MustNot` clauses matches nothing. The top-level clause is
+/// reported as an error instead (see `AllButQueryForbidden`), but a nested one, such as the
+/// `(-b)` in `a AND NOT b` (parsed as `+a +(-b)`), would silently drop all results.
+fn make_nested_non_negative(ast: &mut LogicalAst) {
+    match ast {
+        LogicalAst::Leaf(_) => (),
+        LogicalAst::Boost(child_ast, _) => make_nested_non_negative(child_ast),
+        LogicalAst::Clause(children) => {
+            for (_, child) in children.iter_mut() {
+                make_nested_non_negative(child);
+                let is_empty_clause = matches!(child, LogicalAst::Clause(sub) if sub.is_empty());
+                if !is_empty_clause && all_negative(child) {
+                    make_non_negative(child);
+                }
+            }
+        }
+    }
+}
+
 /// Similar to the try/? macro, but returns a tuple of (None, Vec<Error>) instead of Err(Error)
 macro_rules! try_tuple {
     ($expr:expr) => {{
@@ -423,6 +444,7 @@ impl QueryParser {
                 return (ast, err);
             }
         }
+        make_nested_non_negative(&mut ast);
         if all_negative(&ast) {
             err.push(QueryParserError::AllButQueryForbidden);
             make_non_negative(&mut ast);
@@ -1861,7 +1883,7 @@ mod test {
 
         test_parse_query_to_logical_ast_helper(
             "title:b -(-title:a -title:c)",
-            r#"(+Term(field=0, type=Str, "b") -(-Term(field=0, type=Str, "a") -Term(field=0, type=Str, "c")))"#,
+            r#"(+Term(field=0, type=Str, "b") -(-Term(field=0, type=Str, "a") -Term(field=0, type=Str, "c") *))"#,
             true,
         );
     }
@@ -2087,6 +2109,34 @@ mod test {
         let phrase_slop = query_parser.parse_query("json.attr:\"big bad\"~1")?;
         assert_eq!(searcher.search(&*phrase_slop, &Count)?, 4);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_nested_all_negative_clause_matches_documents() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let body = schema_builder.add_text_field("body", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer = index.writer_for_tests()?;
+        index_writer.add_document(doc!(body => "a b"))?; // 0
+        index_writer.add_document(doc!(body => "a"))?; // 1
+        index_writer.add_document(doc!(body => "b"))?; // 2
+        index_writer.add_document(doc!(body => "c"))?; // 3
+        index_writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let query_parser = QueryParser::for_index(&index, vec![body]);
+        let count = |q: &str| -> crate::Result<usize> {
+            let query = query_parser.parse_query(q)?;
+            Ok(searcher.search(&*query, &Count)?)
+        };
+        // `a AND NOT b` parses as `+a +(-b)`; it must equal `a -b`.
+        assert_eq!(count("a AND NOT b")?, 1);
+        assert_eq!(count("a AND NOT b")?, count("a -b")?);
+        assert_eq!(count("a AND (NOT b)")?, 1);
+        // `a OR NOT b` is `a` or any document without `b`.
+        assert_eq!(count("a OR NOT b")?, 3);
+        // Double negation.
+        assert_eq!(count("a AND NOT (NOT b)")?, 1);
         Ok(())
     }
 
