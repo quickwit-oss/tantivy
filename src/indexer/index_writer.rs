@@ -1295,6 +1295,35 @@ mod tests {
     }
 
     #[test]
+    fn test_delete_all_documents_preserves_later_adds() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let text = schema_builder.add_text_field("text", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000)?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        writer.commit()?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
+
+        writer.delete_term(Term::from_field_text(text, "a"));
+        writer.delete_all_documents()?;
+        writer.add_document(doc!(text => "a"))?;
+        writer.add_document(doc!(text => "b"))?;
+        writer.commit()?;
+        reader.reload()?;
+
+        let searcher = reader.searcher();
+        for term in ["a", "b"] {
+            let query = TermQuery::new(Term::from_field_text(text, term), IndexRecordOption::Basic);
+            assert_eq!(searcher.search(&query, &Count)?, 1);
+        }
+        assert_eq!(searcher.num_docs(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn test_delete_all_documents_rollback_correct_stamp() {
         let mut schema_builder = schema::Schema::builder();
         let text_field = schema_builder.add_text_field("text", TEXT);
