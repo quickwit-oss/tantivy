@@ -654,4 +654,33 @@ mod tests {
             1
         );
     }
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_predicate_on_plain_text_field() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::TextOptions;
+
+        let count_matches = |codec: StrColumnCodec| -> usize {
+            let mut schema_builder = Schema::builder();
+            let label = schema_builder
+                .add_text_field("label", TextOptions::default().set_fast_codec(codec));
+            let index = Index::create_in_ram(schema_builder.build());
+            let mut writer = index.writer_for_tests().unwrap();
+            for value in ["one", "two", "three", "ten"] {
+                writer.add_document(doc!(label => value)).unwrap();
+            }
+            writer.add_document(doc!()).unwrap();
+            writer.commit().unwrap();
+            let searcher = index.reader().unwrap().searcher();
+            searcher
+                .search(
+                    &query(r#"(EQ (REGEXP_EXTRACT label "^(t).*" 1u64) "t")"#),
+                    &Count,
+                )
+                .unwrap()
+        };
+        assert_eq!(count_matches(StrColumnCodec::Plain), 3);
+        assert_eq!(count_matches(StrColumnCodec::Dictionary), 3);
+    }
 }

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use columnar::column_values::CompactSpaceU64Accessor;
 use columnar::{
-    Column, ColumnType, Dictionary, MonotonicallyMappableToU128, MonotonicallyMappableToU64,
-    NumericalValue, StrColumn,
+    Column, ColumnType, Dictionary, DictionaryEncodedStrColumn, MonotonicallyMappableToU128,
+    MonotonicallyMappableToU64, NumericalValue,
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -146,7 +146,7 @@ pub struct MultiTermsFieldAccessor {
     /// Physical type of `column`.
     pub column_type: ColumnType,
     /// String dictionary corresponding to `column`, present only for `ColumnType::Str`.
-    pub str_dict_column: Option<StrColumn>,
+    pub str_dict_column: Option<DictionaryEncodedStrColumn>,
     /// Field name.
     pub field: String,
 }
@@ -1183,7 +1183,7 @@ fn resolve_missing_key(
 fn resolve_column_value(
     val: u64,
     col_type: &ColumnType,
-    str_dict_column: &Option<StrColumn>,
+    str_dict_column: &Option<DictionaryEncodedStrColumn>,
     col: &Column<u64>,
 ) -> crate::Result<IntermediateKey> {
     match col_type {

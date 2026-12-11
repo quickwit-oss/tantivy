@@ -6,8 +6,8 @@ use std::net::Ipv6Addr;
 use std::ops::{Bound, RangeInclusive};
 
 use columnar::{
-    BytesColumn, Cardinality, Column, ColumnType, MonotonicallyMappableToU128,
-    MonotonicallyMappableToU64, NumericalType, StrColumn,
+    Cardinality, Column, ColumnType, DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn,
+    MonotonicallyMappableToU128, MonotonicallyMappableToU64, NumericalType,
 };
 use common::bounds::{BoundsRange, TransformBound};
 
@@ -92,8 +92,8 @@ impl Weight for FastFieldRangeWeight {
 
             match typ {
                 Type::Str => {
-                    let Some(str_dict_column): Option<StrColumn> =
-                        reader.fast_fields().str(&field_name)?
+                    let Some(str_dict_column): Option<DictionaryEncodedStrColumn> =
+                        reader.fast_fields().dictionary_encoded_str(&field_name)?
                     else {
                         return Ok(Box::new(EmptyScorer));
                     };
@@ -160,7 +160,8 @@ impl Weight for FastFieldRangeWeight {
             let docset = RangeDocSet::new(value_range, ip_addr_column);
             Ok(Box::new(ConstScorer::new(docset, boost)))
         } else if field_type.is_str() {
-            let Some(str_dict_column): Option<StrColumn> = reader.fast_fields().str(&field_name)?
+            let Some(str_dict_column): Option<DictionaryEncodedStrColumn> =
+                reader.fast_fields().dictionary_encoded_str(&field_name)?
             else {
                 return Ok(Box::new(EmptyScorer));
             };
@@ -178,8 +179,8 @@ impl Weight for FastFieldRangeWeight {
             };
             search_on_u64_ff(column, boost, BoundsRange::new(lower_bound, upper_bound))
         } else if field_type.is_bytes() {
-            let Some(bytes_column): Option<BytesColumn> =
-                reader.fast_fields().bytes(&field_name)?
+            let Some(bytes_column): Option<DictionaryEncodedBytesColumn> =
+                reader.fast_fields().dictionary_encoded_bytes(&field_name)?
             else {
                 return Ok(Box::new(EmptyScorer));
             };

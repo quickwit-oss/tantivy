@@ -1,7 +1,9 @@
 use std::net::Ipv6Addr;
 
 use columnar::column_values::{CompactHit, CompactSpaceU64Accessor};
-use columnar::{Column, ColumnType, MonotonicallyMappableToU64, StrColumn, TermOrdHit};
+use columnar::{
+    Column, ColumnType, DictionaryEncodedStrColumn, MonotonicallyMappableToU64, TermOrdHit,
+};
 
 use crate::aggregation::accessor_helpers::get_numeric_or_date_column_types;
 use crate::aggregation::bucket::composite::numeric_types::num_proj;
@@ -44,7 +46,7 @@ pub struct CompositeAccessor {
     /// Term dictionary if the column type is Str
     ///
     /// Only used by term sources
-    pub str_dict_column: Option<StrColumn>,
+    pub str_dict_column: Option<DictionaryEncodedStrColumn>,
     /// Parsed date interval for date histogram sources
     pub date_histogram_interval: PrecomputedDateInterval,
 }
@@ -142,7 +144,9 @@ impl CompositeSourceAccessors {
                         Ok(CompositeAccessor {
                             column,
                             column_type,
-                            str_dict_column: reader.fast_fields().str(&source.field)?,
+                            str_dict_column: reader
+                                .fast_fields()
+                                .dictionary_encoded_str(&source.field)?,
                             date_histogram_interval: PrecomputedDateInterval::NotApplicable,
                         })
                     })
@@ -446,7 +450,7 @@ impl PrecomputedAfterKey {
     }
 
     fn precompute_term_ord(
-        str_dict_column: &Option<StrColumn>,
+        str_dict_column: &Option<DictionaryEncodedStrColumn>,
         key: &str,
         field: &str,
     ) -> crate::Result<Self> {

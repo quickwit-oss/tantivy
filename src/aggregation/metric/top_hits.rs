@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
 
-use columnar::{Column, ColumnType, ColumnarReader, DynamicColumn};
+use columnar::{BytesColumn, Column, ColumnType, ColumnarReader, DynamicColumn, StrColumn};
 use common::json_path_writer::JSON_PATH_SEGMENT_SEP_STR;
 use common::DateTime;
 use regex::Regex;
@@ -291,7 +291,7 @@ impl TopHitsAggregationReq {
                             .values_for_doc(doc_id)
                             .map(FastFieldValue::F64)
                             .collect::<Vec<_>>(),
-                        DynamicColumn::Bytes(accessor) => accessor
+                        DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(accessor)) => accessor
                             .term_ords(doc_id)
                             .map(|term_ord| {
                                 let mut buffer = vec![];
@@ -304,7 +304,7 @@ impl TopHitsAggregationReq {
                                 FastFieldValue::Bytes(buffer)
                             })
                             .collect::<Vec<_>>(),
-                        DynamicColumn::Str(accessor) => accessor
+                        DynamicColumn::Str(StrColumn::DictionaryEncoded(accessor)) => accessor
                             .term_ords(doc_id)
                             .map(|term_ord| {
                                 let mut buffer = vec![];
@@ -330,7 +330,7 @@ impl TopHitsAggregationReq {
                             .map(FastFieldValue::Date)
                             .collect::<Vec<_>>(),
                         #[cfg(feature = "plain_codec")]
-                        DynamicColumn::PlainBytes(accessor) => {
+                        DynamicColumn::Bytes(BytesColumn::Plain(accessor)) => {
                             let mut values = Vec::new();
                             accessor
                                 .reader()
@@ -341,7 +341,7 @@ impl TopHitsAggregationReq {
                             values
                         }
                         #[cfg(feature = "plain_codec")]
-                        DynamicColumn::PlainStr(accessor) => {
+                        DynamicColumn::Str(StrColumn::Plain(accessor)) => {
                             let mut values = Vec::new();
                             let mut reader = accessor.reader();
                             for value_idx in accessor.column_index().value_row_ids(doc_id) {

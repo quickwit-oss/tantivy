@@ -29,8 +29,8 @@ pub fn validate_columnar_reader(reader: &ColumnarReader) {
             | columnar::DynamicColumn::F64(_)
             | columnar::DynamicColumn::IpAddr(_)
             | columnar::DynamicColumn::DateTime(_)
-            | columnar::DynamicColumn::Bytes(_) => {}
-            columnar::DynamicColumn::Str(str_column) => {
+            | columnar::DynamicColumn::Bytes(columnar::BytesColumn::DictionaryEncoded(_)) => {}
+            columnar::DynamicColumn::Str(columnar::StrColumn::DictionaryEncoded(str_column)) => {
                 let num_vals = str_column.ords().values.num_vals();
                 let num_terms_dict = str_column.num_terms() as u64;
                 let max_ord = str_column.ords().values.iter().max().unwrap_or_default();
@@ -39,12 +39,12 @@ pub fn validate_columnar_reader(reader: &ColumnarReader) {
                     assert!(ord < num_terms_dict);
                 }
             }
-            columnar::DynamicColumn::PlainBytes(plain_column) => {
+            columnar::DynamicColumn::Bytes(columnar::BytesColumn::Plain(plain_column)) => {
                 let num_vals = plain_column.num_values();
                 let num_blocks = plain_column.num_blocks();
                 println!("{col_name:35}  num_vals {num_vals:10} \t plain, num_blocks {num_blocks:8}");
             }
-            columnar::DynamicColumn::PlainStr(plain_column) => {
+            columnar::DynamicColumn::Str(columnar::StrColumn::Plain(plain_column)) => {
                 let num_vals = plain_column.num_values();
                 let num_blocks = plain_column.num_blocks();
                 println!("{col_name:35}  num_vals {num_vals:10} \t plain, num_blocks {num_blocks:8}");

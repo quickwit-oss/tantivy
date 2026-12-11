@@ -290,7 +290,8 @@ fn column_type_for_result_type(result_type: VarType) -> Option<ColumnType> {
 /// with a type the aggregation does not accept, the aggregation would use the fast field with the
 /// same name instead.
 ///
-/// A `Str` source is an empty `StrColumn`, so that it has an (empty) term dictionary.
+/// A `Str` source is an empty `DictionaryEncodedStrColumn`, so that it has an (empty) term
+/// dictionary.
 fn empty_source(
     reader: &SegmentReader,
     mut column_type: ColumnType,
@@ -915,5 +916,84 @@ mod tests {
             );
         }
         assert_eq!(expected["tripled_stats"]["count"], 398);
+    }
+
+    /// Creates an index with a `url` text field using `codec`, over two segments.
+    ///
+    /// The second segment has more docs than a collect block, and some docs have no `url` or
+    /// several values.
+    #[cfg(feature = "plain_codec")]
+    fn create_url_index(codec: columnar::StrColumnCodec) -> Index {
+        use crate::schema::TextOptions;
+
+        let mut schema_builder = Schema::builder();
+        let url =
+            schema_builder.add_text_field("url", TextOptions::default().set_fast_codec(codec));
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer.add_document(doc!(url => "https://a.com/x")).unwrap();
+        writer
+            .add_document(doc!(url => "https://b.org/y", url => "https://c.net/z"))
+            .unwrap();
+        writer.add_document(doc!()).unwrap();
+        writer.add_document(doc!(url => "not a url")).unwrap();
+        writer.commit().unwrap();
+        for i in 0..(3 * crate::COLLECT_BLOCK_BUFFER_LEN) {
+            if i % 7 == 0 {
+                writer.add_document(doc!()).unwrap();
+                continue;
+            }
+            let host = format!("host{}.com", i % 5);
+            writer
+                .add_document(doc!(url => format!("https://{host}/{i}")))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        index
+    }
+
+    #[cfg(feature = "plain_codec")]
+    const HOST_EXPRESSION: &str = r#"(REGEXP_EXTRACT url "https://([^/]+)" 1u64)"#;
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_terms_over_regexp_extract_of_plain_field() {
+        use columnar::StrColumnCodec;
+
+        let aggs = json!({"hosts": {"terms": {"field": "#host", "size": 100}}});
+        let plain_index = create_url_index(StrColumnCodec::Plain);
+        let plain_result = run_agg(&plain_index, &[("#host", HOST_EXPRESSION)], aggs.clone());
+        let dictionary_index = create_url_index(StrColumnCodec::Dictionary);
+        let dictionary_result = run_agg(&dictionary_index, &[("#host", HOST_EXPRESSION)], aggs);
+        let plain_buckets = sorted_bucket_counts(&plain_result, "hosts");
+        assert_eq!(
+            plain_buckets,
+            sorted_bucket_counts(&dictionary_result, "hosts")
+        );
+        // Multivalued docs use their first value: `c.net` is never a bucket.
+        assert!(plain_buckets.contains(&("\"a.com\"".to_string(), 1)));
+        assert!(plain_buckets.contains(&("\"b.org\"".to_string(), 1)));
+        assert!(!plain_buckets.iter().any(|(key, _)| key == "\"c.net\""));
+        let num_host_docs: u64 = plain_buckets
+            .iter()
+            .filter(|(key, _)| key.starts_with("\"host"))
+            .map(|(_, doc_count)| *doc_count)
+            .sum();
+        let expected_num_host_docs = (0..(3 * crate::COLLECT_BLOCK_BUFFER_LEN))
+            .filter(|i| i % 7 != 0)
+            .count() as u64;
+        assert_eq!(num_host_docs, expected_num_host_docs);
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_cardinality_over_regexp_extract_of_plain_field() {
+        use columnar::StrColumnCodec;
+
+        let aggs = json!({"num_hosts": {"cardinality": {"field": "#host"}}});
+        let plain_index = create_url_index(StrColumnCodec::Plain);
+        let plain_result = run_agg(&plain_index, &[("#host", HOST_EXPRESSION)], aggs);
+        // a.com, b.org and host0.com to host4.com.
+        assert_eq!(plain_result["num_hosts"]["value"], 7.0);
     }
 }
