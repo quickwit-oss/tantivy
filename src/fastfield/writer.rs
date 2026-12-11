@@ -446,7 +446,9 @@ mod tests {
     #[cfg(feature = "plain_codec")]
     #[test]
     fn test_plain_codec_text_and_bytes_fast_fields() {
-        use columnar::{ColumnType, DynamicColumn, PlainBytesColumn, StrColumnCodec};
+        use columnar::{
+            BytesColumn, ColumnType, DynamicColumn, PlainBytesColumn, StrColumn, StrColumnCodec,
+        };
 
         use crate::schema::{BytesOptions, TextOptions};
         use crate::{Index, IndexWriter};
@@ -498,7 +500,7 @@ mod tests {
             .unwrap()
             .open()
             .unwrap();
-        let DynamicColumn::PlainStr(plain_str_column) = text_column else {
+        let DynamicColumn::Str(StrColumn::Plain(plain_str_column)) = text_column else {
             panic!("expected a plain str column");
         };
         assert_eq!(
@@ -516,7 +518,7 @@ mod tests {
             .unwrap()
             .open()
             .unwrap();
-        let DynamicColumn::PlainBytes(plain_bytes_column) = bytes_column else {
+        let DynamicColumn::Bytes(BytesColumn::Plain(plain_bytes_column)) = bytes_column else {
             panic!("expected a plain bytes column");
         };
         assert_eq!(

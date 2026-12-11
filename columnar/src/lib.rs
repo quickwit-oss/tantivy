@@ -35,7 +35,9 @@ mod term_cache;
 pub(crate) mod utils;
 mod value;
 
-pub use column::{Column, DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn};
+pub use column::{
+    BytesColumn, Column, DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn, StrColumn,
+};
 #[cfg(feature = "plain_codec")]
 #[doc(hidden)]
 pub use column::{PlainBlock, encode_plain_block};

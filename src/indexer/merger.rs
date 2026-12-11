@@ -1296,7 +1296,9 @@ mod tests {
     fn test_merge_plain_fast_fields() {
         use std::collections::BTreeMap;
 
-        use columnar::{ColumnType, DynamicColumn, PlainBytesColumn, StrColumnCodec};
+        use columnar::{
+            BytesColumn, ColumnType, DynamicColumn, PlainBytesColumn, StrColumn, StrColumnCodec,
+        };
 
         let mut schema_builder = schema::Schema::builder();
         let plain_text_options =
@@ -1353,8 +1355,8 @@ mod tests {
                 .open()
                 .unwrap();
             let plain_bytes_column: PlainBytesColumn = match dynamic_column {
-                DynamicColumn::PlainStr(plain_str_column) => plain_str_column.into(),
-                DynamicColumn::PlainBytes(plain_bytes_column) => plain_bytes_column,
+                DynamicColumn::Str(StrColumn::Plain(plain_str_column)) => plain_str_column.into(),
+                DynamicColumn::Bytes(BytesColumn::Plain(plain_bytes_column)) => plain_bytes_column,
                 _ => panic!("expected a plain column for `{field_name}`"),
             };
             let mut reader = plain_bytes_column.reader();

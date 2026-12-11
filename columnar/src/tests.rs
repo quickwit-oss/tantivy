@@ -11,8 +11,8 @@ use crate::columnar::{ColumnType, ColumnTypeCategory};
 use crate::dynamic_column::{DynamicColumn, DynamicColumnHandle};
 use crate::value::{Coerce, NumericalValue};
 use crate::{
-    Cardinality, Column, ColumnarReader, ColumnarWriter, DictionaryEncodedBytesColumn, RowAddr,
-    RowId, ShuffleMergeOrder, StackMergeOrder,
+    BytesColumn, Cardinality, Column, ColumnarReader, ColumnarWriter, DictionaryEncodedBytesColumn,
+    RowAddr, RowId, ShuffleMergeOrder, StackMergeOrder, StrColumn,
 };
 
 #[test]
@@ -206,7 +206,8 @@ fn test_dictionary_encoded_str() {
     assert_eq!(columnar_reader.num_columns(), 2);
     let col_handles = columnar_reader.read_columns("my.column").unwrap();
     assert_eq!(col_handles.len(), 1);
-    let DynamicColumn::Str(str_col) = col_handles[0].open().unwrap() else {
+    let DynamicColumn::Str(StrColumn::DictionaryEncoded(str_col)) = col_handles[0].open().unwrap()
+    else {
         panic!();
     };
     let index: Vec<Option<u64>> = (0..5).map(|doc_id| str_col.ords().first(doc_id)).collect();
@@ -240,7 +241,9 @@ fn test_dictionary_encoded_bytes() {
     assert_eq!(columnar_reader.num_columns(), 2);
     let col_handles = columnar_reader.read_columns("my.column").unwrap();
     assert_eq!(col_handles.len(), 1);
-    let DynamicColumn::Bytes(bytes_col) = col_handles[0].open().unwrap() else {
+    let DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(bytes_col)) =
+        col_handles[0].open().unwrap()
+    else {
         panic!();
     };
     let index: Vec<Option<u64>> = (0..5)
@@ -608,10 +611,16 @@ fn assert_dyn_column_eq(
         (DynamicColumn::IpAddr(left_col), DynamicColumn::IpAddr(right_col)) => {
             assert_column_eq(left_col, right_col);
         }
-        (DynamicColumn::Bytes(left_col), DynamicColumn::Bytes(right_col)) => {
+        (
+            DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(left_col)),
+            DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(right_col)),
+        ) => {
             assert_bytes_column_eq(left_col, right_col);
         }
-        (DynamicColumn::Str(left_col), DynamicColumn::Str(right_col)) => {
+        (
+            DynamicColumn::Str(StrColumn::DictionaryEncoded(left_col)),
+            DynamicColumn::Str(StrColumn::DictionaryEncoded(right_col)),
+        ) => {
             assert_bytes_column_eq(left_col, right_col);
         }
         (left, right) => {
@@ -766,12 +775,12 @@ proptest! {
                     assert_column_values(col, expected_col_values),
                 DynamicColumn::DateTime(col) =>
                     assert_column_values(col, expected_col_values),
-                DynamicColumn::Bytes(col) =>
+                DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(col)) =>
                     assert_bytes_column_values(col, expected_col_values, false),
-                DynamicColumn::Str(col) =>
+                DynamicColumn::Str(StrColumn::DictionaryEncoded(col)) =>
                     assert_bytes_column_values(col, expected_col_values, true),
                 #[cfg(feature = "plain_codec")]
-                DynamicColumn::PlainBytes(_) | DynamicColumn::PlainStr(_) =>
+                DynamicColumn::Bytes(BytesColumn::Plain(_)) | DynamicColumn::Str(StrColumn::Plain(_)) =>
                     panic!("this test only builds dictionary encoded columns"),
             }
         }
@@ -816,12 +825,12 @@ proptest! {
                         assert_column_values(col, expected_col_values),
                     DynamicColumn::DateTime(col) =>
                         assert_column_values(col, expected_col_values),
-                    DynamicColumn::Bytes(col) =>
+                    DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(col)) =>
                         assert_bytes_column_values(col, expected_col_values, false),
-                    DynamicColumn::Str(col) =>
+                    DynamicColumn::Str(StrColumn::DictionaryEncoded(col)) =>
                         assert_bytes_column_values(col, expected_col_values, true),
                     #[cfg(feature = "plain_codec")]
-                    DynamicColumn::PlainBytes(_) | DynamicColumn::PlainStr(_) =>
+                    DynamicColumn::Bytes(BytesColumn::Plain(_)) | DynamicColumn::Str(StrColumn::Plain(_)) =>
                         panic!("this test only builds dictionary encoded columns"),
                 }
             }

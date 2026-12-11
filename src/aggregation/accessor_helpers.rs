@@ -4,7 +4,7 @@ use std::io;
 
 use columnar::{
     Column, ColumnType, DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn, DynamicColumn,
-    DynamicColumnHandle,
+    DynamicColumnHandle, StrColumn,
 };
 
 use crate::aggregation::value_source::ValueSource;
@@ -206,7 +206,8 @@ fn open_physical_column_value_source(
 ) -> crate::Result<Option<Box<dyn ValueSource>>> {
     let column_type = column_handle.column_type();
     if column_type == ColumnType::Str {
-        let DynamicColumn::Str(str_column) = column_handle.open()? else {
+        let DynamicColumn::Str(StrColumn::DictionaryEncoded(str_column)) = column_handle.open()?
+        else {
             return Err(crate::TantivyError::InternalError(
                 "the text column could not be opened as a text column".to_string(),
             ));
