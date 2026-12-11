@@ -306,28 +306,76 @@ impl PlainValueReader {
         Ok(())
     }
 
+    /// Reads the value `value_idx` into the reader's internal buffer and returns it as a `&str`.
+    ///
+    /// Returns an `InvalidData` error if the value is not valid UTF-8.
+    fn read_str_value(&mut self, value_idx: RowId) -> io::Result<&str> {
+        let payload = self.read_value(value_idx)?;
+        std::str::from_utf8(payload)
+            .map_err(|_err| invalid_data("plain str value is not valid utf-8"))
+    }
+
+    /// Reads the first value of `doc` into the reader's internal buffer and returns it as a
+    /// `&str`, or `Ok(None)` if `doc` has no value.
+    ///
+    /// Returns an `InvalidData` error if the value is not valid UTF-8.
+    pub fn read_first_str_value_from_doc(&mut self, doc: DocId) -> io::Result<Option<&str>> {
+        let value_range = self.column.inner.column_index.value_row_ids(doc);
+        if value_range.is_empty() {
+            return Ok(None);
+        }
+        self.read_str_value(value_range.start).map(Some)
+    }
+
+    /// Reads the value `value_idx` into the reader's internal buffer and returns it as a `&[u8]`.
+    pub fn read_value(&mut self, value_idx: RowId) -> io::Result<&[u8]> {
+        let mut value_buffer = std::mem::take(&mut self.value_buffer);
+        value_buffer.clear();
+        let append_result = self.append_value(value_idx, &mut value_buffer);
+        self.value_buffer = value_buffer;
+        append_result?;
+        Ok(&self.value_buffer[..])
+    }
+
     /// Appends the value `value_idx` to `output`.
+    /// This function does NOT clear output for you.
     ///
     /// Returns an `InvalidData` error if the value is not valid UTF-8. `output` is then left
     /// unchanged.
     pub fn append_str_value(&mut self, value_idx: RowId, output: &mut String) -> io::Result<()> {
-        let mut value_buffer = std::mem::take(&mut self.value_buffer);
-        value_buffer.clear();
-        let append_result = self.append_value(value_idx, &mut value_buffer);
-        let str_result = append_result.and_then(|_| {
-            let value_str = std::str::from_utf8(&value_buffer)
-                .map_err(|_| invalid_data("plain str value is not valid utf-8"))?;
-            output.push_str(value_str);
-            Ok(())
-        });
-        self.value_buffer = value_buffer;
-        str_result
+        struct TruncateOnDrop<'a> {
+            vec: &'a mut Vec<u8>,
+            orig_len: usize,
+        }
+        impl Drop for TruncateOnDrop<'_> {
+            fn drop(&mut self) {
+                self.vec.truncate(self.orig_len);
+            }
+        }
+
+        let orig_len = output.len();
+        // SAFETY: `guard` truncates back to `orig_len` on any error or panic, and we only
+        // disarm it after verifying `&guard.vec[orig_len..]` is valid UTF-8.
+        let guard = TruncateOnDrop {
+            vec: unsafe { output.as_mut_vec() },
+            orig_len,
+        };
+        self.append_value(value_idx, guard.vec)?;
+        std::str::from_utf8(&guard.vec[orig_len..])
+            .map_err(|_| invalid_data("plain str value is not valid utf-8"))?;
+        std::mem::forget(guard);
+        Ok(())
     }
 
     /// Appends the first value of `doc` to `output`.
+    /// This function does NOT clear output for you.
     ///
     /// Returns false if `doc` has no value.
-    pub fn append_first_value(&mut self, doc: DocId, output: &mut Vec<u8>) -> io::Result<bool> {
+    pub fn append_first_value_from_doc(
+        &mut self,
+        doc: DocId,
+        output: &mut Vec<u8>,
+    ) -> io::Result<bool> {
         let value_range = self.column.inner.column_index.value_row_ids(doc);
         if value_range.is_empty() {
             return Ok(false);
@@ -437,7 +485,7 @@ mod tests {
         let mut value = Vec::new();
         for doc in 0..7u32 {
             value.clear();
-            let has_value = reader.append_first_value(doc, &mut value).unwrap();
+            let has_value = reader.append_first_value_from_doc(doc, &mut value).unwrap();
             match docs_with_value
                 .iter()
                 .position(|&doc_with_value| doc_with_value == doc)
@@ -470,7 +518,12 @@ mod tests {
         assert_eq!(column.num_values(), 0);
         assert_eq!(column.num_blocks(), 0);
         let mut value = Vec::new();
-        assert!(!column.reader().append_first_value(1, &mut value).unwrap());
+        assert!(
+            !column
+                .reader()
+                .append_first_value_from_doc(1, &mut value)
+                .unwrap()
+        );
     }
 
     #[test]

@@ -705,4 +705,95 @@ mod tests {
             2
         );
     }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_predicate_on_plain_text_field() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::TextOptions;
+
+        let count_matches = |codec: StrColumnCodec| -> usize {
+            let mut schema_builder = Schema::builder();
+            let label = schema_builder
+                .add_text_field("label", TextOptions::default().set_fast_codec(codec));
+            let index = Index::create_in_ram(schema_builder.build());
+            let mut writer = index.writer_for_tests().unwrap();
+            for value in ["one", "two", "three", "ten"] {
+                writer.add_document(doc!(label => value)).unwrap();
+            }
+            writer.add_document(doc!()).unwrap();
+            writer.commit().unwrap();
+            let searcher = index.reader().unwrap().searcher();
+            searcher
+                .search(
+                    &query(r#"(EQ (REGEXP_EXTRACT label "^(t).*" 1u64) "t")"#),
+                    &Count,
+                )
+                .unwrap()
+        };
+        assert_eq!(count_matches(StrColumnCodec::Plain), 3);
+        assert_eq!(count_matches(StrColumnCodec::Dictionary), 3);
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_predicate_on_multiple_plain_text_fields_and_empty_string() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::TextOptions;
+
+        let mut schema_builder = Schema::builder();
+        let left = schema_builder.add_text_field(
+            "left",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let right = schema_builder.add_text_field(
+            "right",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dict_field = schema_builder.add_text_field(
+            "dict_field",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Dictionary),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer
+            .add_document(doc!(left => "hello", right => "hello", dict_field => "hello"))
+            .unwrap();
+        writer
+            .add_document(doc!(left => "hello", right => "world", dict_field => "hello"))
+            .unwrap();
+        writer
+            .add_document(doc!(left => "", right => "", dict_field => ""))
+            .unwrap();
+        writer.add_document(doc!(left => "")).unwrap();
+        writer.add_document(doc!(right => "only_right")).unwrap();
+        writer.add_document(doc!()).unwrap();
+        writer.commit().unwrap();
+
+        let searcher = index.reader().unwrap().searcher();
+        assert_eq!(
+            searcher
+                .search(&query(r#"(EQ left right)"#), &Count)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            searcher
+                .search(&query(r#"(EQ left dict_field)"#), &Count)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            searcher.search(&query(r#"(EQ left "")"#), &Count).unwrap(),
+            2
+        );
+        assert_eq!(
+            searcher
+                .search(&query(r#"(IS_NULL left)"#), &Count)
+                .unwrap(),
+            2
+        );
+    }
 }
