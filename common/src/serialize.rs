@@ -72,6 +72,36 @@ impl FixedSize for () {
     const SIZE_IN_BYTES: usize = 0;
 }
 
+/// Upper bound on the memory reserved up front from a length read from the
+/// stream. The length can come from corrupted data, so it must not be trusted
+/// to size an allocation. The buffer still grows as items are actually read.
+const MAX_PREALLOCATED_ITEMS: u64 = 1 << 16;
+
+fn bounded_capacity(num_items: u64) -> usize {
+    num_items.min(MAX_PREALLOCATED_ITEMS) as usize
+}
+
+/// Reads exactly `num_bytes` bytes as an utf-8 string.
+///
+/// Fails with `UnexpectedEof` if the reader holds fewer bytes, and with
+/// `InvalidData` if the bytes are not valid utf-8.
+fn read_string_with_length<R: Read>(reader: &mut R, num_bytes: u64) -> io::Result<String> {
+    let mut buffer = Vec::with_capacity(bounded_capacity(num_bytes));
+    let num_read = reader.take(num_bytes).read_to_end(&mut buffer)?;
+    if (num_read as u64) < num_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Reached end of buffer while reading a string",
+        ));
+    }
+    String::from_utf8(buffer).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
+}
+
 impl<T: BinarySerializable> BinarySerializable for Vec<T> {
     fn serialize<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
         BinarySerializable::serialize(&VInt(self.len() as u64), writer)?;
@@ -82,7 +112,7 @@ impl<T: BinarySerializable> BinarySerializable for Vec<T> {
     }
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<Vec<T>> {
         let num_items = <VInt as BinarySerializable>::deserialize(reader)?.val();
-        let mut items: Vec<T> = Vec::with_capacity(num_items as usize);
+        let mut items: Vec<T> = Vec::with_capacity(bounded_capacity(num_items));
         for _ in 0..num_items {
             let item = T::deserialize(reader)?;
             items.push(item);
@@ -241,11 +271,8 @@ impl BinarySerializable for String {
     }
 
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<String> {
-        let string_length = <VInt as BinarySerializable>::deserialize(reader)?.val() as usize;
-        let mut result = String::with_capacity(string_length);
-        reader
-            .take(string_length as u64)
-            .read_to_string(&mut result)?;
+        let string_length = <VInt as BinarySerializable>::deserialize(reader)?.val();
+        let result = read_string_with_length(reader, string_length)?;
         Ok(result)
     }
 }
@@ -258,11 +285,8 @@ impl<'a> BinarySerializable for Cow<'a, str> {
     }
 
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<Cow<'a, str>> {
-        let string_length = <VInt as BinarySerializable>::deserialize(reader)?.val() as usize;
-        let mut result = String::with_capacity(string_length);
-        reader
-            .take(string_length as u64)
-            .read_to_string(&mut result)?;
+        let string_length = <VInt as BinarySerializable>::deserialize(reader)?.val();
+        let result = read_string_with_length(reader, string_length)?;
         Ok(Cow::Owned(result))
     }
 }
@@ -278,7 +302,7 @@ impl<'a> BinarySerializable for Cow<'a, [u8]> {
 
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<Cow<'a, [u8]>> {
         let num_items = <VInt as BinarySerializable>::deserialize(reader)?.val();
-        let mut items: Vec<u8> = Vec::with_capacity(num_items as usize);
+        let mut items: Vec<u8> = Vec::with_capacity(bounded_capacity(num_items));
         for _ in 0..num_items {
             let item = <u8 as BinarySerializable>::deserialize(reader)?;
             items.push(item);
@@ -366,5 +390,34 @@ pub mod test {
         assert_eq!(serialize_test(VInt(16_383u64)), 2);
         assert_eq!(serialize_test(VInt(16_384u64)), 3);
         assert_eq!(serialize_test(VInt(u64::MAX)), 10);
+    }
+
+    #[test]
+    fn test_deserialize_huge_length_does_not_allocate() {
+        let mut buffer = Vec::new();
+        VInt(u64::MAX >> 1).serialize(&mut buffer).unwrap();
+        assert!(Vec::<u32>::deserialize(&mut &buffer[..]).is_err());
+        assert!(<Cow<'_, [u8]>>::deserialize(&mut &buffer[..]).is_err());
+        assert!(String::deserialize(&mut &buffer[..]).is_err());
+        assert!(<Cow<'_, str>>::deserialize(&mut &buffer[..]).is_err());
+    }
+
+    #[test]
+    fn test_deserialize_truncated_string_is_an_error() {
+        let mut buffer = Vec::new();
+        VInt(10).serialize(&mut buffer).unwrap();
+        buffer.extend_from_slice(b"abc");
+        let err = String::deserialize(&mut &buffer[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(<Cow<'_, str>>::deserialize(&mut &buffer[..]).is_err());
+    }
+
+    #[test]
+    fn test_deserialize_invalid_utf8_is_invalid_data() {
+        let mut buffer = Vec::new();
+        VInt(2).serialize(&mut buffer).unwrap();
+        buffer.extend_from_slice(&[0xff, 0xfe]);
+        let err = String::deserialize(&mut &buffer[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
