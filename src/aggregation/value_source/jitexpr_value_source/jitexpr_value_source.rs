@@ -6,7 +6,7 @@ use jitexpr::compile::CompiledFnCtx;
 use jitexpr::types::{VarType, VariableValue};
 
 use super::dynamic_term_dictionary::DynamicTermDictionary;
-use super::input_column::InputColumn;
+use super::input_column::{DictionaryEncodedValues, InputColumn};
 use crate::aggregation::f64_from_fastfield_u64;
 use crate::aggregation::value_source::{coerce_to_f64, ValueSource, ValueSourceDictionary};
 use crate::DocId;
@@ -151,13 +151,26 @@ unsafe fn eval_single_value(
     unsafe { encode_result(result, result_type, term_dictionary) }
 }
 
+/// Returns the single dictionary-encoded text input of a `PerTermOrd` evaluation.
+///
+/// Panics if `inputs` is not a single dictionary-encoded text input: `select_evaluation` only
+/// selects `PerTermOrd` for those.
+fn expect_dictionary_encoded(inputs: &mut [InputColumn]) -> &mut DictionaryEncodedValues {
+    match inputs {
+        [input] => input
+            .as_dictionary_encoded_mut()
+            .expect("`PerTermOrd` requires a dictionary-encoded text input"),
+        _ => panic!("`PerTermOrd` requires a single input"),
+    }
+}
+
 fn select_evaluation(inputs: &[InputColumn], max_num_terms: usize) -> Evaluation {
     match inputs {
-        [input] => match input.num_terms() {
-            Some(num_terms) if num_terms <= max_num_terms => {
-                Evaluation::PerTermOrd(TermOrdResults::new(num_terms))
+        [input] => match input.as_dictionary_encoded() {
+            Some(values) if values.num_terms() <= max_num_terms => {
+                Evaluation::PerTermOrd(TermOrdResults::new(values.num_terms()))
             }
-            // Not a text input, or a large dictionary.
+            // Not a dictionary-encoded text input, or a large dictionary.
             _ => Evaluation::PerDoc,
         },
         _ => Evaluation::PerDoc,
@@ -207,7 +220,7 @@ impl JitExprValueSource {
         } = self;
         match evaluation {
             Evaluation::PerTermOrd(results) => {
-                let input = &mut inputs[0];
+                let input = expect_dictionary_encoded(inputs);
                 let term_ord = input.first_value(doc);
                 results.get_or_eval(term_ord, || {
                     let value = input.decode_single_str(term_ord);
@@ -277,7 +290,7 @@ impl ValueSource for JitExprValueSource {
         } = self;
         match evaluation {
             Evaluation::PerTermOrd(results) => {
-                let input = &mut inputs[0];
+                let input = expect_dictionary_encoded(inputs);
                 input.load_block_ords(docs, |ord| results.is_unknown(ord));
                 for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
                     let value_opt = results.get_or_eval(term_ord, || {

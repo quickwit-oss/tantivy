@@ -12,79 +12,33 @@ use crate::{DocId, TantivyError, COLLECT_BLOCK_BUFFER_LEN};
 /// A fast-field column bound to an input of the compiled expression.
 pub(super) struct InputColumn {
     var_type: VarType,
-    /// Values in their monotonic `u64` mapping. Term ords for a `Str` input.
+    values: InputValues,
+}
+
+/// The values of an input, depending on how its column stores them.
+enum InputValues {
+    /// A `Bool`, `I64`, `U64` or `F64` input.
+    Numeric(U64MappedValues),
+    /// A `Str` input backed by a dictionary-encoded column.
+    DictionaryEncoded(DictionaryEncodedValues),
+    /// A `Str` input backed by a plain-encoded column. There are no term ords.
+    #[cfg(feature = "plain_codec")]
+    PlainStr(PlainStrValues),
+}
+
+/// A column of values in their monotonic `u64` mapping, with the first values of the last block.
+struct U64MappedValues {
     column: Column<u64>,
     /// `first_values[i]` is the first value of `docs[i]`, for the docs of the last block.
     first_values: Vec<Option<u64>>,
-    /// The terms of `first_values`. Not `TermResolver::None` if and only if `var_type` is `Str`.
-    term_resolver: TermResolver,
 }
 
-impl InputColumn {
-    /// Opens the column of `handle`. The type of the input is given by the column type.
-    pub(super) fn open(handle: &DynamicColumnHandle) -> crate::Result<InputColumn> {
-        let column_type = handle.column_type();
-        let Some(var_type) = var_type_for_column_type(column_type) else {
-            return Err(TantivyError::InternalError(format!(
-                "a column of type {column_type} cannot be bound to an input"
-            )));
-        };
-        if var_type == VarType::Str {
-            let DynamicColumn::Str(StrColumn::DictionaryEncoded(str_column)) = handle.open()?
-            else {
-                return Err(TantivyError::InternalError(
-                    "a text column could not be opened as a text column".to_string(),
-                ));
-            };
-            let (term_dictionary, term_ords) = str_column.into_parts();
-            Ok(InputColumn {
-                var_type,
-                column: term_ords,
-                first_values: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
-                term_resolver: TermResolver::for_dictionary(term_dictionary)?,
-            })
-        } else {
-            let column = handle.open_u64_lenient()?.ok_or_else(|| {
-                TantivyError::InternalError(format!(
-                    "a column of type {column_type} could not be opened as u64"
-                ))
-            })?;
-            Ok(InputColumn {
-                var_type,
-                column,
-                first_values: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
-                term_resolver: TermResolver::None,
-            })
+impl U64MappedValues {
+    fn new(column: Column<u64>) -> U64MappedValues {
+        U64MappedValues {
+            column,
+            first_values: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
         }
-    }
-
-    pub(super) fn var_type(&self) -> VarType {
-        self.var_type
-    }
-
-    /// Loads the first value of each doc of `docs`.
-    ///
-    /// Panics if the dictionary of a text column is corrupted.
-    pub(super) fn load_block(&mut self, docs: &[DocId]) {
-        self.load_first_values(docs);
-        self.term_resolver.load(&self.first_values);
-    }
-
-    /// Dictionary term count for `Str` inputs, or `None` for other types.
-    pub(super) fn num_terms(&self) -> Option<usize> {
-        self.term_resolver.num_terms()
-    }
-
-    /// Returns the first `u64` value (or term ord) of `doc` without decoding terms.
-    #[inline]
-    pub(super) fn first_value(&self, doc: DocId) -> Option<u64> {
-        self.column.first(doc)
-    }
-
-    /// Raw first values loaded by the last `load_block*` call.
-    #[inline]
-    pub(super) fn first_values(&self) -> &[Option<u64>] {
-        &self.first_values
     }
 
     fn load_first_values(&mut self, docs: &[DocId]) {
@@ -93,19 +47,62 @@ impl InputColumn {
         self.first_values.resize(docs.len(), None);
         self.column.first_vals(docs, &mut self.first_values);
     }
+}
 
-    /// Loads `first_values` for `docs` and decodes only the `Str` term ords matching
-    /// `should_decode` in one sorted scan without caching across blocks (invalidates `value()`).
+/// Converts a value from its monotonic `u64` mapping.
+///
+/// Precondition: `var_type` is `Bool`, `I64`, `U64` or `F64`.
+#[inline]
+fn numeric_value(var_type: VarType, value: Option<u64>) -> VariableValue<'static> {
+    let Some(value) = value else {
+        return VariableValue::none();
+    };
+    match var_type {
+        VarType::Bool => VariableValue::from(bool::from_u64(value)),
+        VarType::I64 => VariableValue::from(i64::from_u64(value)),
+        VarType::U64 => VariableValue::from(value),
+        VarType::F64 => VariableValue::from(f64::from_u64(value)),
+        VarType::Str | VarType::None => unreachable!("not a numeric input: {var_type:?}"),
+    }
+}
+
+/// The term ords of a dictionary-encoded text column, and the terms they resolve to.
+pub(super) struct DictionaryEncodedValues {
+    term_ords: U64MappedValues,
+    term_resolver: TermResolver,
+}
+
+impl DictionaryEncodedValues {
+    /// Returns the number of terms of the dictionary.
+    pub(super) fn num_terms(&self) -> usize {
+        self.term_resolver.num_terms()
+    }
+
+    /// Returns the first term ord of `doc` without decoding its term.
+    #[inline]
+    pub(super) fn first_value(&self, doc: DocId) -> Option<u64> {
+        self.term_ords.column.first(doc)
+    }
+
+    /// Raw first term ords loaded by the last `load_block*` call.
+    #[inline]
+    pub(super) fn first_values(&self) -> &[Option<u64>] {
+        &self.term_ords.first_values
+    }
+
+    /// Loads `first_values` for `docs` and decodes only the term ords matching `should_decode`
+    /// in one sorted scan without caching across blocks (invalidates `InputColumn::value()`).
     ///
-    /// Panics if the dictionary of a text column is corrupted.
+    /// Panics if the dictionary is corrupted.
     pub(super) fn load_block_ords(
         &mut self,
         docs: &[DocId],
         mut should_decode: impl FnMut(u64) -> bool,
     ) {
-        self.load_first_values(docs);
+        self.term_ords.load_first_values(docs);
         self.term_resolver.decode_ords(
-            self.first_values
+            self.term_ords
+                .first_values
                 .iter()
                 .flatten()
                 .copied()
@@ -125,9 +122,9 @@ impl InputColumn {
         }
     }
 
-    /// Decodes a single `Str` term ord without caching.
+    /// Decodes a single term ord without caching.
     ///
-    /// Panics if the dictionary of a text column is corrupted.
+    /// Panics if the dictionary is corrupted.
     #[inline]
     pub(super) fn decode_single_str(&mut self, term_ord: Option<u64>) -> VariableValue<'_> {
         match term_ord {
@@ -136,19 +133,208 @@ impl InputColumn {
         }
     }
 
+    /// Panics if the dictionary is corrupted.
+    fn load_block(&mut self, docs: &[DocId]) {
+        self.term_ords.load_first_values(docs);
+        self.term_resolver.load(&self.term_ords.first_values);
+    }
+
+    #[inline]
+    fn value(&self, doc_pos: usize) -> VariableValue<'_> {
+        match self.term_ords.first_values[doc_pos] {
+            Some(term_ord) => VariableValue::from(self.term_resolver.term(doc_pos, term_ord)),
+            None => VariableValue::none(),
+        }
+    }
+
+    /// Panics if the dictionary is corrupted.
+    #[inline]
+    fn value_for_doc(&mut self, doc: DocId) -> VariableValue<'_> {
+        match self.term_ords.column.first(doc) {
+            Some(term_ord) => VariableValue::from(self.term_resolver.term_for_ord(term_ord)),
+            None => VariableValue::none(),
+        }
+    }
+}
+
+/// The first values of a plain-encoded text column, decoded block by block.
+#[cfg(feature = "plain_codec")]
+struct PlainStrValues {
+    column_index: ColumnIndex,
+    /// Keeps the last block of the column it read. Docs come in increasing order, so each block
+    /// of the column is loaded once per pass.
+    reader: columnar::PlainValueReader,
+    /// The first values of the docs of the last block that have a value.
+    block_values: columnar::StrTermCache,
+    /// `value_idxs[i]` is the index in `block_values` of the first value of `docs[i]`, or `None`
+    /// if the doc has no value.
+    value_idxs: Vec<Option<usize>>,
+    /// Scratch buffer for the value of a single doc, see `InputColumn::value_for_doc`.
+    doc_value: String,
+}
+
+#[cfg(feature = "plain_codec")]
+impl PlainStrValues {
+    fn new(plain_str_column: columnar::PlainStrColumn) -> PlainStrValues {
+        PlainStrValues {
+            column_index: plain_str_column.column_index().clone(),
+            reader: plain_str_column.reader(),
+            block_values: columnar::StrTermCache::default(),
+            value_idxs: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
+            doc_value: String::new(),
+        }
+    }
+
+    /// Appends the first value of `doc` to `output`, and returns `false` if `doc` has no value.
+    ///
+    /// Panics if the column cannot be read or holds invalid UTF-8: `load_block` cannot return an
+    /// error.
+    fn append_first_value(
+        column_index: &ColumnIndex,
+        reader: &mut columnar::PlainValueReader,
+        doc: DocId,
+        output: &mut String,
+    ) -> bool {
+        let value_row_ids = column_index.value_row_ids(doc);
+        if value_row_ids.is_empty() {
+            return false;
+        }
+        reader
+            .append_str_value(value_row_ids.start, output)
+            .expect("failed to read a plain-encoded fast-field text value");
+        true
+    }
+
+    fn load_block(&mut self, docs: &[DocId]) {
+        let PlainStrValues {
+            column_index,
+            reader,
+            block_values,
+            value_idxs,
+            doc_value,
+        } = self;
+        block_values.clear();
+        value_idxs.clear();
+        for &doc in docs {
+            doc_value.clear();
+            if !Self::append_first_value(column_index, reader, doc, doc_value) {
+                value_idxs.push(None);
+                continue;
+            }
+            value_idxs.push(Some(block_values.push(doc_value)));
+        }
+    }
+
+    #[inline]
+    fn value(&self, doc_pos: usize) -> Option<&str> {
+        let value_idx = self.value_idxs[doc_pos]?;
+        Some(self.block_values.get(value_idx))
+    }
+
+    fn value_for_doc(&mut self, doc: DocId) -> Option<&str> {
+        self.doc_value.clear();
+        if !Self::append_first_value(
+            &self.column_index,
+            &mut self.reader,
+            doc,
+            &mut self.doc_value,
+        ) {
+            return None;
+        }
+        Some(&self.doc_value)
+    }
+}
+
+impl InputColumn {
+    /// Opens the column of `handle`. The type of the input is given by the column type.
+    pub(super) fn open(handle: &DynamicColumnHandle) -> crate::Result<InputColumn> {
+        let column_type = handle.column_type();
+        let Some(var_type) = var_type_for_column_type(column_type) else {
+            return Err(TantivyError::InternalError(format!(
+                "a column of type {column_type} cannot be bound to an input"
+            )));
+        };
+        if var_type != VarType::Str {
+            let column = handle.open_u64_lenient()?.ok_or_else(|| {
+                TantivyError::InternalError(format!(
+                    "a column of type {column_type} could not be opened as u64"
+                ))
+            })?;
+            return Ok(InputColumn {
+                var_type,
+                values: InputValues::Numeric(U64MappedValues::new(column)),
+            });
+        }
+        let values = match handle.open()? {
+            DynamicColumn::Str(StrColumn::DictionaryEncoded(str_column)) => {
+                let (term_dictionary, term_ords) = str_column.into_parts();
+                InputValues::DictionaryEncoded(DictionaryEncodedValues {
+                    term_ords: U64MappedValues::new(term_ords),
+                    term_resolver: TermResolver::for_dictionary(term_dictionary)?,
+                })
+            }
+            #[cfg(feature = "plain_codec")]
+            DynamicColumn::Str(StrColumn::Plain(plain_str_column)) => {
+                InputValues::PlainStr(PlainStrValues::new(plain_str_column))
+            }
+            // Also reached if columnar has the `plain_codec` feature and tantivy does not.
+            _ => {
+                return Err(TantivyError::InternalError(
+                    "a text column could not be opened as a text column".to_string(),
+                ));
+            }
+        };
+        Ok(InputColumn { var_type, values })
+    }
+
+    pub(super) fn var_type(&self) -> VarType {
+        self.var_type
+    }
+
+    /// Returns the term ords and terms of a dictionary-encoded text input, or `None` for any
+    /// other input.
+    pub(super) fn as_dictionary_encoded(&self) -> Option<&DictionaryEncodedValues> {
+        match &self.values {
+            InputValues::DictionaryEncoded(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    /// Mutable version of `as_dictionary_encoded`.
+    pub(super) fn as_dictionary_encoded_mut(&mut self) -> Option<&mut DictionaryEncodedValues> {
+        match &mut self.values {
+            InputValues::DictionaryEncoded(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    /// Loads the first value of each doc of `docs`.
+    ///
+    /// Precondition: `docs` is sorted in increasing order.
+    ///
+    /// Panics if a text column is corrupted, or if a plain-encoded column cannot be read.
+    pub(super) fn load_block(&mut self, docs: &[DocId]) {
+        match &mut self.values {
+            InputValues::Numeric(values) => values.load_first_values(docs),
+            InputValues::DictionaryEncoded(values) => values.load_block(docs),
+            #[cfg(feature = "plain_codec")]
+            InputValues::PlainStr(values) => values.load_block(docs),
+        }
+    }
+
     /// Returns the value of `docs[doc_pos]`, for the `docs` of the last `load_block` call.
     #[inline]
     pub(super) fn value(&self, doc_pos: usize) -> VariableValue<'_> {
-        let Some(value) = self.first_values[doc_pos] else {
-            return VariableValue::none();
-        };
-        match self.var_type {
-            VarType::Bool => VariableValue::from(bool::from_u64(value)),
-            VarType::I64 => VariableValue::from(i64::from_u64(value)),
-            VarType::U64 => VariableValue::from(value),
-            VarType::F64 => VariableValue::from(f64::from_u64(value)),
-            VarType::Str => VariableValue::from(self.term_resolver.term(doc_pos, value)),
-            VarType::None => VariableValue::none(),
+        match &self.values {
+            InputValues::Numeric(values) => {
+                numeric_value(self.var_type, values.first_values[doc_pos])
+            }
+            InputValues::DictionaryEncoded(values) => values.value(doc_pos),
+            #[cfg(feature = "plain_codec")]
+            InputValues::PlainStr(values) => values
+                .value(doc_pos)
+                .map(VariableValue::from)
+                .unwrap_or_else(VariableValue::none),
         }
     }
 
@@ -157,29 +343,34 @@ impl InputColumn {
     /// Invalidates the last `load_block` call: `value` must not be called before the next
     /// `load_block`.
     ///
-    /// Panics if the dictionary of a text column is corrupted.
+    /// Panics if a text column is corrupted, or if a plain-encoded column cannot be read.
     #[inline]
     pub(super) fn value_for_doc(&mut self, doc: DocId) -> VariableValue<'_> {
-        let Some(value) = self.column.first(doc) else {
-            return VariableValue::none();
-        };
-        match self.var_type {
-            VarType::Bool => VariableValue::from(bool::from_u64(value)),
-            VarType::I64 => VariableValue::from(i64::from_u64(value)),
-            VarType::U64 => VariableValue::from(value),
-            VarType::F64 => VariableValue::from(f64::from_u64(value)),
-            VarType::Str => VariableValue::from(self.term_resolver.term_for_ord(value)),
-            VarType::None => VariableValue::none(),
+        match &mut self.values {
+            InputValues::Numeric(values) => numeric_value(self.var_type, values.column.first(doc)),
+            InputValues::DictionaryEncoded(values) => values.value_for_doc(doc),
+            #[cfg(feature = "plain_codec")]
+            InputValues::PlainStr(values) => values
+                .value_for_doc(doc)
+                .map(VariableValue::from)
+                .unwrap_or_else(VariableValue::none),
         }
     }
 
     /// Returns the index of the column: which docs have a value.
     pub(super) fn column_index(&self) -> &ColumnIndex {
-        &self.column.index
+        match &self.values {
+            InputValues::Numeric(values) => &values.column.index,
+            InputValues::DictionaryEncoded(values) => &values.term_ords.column.index,
+            #[cfg(feature = "plain_codec")]
+            InputValues::PlainStr(values) => &values.column_index,
+        }
     }
 
+    /// Returns true if this is a dictionary-encoded text input whose terms are decoded on demand.
     #[cfg(test)]
     pub(super) fn is_cached_terms(&self) -> bool {
-        self.term_resolver.is_cached()
+        self.as_dictionary_encoded()
+            .is_some_and(|values| values.term_resolver.is_cached())
     }
 }
