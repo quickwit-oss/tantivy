@@ -6,7 +6,7 @@ use tantivy_fst::Regex;
 
 use super::regex_phrase_weight::RegexPhraseWeight;
 use crate::query::bm25::Bm25Weight;
-use crate::query::{EnableScoring, Query, Weight};
+use crate::query::{extract_required_substrings, EnableScoring, Query, Weight};
 use crate::schema::{Field, IndexRecordOption, Term, Type};
 
 /// `RegexPhraseQuery` matches a specific sequence of regex queries.
@@ -222,8 +222,10 @@ impl RegexPhraseQuery {
         let phrase_terms = self
             .phrase_terms
             .iter()
-            .map(|(offset, _)| *offset)
             .zip(self.regexes()?.iter().cloned())
+            .map(|((offset, pattern), regex)| {
+                (*offset, regex, extract_required_substrings(pattern))
+            })
             .collect();
         let weight = RegexPhraseWeight::new(
             self.field,

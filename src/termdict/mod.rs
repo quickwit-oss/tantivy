@@ -47,6 +47,7 @@ use self::termdict::{
 };
 pub use self::termdict::{TermMerger, TermStreamer};
 use crate::postings::TermInfo;
+use crate::schema::SSTableTrigramIndexOptions;
 
 #[derive(Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -157,16 +158,35 @@ impl TermDictionary {
         self.0.search(automaton)
     }
 
+    /// Asynchronously resolves candidate SSTable block IDs from the trigram block index for
+    /// `required_substrings`, returning `None` when no stored trigram applies or the FST already
+    /// narrows to few enough blocks.
+    #[cfg(feature = "quickwit")]
+    pub(crate) async fn trigram_candidate_block_ids_async(
+        &self,
+        automaton: &impl Automaton,
+        required_substrings: &[impl AsRef<[u8]>],
+    ) -> io::Result<Option<Vec<u32>>> {
+        self.0
+            .trigram_candidate_block_ids_async(.., automaton, required_substrings)
+            .await
+    }
+
     /// Returns the byte ranges and first term ordinals of blocks that may contain a matching
     /// term, in dictionary order.
     #[cfg(feature = "quickwit")]
     pub(crate) fn candidate_block_ranges(
         &self,
         automaton: &impl Automaton,
+        candidate_block_ids: Option<&[u32]>,
     ) -> (Vec<std::ops::Range<usize>>, Vec<TermOrdinal>) {
         self.0
             .sstable_index
             .get_block_for_automaton(automaton)
+            .filter(|(block_id, _)| {
+                candidate_block_ids
+                    .is_none_or(|candidates| candidates.binary_search(&(*block_id as u32)).is_ok())
+            })
             .map(|(_, block)| (block.byte_range, block.first_ordinal))
             .unzip()
     }
@@ -228,6 +248,18 @@ impl TermDictionary {
     ) -> FileSlice {
         self.0.file_slice_for_range(key_range, limit)
     }
+
+    /// Returns the stored per-trigram document counts, or `None` when absent.
+    #[cfg(feature = "quickwit")]
+    pub fn trigram_counts(&self) -> io::Result<Option<Vec<u32>>> {
+        self.0.trigram_counts()
+    }
+
+    /// Returns `Ok(None)` when compiled without the SSTable term dictionary.
+    #[cfg(not(feature = "quickwit"))]
+    pub fn trigram_counts(&self) -> io::Result<Option<Vec<u32>>> {
+        Ok(None)
+    }
 }
 
 /// A TermDictionaryBuilder wrapping either an FST or a SSTable dictionary builder.
@@ -237,6 +269,25 @@ impl<W: io::Write> TermDictionaryBuilder<W> {
     /// Creates a new `TermDictionaryBuilder`
     pub fn create(w: W) -> io::Result<Self> {
         InnerTermDictBuilder::create(w).map(TermDictionaryBuilder)
+    }
+
+    /// Enables building the SSTable trigram block index with per-trigram counts.
+    #[cfg(feature = "quickwit")]
+    pub fn enable_trigram_index(
+        &mut self,
+        options: SSTableTrigramIndexOptions,
+        trigram_counts: Vec<u32>,
+    ) {
+        self.0.enable_trigram_index(options.into(), trigram_counts);
+    }
+
+    /// No-op when compiled without the SSTable term dictionary.
+    #[cfg(not(feature = "quickwit"))]
+    pub fn enable_trigram_index(
+        &mut self,
+        _options: SSTableTrigramIndexOptions,
+        _trigram_counts: Vec<u32>,
+    ) {
     }
 
     /// Inserts a `(key, value)` pair in the term dictionary.
