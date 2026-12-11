@@ -1,7 +1,7 @@
 //! The fast-field columns bound to the inputs of a compiled jitexpr expression.
 
 use columnar::{
-    Column, ColumnIndex, DynamicColumn, DynamicColumnHandle, MonotonicallyMappableToU64,
+    Column, ColumnIndex, DynamicColumn, DynamicColumnHandle, MonotonicallyMappableToU64, StrColumn,
 };
 use jitexpr::types::{VarType, VariableValue};
 
@@ -30,7 +30,8 @@ impl InputColumn {
             )));
         };
         if var_type == VarType::Str {
-            let DynamicColumn::Str(str_column) = handle.open()? else {
+            let DynamicColumn::Str(StrColumn::DictionaryEncoded(str_column)) = handle.open()?
+            else {
                 return Err(TantivyError::InternalError(
                     "a text column could not be opened as a text column".to_string(),
                 ));

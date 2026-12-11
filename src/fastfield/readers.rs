@@ -3,9 +3,9 @@ use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use columnar::{
-    Column, ColumnType, ColumnValues, ColumnarReader, DictionaryEncodedBytesColumn,
+    BytesColumn, Column, ColumnType, ColumnValues, ColumnarReader, DictionaryEncodedBytesColumn,
     DictionaryEncodedStrColumn, DynamicColumn, DynamicColumnHandle, HasAssociatedColumnType,
-    StrColumnCodec,
+    StrColumn, StrColumnCodec,
 };
 use common::ByteCount;
 
@@ -213,6 +213,38 @@ impl FastFieldReaders {
         Ok(Some(dynamic_column_handle))
     }
 
+    /// Returns the `str` column of a field, in either codec.
+    ///
+    /// Returns `Ok(None)` if the field has no `str` column in this segment.
+    ///
+    /// The codec is set in the schema, see `TextOptions::set_fast_codec`. Term ordinals and the
+    /// term dictionary only exist for `StrColumn::DictionaryEncoded`.
+    pub fn str_column(&self, field_name: &str) -> crate::Result<Option<StrColumn>> {
+        let Some(dynamic_column_handle) =
+            self.dynamic_column_handle(field_name, ColumnType::Str)?
+        else {
+            return Ok(None);
+        };
+        let dynamic_column = dynamic_column_handle.open()?;
+        Ok(dynamic_column.into())
+    }
+
+    /// Returns the `bytes` column of a field, in either codec.
+    ///
+    /// Returns `Ok(None)` if the field has no `bytes` column in this segment.
+    ///
+    /// The codec is set in the schema, see `BytesOptions::set_fast_codec`. Term ordinals and the
+    /// term dictionary only exist for `BytesColumn::DictionaryEncoded`.
+    pub fn bytes_column(&self, field_name: &str) -> crate::Result<Option<BytesColumn>> {
+        let Some(dynamic_column_handle) =
+            self.dynamic_column_handle(field_name, ColumnType::Bytes)?
+        else {
+            return Ok(None);
+        };
+        let dynamic_column = dynamic_column_handle.open()?;
+        Ok(dynamic_column.into())
+    }
+
     /// Returns a dictionary-encoded `str` column.
     ///
     /// Use this method when you need term ordinals or the term dictionary, for instance to sort
@@ -260,7 +292,8 @@ impl FastFieldReaders {
     /// the plain codec.
     #[deprecated(
         note = "`str` only returns dictionary-encoded columns and returns an error for \
-                plain-encoded ones. Use `dictionary_encoded_str` instead."
+                plain-encoded ones. Use `dictionary_encoded_str` if you need term ordinals or the \
+                dictionary, and `str_column` to get the column in either codec."
     )]
     pub fn str(&self, field_name: &str) -> crate::Result<Option<DictionaryEncodedStrColumn>> {
         self.dictionary_encoded_str(field_name)
@@ -272,7 +305,8 @@ impl FastFieldReaders {
     /// uses the plain codec.
     #[deprecated(
         note = "`bytes` only returns dictionary-encoded columns and returns an error for \
-                plain-encoded ones. Use `dictionary_encoded_bytes` instead."
+                plain-encoded ones. Use `dictionary_encoded_bytes` if you need term ordinals or \
+                the dictionary, and `bytes_column` to get the column in either codec."
     )]
     pub fn bytes(&self, field_name: &str) -> crate::Result<Option<DictionaryEncodedBytesColumn>> {
         self.dictionary_encoded_bytes(field_name)
@@ -646,5 +680,64 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(fast_fields.plain_bytes("missing").unwrap().is_none());
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_str_column_and_bytes_column_return_both_codecs() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::{BytesOptions, TextOptions, STRING};
+
+        let mut schema_builder = Schema::builder();
+        let plain_text_field = schema_builder.add_text_field(
+            "plain_text",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dictionary_text_field = schema_builder.add_text_field("dictionary_text", STRING | FAST);
+        let plain_bytes_field = schema_builder.add_bytes_field(
+            "plain_bytes",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dictionary_bytes_field = schema_builder.add_bytes_field("dictionary_bytes", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer
+            .add_document(crate::doc!(
+                plain_text_field => "hello",
+                dictionary_text_field => "hello",
+                plain_bytes_field => b"world".to_vec(),
+                dictionary_bytes_field => b"world".to_vec(),
+            ))
+            .unwrap();
+        index_writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let fast_fields = searcher.segment_reader(0).fast_fields();
+
+        let plain_str_column = fast_fields.str_column("plain_text").unwrap().unwrap();
+        assert_eq!(plain_str_column.codec(), StrColumnCodec::Plain);
+        assert_eq!(plain_str_column.num_values(), 1);
+        let dictionary_str_column = fast_fields.str_column("dictionary_text").unwrap().unwrap();
+        assert_eq!(dictionary_str_column.codec(), StrColumnCodec::Dictionary);
+        assert_eq!(
+            dictionary_str_column
+                .as_dictionary_encoded()
+                .unwrap()
+                .num_terms(),
+            1
+        );
+
+        let plain_bytes_column = fast_fields.bytes_column("plain_bytes").unwrap().unwrap();
+        assert_eq!(plain_bytes_column.codec(), StrColumnCodec::Plain);
+        let dictionary_bytes_column = fast_fields
+            .bytes_column("dictionary_bytes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(dictionary_bytes_column.codec(), StrColumnCodec::Dictionary);
+
+        // A field of another column type, or a missing field, has no such column.
+        assert!(fast_fields.str_column("plain_bytes").unwrap().is_none());
+        assert!(fast_fields.bytes_column("plain_text").unwrap().is_none());
+        assert!(fast_fields.str_column("missing").unwrap().is_none());
     }
 }

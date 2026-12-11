@@ -88,10 +88,6 @@ impl From<DictionaryEncodedStrColumn> for DictionaryEncodedBytesColumn {
 }
 
 impl DictionaryEncodedStrColumn {
-    pub(crate) fn into_column_index(self) -> ColumnIndex {
-        self.0.into_column_index()
-    }
-
     pub fn wrap(bytes_column: DictionaryEncodedBytesColumn) -> DictionaryEncodedStrColumn {
         DictionaryEncodedStrColumn(bytes_column)
     }
@@ -160,7 +156,7 @@ impl Deref for DictionaryEncodedStrColumn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ColumnarReader, ColumnarWriter, DynamicColumn};
+    use crate::{BytesColumn, ColumnarReader, ColumnarWriter, DynamicColumn};
 
     fn invalid_utf8_str_column() -> DictionaryEncodedStrColumn {
         let mut buffer = Vec::new();
@@ -169,7 +165,9 @@ mod tests {
         columnar_writer.serialize(1, None, &mut buffer).unwrap();
         let columnar_reader = ColumnarReader::open(buffer).unwrap();
         let column_handles = columnar_reader.read_columns("bytes").unwrap();
-        let DynamicColumn::Bytes(bytes_column) = column_handles[0].open().unwrap() else {
+        let DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(bytes_column)) =
+            column_handles[0].open().unwrap()
+        else {
             panic!("expected a bytes column");
         };
         DictionaryEncodedStrColumn::wrap(bytes_column)

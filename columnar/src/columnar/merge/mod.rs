@@ -20,7 +20,7 @@ use crate::columnar::writer::CompatibleNumericalTypes;
 use crate::columnar::{ColumnTypeAndCodec, ColumnarReader, StrColumnCodec};
 use crate::dynamic_column::DynamicColumn;
 use crate::{
-    Column, ColumnIndex, ColumnType, ColumnValues, DictionaryEncodedBytesColumn,
+    BytesColumn, Column, ColumnIndex, ColumnType, ColumnValues, DictionaryEncodedBytesColumn,
     DynamicColumnHandle, NumericalType, NumericalValue,
 };
 
@@ -195,6 +195,17 @@ pub fn merge_columnar_with_codecs(
     Ok(())
 }
 
+/// Returns the `Str` or `Bytes` column of `dynamic_column_opt`, as a `BytesColumn`.
+///
+/// Returns `None` if there is no column, or if the column has another type.
+fn into_bytes_column(dynamic_column_opt: Option<DynamicColumn>) -> Option<BytesColumn> {
+    match dynamic_column_opt? {
+        DynamicColumn::Str(str_column) => Some(BytesColumn::from(str_column)),
+        DynamicColumn::Bytes(bytes_column) => Some(bytes_column),
+        _ => None,
+    }
+}
+
 fn dynamic_column_to_u64_monotonic(dynamic_column: DynamicColumn) -> Option<Column<u64>> {
     match dynamic_column {
         DynamicColumn::Bool(column) => Some(column.to_u64_monotonic()),
@@ -203,8 +214,6 @@ fn dynamic_column_to_u64_monotonic(dynamic_column: DynamicColumn) -> Option<Colu
         DynamicColumn::F64(column) => Some(column.to_u64_monotonic()),
         DynamicColumn::DateTime(column) => Some(column.to_u64_monotonic()),
         DynamicColumn::IpAddr(_) | DynamicColumn::Bytes(_) | DynamicColumn::Str(_) => None,
-        #[cfg(feature = "plain_codec")]
-        DynamicColumn::PlainBytes(_) | DynamicColumn::PlainStr(_) => None,
     }
 }
 
@@ -302,20 +311,15 @@ fn merge_column(
             let mut inputs: Vec<Option<MergePlainInputColumn>> =
                 Vec::with_capacity(columns_to_merge.len());
             for (i, dynamic_column_opt) in columns_to_merge.into_iter().enumerate() {
-                let input_opt = match dynamic_column_opt {
-                    Some(DynamicColumn::Str(str_column)) => {
-                        Some(MergePlainInputColumn::from_dictionary(str_column.into())?)
-                    }
-                    Some(DynamicColumn::Bytes(bytes_column)) => {
+                // Inputs can use either codec: a single plain input makes the merged column plain.
+                let input_opt = match into_bytes_column(dynamic_column_opt) {
+                    Some(BytesColumn::DictionaryEncoded(bytes_column)) => {
                         Some(MergePlainInputColumn::from_dictionary(bytes_column)?)
                     }
-                    Some(DynamicColumn::PlainStr(plain_str_column)) => {
-                        Some(MergePlainInputColumn::from_plain(plain_str_column.into()))
-                    }
-                    Some(DynamicColumn::PlainBytes(plain_bytes_column)) => {
+                    Some(BytesColumn::Plain(plain_bytes_column)) => {
                         Some(MergePlainInputColumn::from_plain(plain_bytes_column))
                     }
-                    _ => None,
+                    None => None,
                 };
                 let column_index = match &input_opt {
                     Some(input) => input.column_index.clone(),
@@ -341,20 +345,16 @@ fn merge_column(
             let mut bytes_columns: Vec<Option<DictionaryEncodedBytesColumn>> =
                 Vec::with_capacity(columns_to_merge.len());
             for (i, dynamic_column_opt) in columns_to_merge.into_iter().enumerate() {
-                match dynamic_column_opt {
-                    Some(DynamicColumn::Str(str_column)) => {
-                        column_indexes.push(str_column.term_ord_column.index.clone());
-                        bytes_columns.push(Some(str_column.into()));
-                    }
-                    Some(DynamicColumn::Bytes(bytes_column)) => {
+                match into_bytes_column(dynamic_column_opt) {
+                    Some(BytesColumn::DictionaryEncoded(bytes_column)) => {
                         column_indexes.push(bytes_column.term_ord_column.index.clone());
                         bytes_columns.push(Some(bytes_column));
                     }
                     #[cfg(feature = "plain_codec")]
-                    Some(DynamicColumn::PlainStr(_) | DynamicColumn::PlainBytes(_)) => {
+                    Some(BytesColumn::Plain(_)) => {
                         unreachable!("a plain input makes the merged column plain");
                     }
-                    _ => {
+                    None => {
                         column_indexes.push(ColumnIndex::Empty {
                             num_docs: num_docs_per_column[i],
                         });
@@ -640,8 +640,6 @@ fn min_max_if_numerical(column: &DynamicColumn) -> Option<(NumericalValue, Numer
         | DynamicColumn::DateTime(_)
         | DynamicColumn::Bytes(_)
         | DynamicColumn::Str(_) => None,
-        #[cfg(feature = "plain_codec")]
-        DynamicColumn::PlainBytes(_) | DynamicColumn::PlainStr(_) => None,
     }
 }
 
