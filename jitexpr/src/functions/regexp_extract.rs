@@ -66,13 +66,7 @@ impl FnCall for RegexpExtractFnCall {
         target_type: InferredTypeSet,
         inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        if target_type.intersect(InferredTypeSet::STRING).is_none() {
-            return Err(TypeError::WrongFunctionReturnType {
-                function: Function::RegexpExtract,
-                expected: target_type,
-                got: InferredTypeSet::STRING,
-            });
-        }
+        let return_type = super::infer_str_return_type(Function::RegexpExtract, target_type)?;
         if !(2..=3).contains(&args.len()) {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::RegexpExtract,
@@ -85,16 +79,17 @@ impl FnCall for RegexpExtractFnCall {
         if let Some(capture_index) = args.get(2) {
             crate::ast::infer_types_aux(capture_index, InferredTypeSet::NUMERICAL, inferred_types)?;
         }
-        Ok(InferredTypeSet::STRING)
+        Ok(return_type)
     }
 
     fn call_with_types(
         args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
+        _target_type_set: InferredTypeSet,
         context: &mut CompileFnBuilder<'_, '_>,
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
-        let haystack = context.apply_types(&args[0], target_type_set)?;
+        // Haystack is always STRING even when the parent coerces output to F64.
+        let haystack = context.apply_types(&args[0], InferredTypeSet::STRING)?;
         if haystack.return_type != VarType::Str {
             return Ok(TypedExpr::none());
         }

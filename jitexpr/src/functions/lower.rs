@@ -39,13 +39,7 @@ impl FnCall for LowerFnCall {
         target_type: InferredTypeSet,
         inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        if target_type.intersect(InferredTypeSet::STRING).is_none() {
-            return Err(TypeError::WrongFunctionReturnType {
-                function: Function::Lower,
-                expected: target_type,
-                got: InferredTypeSet::STRING,
-            });
-        }
+        let return_type = super::infer_str_return_type(Function::Lower, target_type)?;
         if args.len() != 1 {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::Lower,
@@ -54,7 +48,7 @@ impl FnCall for LowerFnCall {
             });
         }
         crate::ast::infer_types_aux(&args[0], InferredTypeSet::STRING, inferred_types)?;
-        Ok(InferredTypeSet::STRING)
+        Ok(return_type)
     }
 
     fn call_with_types(

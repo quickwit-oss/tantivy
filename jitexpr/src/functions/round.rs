@@ -107,19 +107,22 @@ impl FnCall for RoundFnCall {
         }
         let precision = constant_precision(args.get(1))?.unwrap_or(0);
         let return_types = InferredTypeSet::singleton(return_type_for_precision(precision));
-        if target_type.intersect(return_types).is_none() {
-            return Err(TypeError::WrongFunctionReturnType {
+        if return_types == InferredTypeSet::I64 {
+            super::infer_i64_return_type(Function::Round, target_type)
+        } else if target_type.f64 {
+            Ok(InferredTypeSet::F64)
+        } else {
+            Err(TypeError::WrongFunctionReturnType {
                 function: Function::Round,
                 expected: target_type,
                 got: return_types,
-            });
+            })
         }
-        Ok(return_types)
     }
 
     fn call_with_types(
         args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
+        _target_type_set: InferredTypeSet,
         context: &mut CompileFnBuilder<'_, '_>,
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
@@ -127,9 +130,9 @@ impl FnCall for RoundFnCall {
             return Ok(TypedExpr::none());
         };
         let return_type = return_type_for_precision(precision);
-        debug_assert!(target_type_set.contains(return_type));
         let arg = context.apply_types(&args[0], InferredTypeSet::NUMERICAL)?;
-        if arg.return_type == VarType::None {
+        // Guard against absent or incompatible argument types before emitting IR.
+        if !arg.return_type.is_numerical() {
             return Ok(TypedExpr::none());
         }
         Ok(TypedExpr {

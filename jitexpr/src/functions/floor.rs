@@ -30,13 +30,7 @@ impl FnCall for FloorFnCall {
         target_type: InferredTypeSet,
         inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        if target_type.intersect(InferredTypeSet::I64).is_none() {
-            return Err(TypeError::WrongFunctionReturnType {
-                function: Function::Floor,
-                expected: target_type,
-                got: InferredTypeSet::I64,
-            });
-        }
+        let return_type = super::infer_i64_return_type(Function::Floor, target_type)?;
         if args.len() != 1 {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::Floor,
@@ -45,18 +39,18 @@ impl FnCall for FloorFnCall {
             });
         }
         crate::ast::infer_types_aux(&args[0], InferredTypeSet::NUMERICAL, inferred_types)?;
-        Ok(InferredTypeSet::I64)
+        Ok(return_type)
     }
 
     fn call_with_types(
         args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
+        _target_type_set: InferredTypeSet,
         context: &mut CompileFnBuilder<'_, '_>,
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
-        debug_assert!(target_type_set.contains(VarType::I64));
         let arg = context.apply_types(&args[0], InferredTypeSet::NUMERICAL)?;
-        if arg.return_type == VarType::None {
+        // Guard against absent or incompatible argument types before emitting IR.
+        if !arg.return_type.is_numerical() {
             return Ok(TypedExpr::none());
         }
         Ok(TypedExpr {

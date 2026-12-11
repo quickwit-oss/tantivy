@@ -79,6 +79,16 @@ impl InferredTypeSet {
         }
     }
 
+    pub(crate) fn union(self, other: InferredTypeSet) -> InferredTypeSet {
+        InferredTypeSet {
+            string: self.string || other.string,
+            i64: self.i64 || other.i64,
+            u64: self.u64 || other.u64,
+            f64: self.f64 || other.f64,
+            boolean: self.boolean || other.boolean,
+        }
+    }
+
     pub(crate) fn intersect(self, target_inferred_type: InferredTypeSet) -> InferredTypeSet {
         InferredTypeSet {
             string: self.string && target_inferred_type.string,

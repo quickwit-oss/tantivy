@@ -60,19 +60,18 @@ impl FnCall for NeqFnCall {
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
         debug_assert!(target_type_set.contains(VarType::Bool));
-        let typed_args = args
-            .iter()
-            .map(|arg| match arg {
-                UntypedExpr::Literal(literal) => context.apply_types(arg, literal.types()),
-                _ => context.apply_types(arg, InferredTypeSet::ALL),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut apply = |arg: &UntypedExpr| match arg {
+            UntypedExpr::Literal(literal) => context.apply_types(arg, literal.types()),
+            _ => context.apply_types(arg, InferredTypeSet::ALL),
+        };
+        let lhs = apply(&args[0])?;
+        let rhs = apply(&args[1])?;
+        // Coerce a string-function operand to F64 when compared against a number.
+        let typed_args = super::comparison::coerce_str_fn_against_number(args, lhs, rhs);
         Ok(TypedExpr {
             return_type: VarType::Bool,
             ast: TypedExprAst::from_fn_call(NeqFnCall {
-                eq: EqFnCall {
-                    args: typed_args.into_boxed_slice(),
-                },
+                eq: EqFnCall { args: typed_args },
             }),
         })
     }
