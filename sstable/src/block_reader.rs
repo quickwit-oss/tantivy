@@ -1,12 +1,19 @@
-use std::io::{self, Read};
+#[cfg(feature = "zstd-compression")]
+use std::cell::RefCell;
+use std::io;
 use std::ops::Range;
 
 use common::OwnedBytes;
 #[cfg(feature = "zstd-compression")]
 use zstd::bulk::Decompressor;
 
+#[cfg(feature = "zstd-compression")]
+thread_local! {
+    static ZSTD_DECOMPRESSOR: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
+}
+
 pub struct BlockReader {
-    buffer: Vec<u8>,
+    buffer: OwnedBytes,
     reader: OwnedBytes,
     next_readers: std::vec::IntoIter<(OwnedBytes, u64)>,
     offset: usize,
@@ -22,7 +29,7 @@ pub struct BlockReader {
 impl BlockReader {
     pub fn new(reader: OwnedBytes) -> BlockReader {
         BlockReader {
-            buffer: Vec::new(),
+            buffer: OwnedBytes::empty(),
             reader,
             next_readers: Vec::new().into_iter(),
             offset: 0,
@@ -38,7 +45,7 @@ impl BlockReader {
             .next()
             .unwrap_or_else(|| (OwnedBytes::empty(), 0));
         BlockReader {
-            buffer: Vec::new(),
+            buffer: OwnedBytes::empty(),
             reader,
             next_readers,
             offset: 0,
@@ -67,7 +74,6 @@ impl BlockReader {
 
     pub fn read_block(&mut self) -> io::Result<bool> {
         self.offset = 0;
-        self.buffer.clear();
 
         loop {
             let block_len = match self.reader.len() {
@@ -80,6 +86,7 @@ impl BlockReader {
                             continue;
                         }
                         _ => {
+                            self.buffer = OwnedBytes::empty();
                             return Ok(false);
                         }
                     }
@@ -93,6 +100,7 @@ impl BlockReader {
                 _ => self.reader.read_u32() as usize,
             };
             if block_len <= 1 {
+                self.buffer = OwnedBytes::empty();
                 return Ok(false);
             }
             let compress = self.reader.read_u8();
@@ -107,11 +115,18 @@ impl BlockReader {
             if compress == 1 {
                 #[cfg(feature = "zstd-compression")]
                 {
+                    let compressed = &self.reader[..block_len];
                     let required_capacity =
-                        Decompressor::upper_bound(&self.reader[..block_len]).unwrap_or(1024 * 1024);
-                    self.buffer.reserve(required_capacity);
-                    Decompressor::new()?
-                        .decompress_to_buffer(&self.reader[..block_len], &mut self.buffer)?;
+                        Decompressor::upper_bound(compressed).unwrap_or(1024 * 1024);
+                    let mut decompressed = Vec::with_capacity(required_capacity);
+                    ZSTD_DECOMPRESSOR.with_borrow_mut(|cached_decompressor| {
+                        let decompressor = match cached_decompressor {
+                            Some(decompressor) => decompressor,
+                            None => cached_decompressor.insert(Decompressor::new()?),
+                        };
+                        decompressor.decompress_to_buffer(compressed, &mut decompressed)
+                    })?;
+                    self.buffer = OwnedBytes::new(decompressed);
 
                     self.reader.advance(block_len);
                 }
@@ -123,8 +138,8 @@ impl BlockReader {
                     ));
                 }
             } else {
-                self.buffer.resize(block_len, 0u8);
-                self.reader.read_exact(&mut self.buffer[..])?;
+                self.buffer = self.reader.slice(0..block_len);
+                self.reader.advance(block_len);
             }
 
             return Ok(true);

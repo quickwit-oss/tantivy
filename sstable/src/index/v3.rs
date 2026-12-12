@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use common::{BinarySerializable, FixedSize, OwnedBytes};
 use tantivy_bitpacker::{BitPacker, compute_num_bits};
-use tantivy_fst::raw::Fst;
+use tantivy_fst::raw::{Fst, Output, Transition};
 use tantivy_fst::{Automaton, IntoStreamer, Map, Streamer};
 
 use super::{BlockAddr, BlockStartAddr};
@@ -73,58 +73,176 @@ impl SSTableIndexV3 {
         (block_addr, location)
     }
 
+    /// Iterate blocks that can match `automaton`.
+    ///
+    /// The block-index FST maps each block's upper-bound key to its `block_id`, so finding
+    /// matching blocks is an SSTable range-matching problem rather than an FST key lookup:
+    /// - `fst_index.search(automaton)` tests only the FST keys (`upper_bound`) and misses blocks
+    ///   whose matching term lies in `(exclusive_lower_bound, upper_bound)`.
+    /// - `fst_index.stream()` visits every block boundary, including subtrees where `automaton` can
+    ///   never match.
+    ///
+    /// Walking the FST directly alongside `automaton` skips subtrees where `can_match` is false
+    /// while still testing the first block whose range enters that subtree.
     pub(crate) fn get_block_for_automaton<'a>(
         &'a self,
         automaton: &'a impl Automaton,
     ) -> impl Iterator<Item = (u64, BlockAddr)> + 'a {
-        // this is more complicated than other index formats: we don't have a ready made list of
-        // blocks, and instead need to stream-decode the sstable.
-
-        GetBlockForAutomaton {
-            streamer: self.fst_index.stream(),
-            block_addr_store: &self.block_addr_store,
-            prev_key: None,
-            automaton,
-        }
+        matching_block_ids(self.fst_index.as_fst(), automaton)
+            .into_iter()
+            .map(|block_id| (block_id, self.block_addr_store.get(block_id).unwrap()))
     }
 }
 
-// TODO we iterate over the entire Map to find matching blocks,
-// we could manually iterate on the underlying Fst and skip whole branches if our Automaton says
-// cannot match. this isn't as bad as it sounds given the fst is a lot smaller than the rest of the
-// sstable.
-// To do that, we can't use tantivy_fst's Stream with an automaton, as we need to know 2 consecutive
-// fst keys to form a proper opinion on whether this is a match, which we want translate into a
-// single automaton
-struct GetBlockForAutomaton<'a, A: Automaton> {
-    streamer: tantivy_fst::map::Stream<'a>,
-    block_addr_store: &'a BlockAddrStore,
-    prev_key: Option<Vec<u8>>,
-    automaton: &'a A,
+/// State at one FST node along the current depth-first path from the root.
+struct FstPathNode<S> {
+    /// Address of this FST node (resolved via `fst.node(...)`).
+    fst_node_addr: usize,
+    /// Index of the next outgoing transition from this FST node to follow.
+    next_transition_idx: usize,
+    /// Sum of FST transition outputs accumulated along the path from the root to this node.
+    fst_output: Output,
+    /// Automaton state after feeding all transition bytes along the path up to this node.
+    automaton_state: S,
 }
 
-impl<A: Automaton> Iterator for GetBlockForAutomaton<'_, A> {
-    type Item = (u64, BlockAddr);
+impl<S> FstPathNode<S> {
+    fn root(fst: &Fst<OwnedBytes>, start_state: S) -> Self {
+        Self {
+            fst_node_addr: fst.root().addr(),
+            next_transition_idx: 0,
+            fst_output: Output::zero(),
+            automaton_state: start_state,
+        }
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        while let Some((new_key, block_id)) = self.streamer.next() {
-            if let Some(prev_key) = self.prev_key.as_mut() {
-                if can_block_match_automaton(Some(prev_key), new_key, self.automaton) {
-                    prev_key.clear();
-                    prev_key.extend_from_slice(new_key);
-                    return Some((block_id, self.block_addr_store.get(block_id).unwrap()));
-                }
-                prev_key.clear();
-                prev_key.extend_from_slice(new_key);
-            } else {
-                self.prev_key = Some(new_key.to_owned());
-                if can_block_match_automaton(None, new_key, self.automaton) {
-                    return Some((block_id, self.block_addr_store.get(block_id).unwrap()));
-                }
+    fn get_block_id(&self, fst: &Fst<OwnedBytes>) -> Option<u64> {
+        let node = fst.node(self.fst_node_addr);
+        node.is_final()
+            .then(|| self.fst_output.cat(node.final_output()).value())
+    }
+
+    fn next_transition(&mut self, fst: &Fst<OwnedBytes>) -> Option<Transition> {
+        let node = fst.node(self.fst_node_addr);
+        if self.next_transition_idx >= node.len() {
+            return None;
+        }
+        let transition = node.transition(self.next_transition_idx);
+        self.next_transition_idx += 1;
+        Some(transition)
+    }
+
+    fn follow_transition<A: Automaton<State = S>>(
+        &self,
+        transition: Transition,
+        automaton: &A,
+    ) -> Self {
+        Self {
+            fst_node_addr: transition.addr,
+            next_transition_idx: 0,
+            fst_output: self.fst_output.cat(transition.out),
+            automaton_state: automaton.accept(&self.automaton_state, transition.inp),
+        }
+    }
+
+    /// Returns the smallest `block_id` in the FST subtree.
+    fn min_block_id_in_subtree(&self, fst: &Fst<OwnedBytes>) -> u64 {
+        let mut node_addr = self.fst_node_addr;
+        let mut output = self.fst_output;
+        loop {
+            let node = fst.node(node_addr);
+            if node.is_final() {
+                return output.cat(node.final_output()).value();
             }
+            // Transitions are sorted by byte, so taking transition 0 at each step follows the
+            // smallest key (and therefore the smallest block_id) in this subtree.
+            let smallest_transition = node.transition(0);
+            output = output.cat(smallest_transition.out);
+            node_addr = smallest_transition.addr;
         }
-        None
     }
+}
+
+fn set_exclusive_lower_bound(exclusive_lower_bound: &mut Option<Vec<u8>>, bound: &[u8]) {
+    let lower = exclusive_lower_bound.get_or_insert_with(Vec::new);
+    lower.clear();
+    lower.extend_from_slice(bound);
+}
+
+fn matching_block_ids(fst: &Fst<OwnedBytes>, automaton: &impl Automaton) -> Vec<u64> {
+    if fst.is_empty() || !automaton.can_match(&automaton.start()) {
+        return Vec::new();
+    }
+
+    let mut block_ids = Vec::new();
+    let mut current_upper_bound = Vec::new();
+    // Each block's keys lie in `(exclusive_lower_bound, upper_bound]`
+    let mut exclusive_lower_bound: Option<Vec<u8>> = None;
+
+    let root = FstPathNode::root(fst, automaton.start());
+    // If the FST root is final, the first block contains only the empty key `""`.
+    if let Some(block_id) = root.get_block_id(fst) {
+        if automaton.is_match(&root.automaton_state) {
+            block_ids.push(block_id);
+        }
+        exclusive_lower_bound = Some(Vec::new());
+    }
+
+    // FST nodes from root in DFS, so we can skip subtrees early where `automaton.can_match` is
+    // false.
+    let mut dfs_path = vec![root];
+
+    while let Some(current_node) = dfs_path.last_mut() {
+        let Some(transition) = current_node.next_transition(fst) else {
+            dfs_path.pop();
+            current_upper_bound.pop();
+            continue;
+        };
+        let current_node = current_node.follow_transition(transition, automaton);
+        current_upper_bound.push(transition.inp);
+
+        if automaton.can_match(&current_node.automaton_state) {
+            if let Some(block_id) = current_node.get_block_id(fst) {
+                if can_block_match_automaton(
+                    exclusive_lower_bound.as_deref(),
+                    &current_upper_bound,
+                    automaton,
+                ) {
+                    block_ids.push(block_id);
+                }
+                set_exclusive_lower_bound(&mut exclusive_lower_bound, &current_upper_bound);
+            }
+            dfs_path.push(current_node);
+        } else {
+            // Do not descend into current_node's FST subtree (do not push onto dfs_path)
+            // * This is especially important for JSON paths, where a single transition can lead to
+            //   a large subtree of keys that cannot match the automaton.
+            // * Another very important case is fuzzy matching, where a single transition can lead
+            //   to a large subtree of keys that cannot match the automaton. E.g. fuzzy
+            //   `automaton~1`, we can prune a lot of blocks based in the start key. We could prune
+            //   block start keys like: `be*`, `bo*`, `br*` (at depth 2, since changing `a` already
+            //   uses the 1 edit), or `abc*`, `abo*` under `a`.
+            //
+            // Why do we still test the first block in current_node's subtree?
+            // The FST only stores each block's upper bound:
+            //   Block 0: [..., bat]  FST key: bat -> 0
+            //   Block 1: [cat, dab]  FST key: dab -> 1  (first block behind transition d)
+            //   Block 2: [dog, dry]  FST key: dry -> 2
+            // For query cat, transition d cannot match, so Blocks 2+ (all starting with d) cannot
+            // match. Only Block 1 starts before d (at exclusive_lower_bound = bat) and can hold
+            // keys like cat in (bat, d].
+            if can_block_match_automaton(
+                exclusive_lower_bound.as_deref(),
+                &current_upper_bound,
+                automaton,
+            ) {
+                block_ids.push(current_node.min_block_id_in_subtree(fst));
+            }
+            set_exclusive_lower_bound(&mut exclusive_lower_bound, &current_upper_bound);
+            current_upper_bound.pop();
+        }
+    }
+    block_ids
 }
 
 #[derive(Debug, Clone)]
@@ -764,5 +882,47 @@ mod tests {
                 )
             ]
         );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn test_get_block_for_automaton_matches_full_scan(
+            mut keys in proptest::collection::vec(proptest::collection::vec(b'a'..=b'f', 0..6), 1..40),
+            pat in proptest::collection::vec(b'a'..=b'f', 0..4),
+        ) {
+            use tantivy_fst::automaton::{AlwaysMatch, Automaton, Subsequence};
+
+            keys.sort();
+            keys.dedup();
+            if keys.len() < 2 {
+                return Ok(());
+            }
+            let mut builder = SSTableIndexBuilder::default();
+            for (i, key) in keys.iter().enumerate() {
+                builder.add_block(key, i * 10..(i + 1) * 10, (i * 5) as u64);
+            }
+            let mut buf = Vec::new();
+            let fst_len = builder.serialize(&mut buf).unwrap();
+            let index = SSTableIndexV3::load(OwnedBytes::new(buf), fst_len).unwrap();
+
+            fn assert_matches<A: Automaton>(index: &SSTableIndexV3, automaton: &A) {
+                let mut stream = index.fst_index.stream();
+                let mut prev: Option<Vec<u8>> = None;
+                let mut expected = Vec::new();
+                while let Some((key, block_id)) = stream.next() {
+                    if can_block_match_automaton(prev.as_deref(), key, automaton) {
+                        expected.push((block_id, index.block_addr_store.get(block_id).unwrap()));
+                    }
+                    prev = Some(key.to_vec());
+                }
+                assert_eq!(index.get_block_for_automaton(automaton).collect::<Vec<_>>(), expected);
+            }
+
+            assert_matches(&index, &EqBuffer(pat.clone()));
+            assert_matches(&index, &EqBuffer(pat.clone()).starts_with());
+            assert_matches(&index, &EqBuffer(pat).starts_with().intersection(Subsequence::new("e")));
+            assert_matches(&index, &AlwaysMatch);
+            assert_matches(&index, &AlwaysMatch.complement());
+        }
     }
 }

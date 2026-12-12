@@ -45,6 +45,23 @@ pub struct TermInfoValueReader {
     term_infos: Vec<TermInfo>,
 }
 
+/// Advances past `remaining` VInts by counting bytes with the stop bit (`0x80`) set.
+fn skip_vints(data: &[u8], mut remaining: usize) -> usize {
+    let mut pos = 0usize;
+    while remaining >= 8 && pos + 8 <= data.len() {
+        let word = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        remaining -= (word & 0x8080_8080_8080_8080).count_ones() as usize;
+        pos += 8;
+    }
+    while remaining > 0 {
+        if data[pos] >= 128 {
+            remaining -= 1;
+        }
+        pos += 1;
+    }
+    pos
+}
+
 impl ValueReader for TermInfoValueReader {
     type Value = TermInfo;
 
@@ -57,6 +74,7 @@ impl ValueReader for TermInfoValueReader {
         let len_before = data.len();
         self.term_infos.clear();
         let num_els = VInt::deserialize_u64(&mut data)?;
+        self.term_infos.reserve(num_els as usize);
         let mut postings_start = VInt::deserialize_u64(&mut data)? as usize;
         let mut positions_start = VInt::deserialize_u64(&mut data)? as usize;
         for _ in 0..num_els {
@@ -76,6 +94,32 @@ impl ValueReader for TermInfoValueReader {
         }
         let consumed_len = len_before - data.len();
         Ok(consumed_len)
+    }
+
+    fn skip(&self, mut data: &[u8]) -> io::Result<Option<usize>> {
+        let len_before = data.len();
+        let num_els = VInt::deserialize_u64(&mut data)? as usize;
+        let header_len = len_before - data.len();
+        Ok(Some(header_len + skip_vints(data, num_els * 3 + 2)))
+    }
+
+    fn load_single(&mut self, mut data: &[u8], idx: usize) -> io::Result<TermInfo> {
+        let _num_els = VInt::deserialize_u64(&mut data)?;
+        let mut postings_start = VInt::deserialize_u64(&mut data)? as usize;
+        let mut positions_start = VInt::deserialize_u64(&mut data)? as usize;
+        for _ in 0..idx {
+            VInt::deserialize_u64(&mut data)?;
+            postings_start += VInt::deserialize_u64(&mut data)? as usize;
+            positions_start += VInt::deserialize_u64(&mut data)? as usize;
+        }
+        let doc_freq = VInt::deserialize_u64(&mut data)? as u32;
+        let postings_num_bytes = VInt::deserialize_u64(&mut data)? as usize;
+        let positions_num_bytes = VInt::deserialize_u64(&mut data)? as usize;
+        Ok(TermInfo {
+            doc_freq,
+            postings_range: postings_start..postings_start + postings_num_bytes,
+            positions_range: positions_start..positions_start + positions_num_bytes,
+        })
     }
 }
 
@@ -148,5 +192,18 @@ mod tests {
             }
         );
         assert_eq!(buffer.len(), num_bytes);
+        buffer.extend_from_slice(&[0xFF, 0x01, 0x80]);
+        assert_eq!(term_info_reader.skip(&buffer).unwrap(), Some(num_bytes));
+        for idx in 0..3 {
+            assert_eq!(
+                &term_info_reader
+                    .load_single(&buffer[..num_bytes], idx)
+                    .unwrap(),
+                term_info_reader.value(idx)
+            );
+        }
+        assert!(term_info_reader
+            .load_single(&buffer[..num_bytes], 3)
+            .is_err());
     }
 }
