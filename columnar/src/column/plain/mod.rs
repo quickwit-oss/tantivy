@@ -25,11 +25,10 @@ use std::{fmt, io};
 
 use common::OwnedBytes;
 use common::file_slice::FileSlice;
-// Only used by tests until the columnar writer supports the plain codec.
-#[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use serializer::PlainColumnSerializer;
 
-use self::block::PlainBlock;
+#[doc(hidden)]
+pub use self::block::{PlainBlock, encode_block};
 use self::block_index::PlainBlockIndex;
 use crate::column_index::{ColumnIndex, open_column_index};
 use crate::{Cardinality, DocId, RowId, Version};
@@ -182,7 +181,6 @@ impl PlainBytesColumn {
         PlainValueReader {
             column: self.clone(),
             current_block: None,
-            codes_buffer: Vec::new(),
             value_buffer: Vec::new(),
         }
     }
@@ -245,7 +243,6 @@ pub struct PlainValueReader {
     column: PlainBytesColumn,
     /// The id of the last block read, and the block.
     current_block: Option<(u32, PlainBlock)>,
-    codes_buffer: Vec<u16>,
     value_buffer: Vec<u8>,
 }
 
@@ -304,8 +301,8 @@ impl PlainValueReader {
             .as_ref()
             .expect("load_block_for_value sets the current block");
         let block_index = &self.column.inner.block_index;
-        let slot = value_idx - block_index.value_range(*current_block_id).start;
-        current_block.append_value(slot, &mut self.codes_buffer, output);
+        let slot: RowId = value_idx - block_index.value_range(*current_block_id).start;
+        current_block.append_value(slot, output);
         Ok(())
     }
 

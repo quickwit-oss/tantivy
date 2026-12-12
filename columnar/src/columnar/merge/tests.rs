@@ -29,7 +29,7 @@ fn test_column_coercion_to_u64() {
     // u64 type
     let columnar2 = make_columnar("numbers", &[u64::MAX]);
     let columnars = &[&columnar1, &columnar2];
-    let column_map: BTreeMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
+    let column_map: HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
         group_columns_for_merge(columnars, &[]).unwrap();
     assert_eq!(column_map.len(), 1);
     assert!(column_map.contains_key(&("numbers".to_string(), ColumnTypeCategory::Numerical)));
@@ -40,7 +40,7 @@ fn test_column_coercion_to_i64() {
     let columnar1 = make_columnar("numbers", &[-1i64]);
     let columnar2 = make_columnar("numbers", &[2u64]);
     let columnars = &[&columnar1, &columnar2];
-    let column_map: BTreeMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
+    let column_map: HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
         group_columns_for_merge(columnars, &[]).unwrap();
     assert_eq!(column_map.len(), 1);
     assert!(column_map.contains_key(&("numbers".to_string(), ColumnTypeCategory::Numerical)));
@@ -64,8 +64,12 @@ fn test_group_columns_with_required_column() {
     let columnar1 = make_columnar("numbers", &[1i64]);
     let columnar2 = make_columnar("numbers", &[2u64]);
     let columnars = &[&columnar1, &columnar2];
-    let column_map: BTreeMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
-        group_columns_for_merge(columnars, &[("numbers".to_string(), ColumnType::U64)]).unwrap();
+    let column_map: HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
+        group_columns_for_merge(
+            columnars,
+            &[("numbers".to_string(), ColumnTypeAndCodec::U64)],
+        )
+        .unwrap();
     assert_eq!(column_map.len(), 1);
     assert!(column_map.contains_key(&("numbers".to_string(), ColumnTypeCategory::Numerical)));
 }
@@ -120,9 +124,14 @@ fn test_group_columns_required_column_with_no_existing_columns() {
     let columnar1 = make_columnar("numbers", &[2u64]);
     let columnar2 = make_columnar("numbers", &[2u64]);
     let columnars = &[&columnar1, &columnar2];
-    let column_map: BTreeMap<_, _> =
-        group_columns_for_merge(columnars, &[("required_col".to_string(), ColumnType::Str)])
-            .unwrap();
+    let column_map: HashMap<_, _> = group_columns_for_merge(
+        columnars,
+        &[(
+            "required_col".to_string(),
+            ColumnTypeAndCodec::Str(StrColumnCodec::Dictionary),
+        )],
+    )
+    .unwrap();
     assert_eq!(column_map.len(), 2);
     let columns = &column_map
         .get(&("required_col".to_string(), ColumnTypeCategory::Str))
@@ -138,8 +147,12 @@ fn test_group_columns_required_column_is_above_all_columns_have_the_same_type_ru
     let columnar1 = make_columnar("numbers", &[2i64]);
     let columnar2 = make_columnar("numbers", &[2i64]);
     let columnars = &[&columnar1, &columnar2];
-    let column_map: BTreeMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
-        group_columns_for_merge(columnars, &[("numbers".to_string(), ColumnType::U64)]).unwrap();
+    let column_map: HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
+        group_columns_for_merge(
+            columnars,
+            &[("numbers".to_string(), ColumnTypeAndCodec::U64)],
+        )
+        .unwrap();
     assert_eq!(column_map.len(), 1);
     assert!(column_map.contains_key(&("numbers".to_string(), ColumnTypeCategory::Numerical)));
 }
@@ -149,7 +162,7 @@ fn test_missing_column() {
     let columnar1 = make_columnar("numbers", &[-1i64]);
     let columnar2 = make_columnar("numbers2", &[2u64]);
     let columnars = &[&columnar1, &columnar2];
-    let column_map: BTreeMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
+    let column_map: HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
         group_columns_for_merge(columnars, &[]).unwrap();
     assert_eq!(column_map.len(), 2);
     assert!(column_map.contains_key(&("numbers".to_string(), ColumnTypeCategory::Numerical)));
@@ -194,6 +207,7 @@ fn make_numerical_columnar_multiple_columns(
     ColumnarReader::open(buffer).unwrap()
 }
 
+/// All byte columns are using dictionary encoding.
 #[track_caller]
 fn make_byte_columnar_multiple_columns(
     columns: &[(&str, &[&[&[u8]]])],
@@ -219,23 +233,23 @@ fn make_byte_columnar_multiple_columns(
     ColumnarReader::open(buffer).unwrap()
 }
 
-fn make_text_columnar_multiple_columns(columns: &[(&str, &[&[&str]])]) -> ColumnarReader {
-    let mut dataframe_writer = ColumnarWriter::default();
-    for (column_name, column_values) in columns {
-        for (row_id, vals) in column_values.iter().enumerate() {
-            for val in vals.iter() {
-                dataframe_writer.record_str(row_id as u32, column_name, val);
-            }
+/// Builds a columnar with a single `Str` column, with `rows` the values of each row.
+fn make_text_columnar_single_column(
+    column_name: &str,
+    codec: StrColumnCodec,
+    rows: &[&[&str]],
+) -> ColumnarReader {
+    let mut columnar_writer = ColumnarWriter::default();
+    // The codec must be set before the values are recorded.
+    columnar_writer.set_str_column_codec(column_name, ColumnType::Str, codec);
+    for (row_id, row_values) in rows.iter().enumerate() {
+        for value in row_values.iter() {
+            columnar_writer.record_str(row_id as RowId, column_name, value);
         }
     }
-    let num_rows = columns
-        .iter()
-        .map(|(_, val_rows)| val_rows.len() as RowId)
-        .max()
-        .unwrap_or(0u32);
     let mut buffer: Vec<u8> = Vec::new();
-    dataframe_writer
-        .serialize(num_rows, None, &mut buffer)
+    columnar_writer
+        .serialize(rows.len() as RowId, None, &mut buffer)
         .unwrap();
     ColumnarReader::open(buffer).unwrap()
 }
@@ -274,8 +288,10 @@ fn test_merge_columnar_numbers() {
 
 #[test]
 fn test_merge_columnar_texts() {
-    let columnar1 = make_text_columnar_multiple_columns(&[("texts", &[&["a"]])]);
-    let columnar2 = make_text_columnar_multiple_columns(&[("texts", &[&[], &["b"]])]);
+    let columnar1 =
+        make_text_columnar_single_column("texts", StrColumnCodec::Dictionary, &[&["a"]]);
+    let columnar2 =
+        make_text_columnar_single_column("texts", StrColumnCodec::Dictionary, &[&[], &["b"]]);
     let mut buffer = Vec::new();
     let columnars = &[&columnar1, &columnar2];
     let stack_merge_order = StackMergeOrder::stack(columnars);
@@ -430,8 +446,10 @@ fn test_merge_columnar_byte_with_missing() {
 
 #[test]
 fn test_merge_columnar_different_types() {
-    let columnar1 = make_text_columnar_multiple_columns(&[("mixed", &[&["a"]])]);
-    let columnar2 = make_text_columnar_multiple_columns(&[("mixed", &[&[], &["b"]])]);
+    let columnar1 =
+        make_text_columnar_single_column("mixed", StrColumnCodec::Dictionary, &[&["a"]]);
+    let columnar2 =
+        make_text_columnar_single_column("mixed", StrColumnCodec::Dictionary, &[&[], &["b"]]);
     let columnar3 = make_columnar("mixed", &[1i64]);
     let mut buffer = Vec::new();
     let columnars = &[&columnar1, &columnar2, &columnar3];
@@ -496,7 +514,8 @@ fn test_merge_columnar_different_types() {
 
 #[test]
 fn test_merge_columnar_different_empty_cardinality() {
-    let columnar1 = make_text_columnar_multiple_columns(&[("mixed", &[&["a"]])]);
+    let columnar1 =
+        make_text_columnar_single_column("mixed", StrColumnCodec::Dictionary, &[&["a"]]);
     let columnar2 = make_columnar("mixed", &[1i64]);
     let mut buffer = Vec::new();
     let columnars = &[&columnar1, &columnar2];
@@ -636,4 +655,316 @@ proptest! {
         ).unwrap();
 
     }
+}
+
+#[cfg(feature = "plain_codec")]
+mod plain {
+    use super::*;
+    use crate::{PlainBytesColumn, RowAddr, StrColumnCodec};
+
+    fn merge(
+        columnars: &[&ColumnarReader],
+        required_columns: &[(String, ColumnTypeAndCodec)],
+        merge_row_order: MergeRowOrder,
+    ) -> ColumnarReader {
+        let mut buffer: Vec<u8> = Vec::new();
+        crate::columnar::merge_columnar_with_codecs(
+            columnars,
+            required_columns,
+            merge_row_order,
+            &mut buffer,
+        )
+        .unwrap();
+        ColumnarReader::open(buffer).unwrap()
+    }
+
+    fn stack(columnars: &[&ColumnarReader]) -> MergeRowOrder {
+        MergeRowOrder::Stack(StackMergeOrder::stack(columnars))
+    }
+
+    /// Returns the values of each row of the plain `Str` column `column_name`.
+    fn plain_str_values(columnar: &ColumnarReader, column_name: &str) -> Vec<Vec<String>> {
+        let handles = columnar.read_columns(column_name).unwrap();
+        assert_eq!(handles.len(), 1);
+        let DynamicColumn::PlainStr(plain_str_column) = handles[0].open().unwrap() else {
+            panic!("expected a plain str column");
+        };
+        let plain_bytes_column = PlainBytesColumn::from(plain_str_column);
+        let mut reader = plain_bytes_column.reader();
+        let mut values_per_row: Vec<Vec<String>> = Vec::with_capacity(columnar.num_docs() as usize);
+        for row_id in 0..columnar.num_docs() {
+            let mut row_values: Vec<String> = Vec::new();
+            reader
+                .for_each_value(row_id, |value| {
+                    row_values.push(String::from_utf8(value.to_vec()).unwrap())
+                })
+                .unwrap();
+            values_per_row.push(row_values);
+        }
+        values_per_row
+    }
+
+    fn to_strings(values_per_row: &[&[&str]]) -> Vec<Vec<String>> {
+        values_per_row
+            .iter()
+            .map(|row_values| row_values.iter().map(|value| value.to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn test_merge_columnar_plain_with_dictionary_column() {
+        let plain_columnar =
+            make_text_columnar_single_column("texts", StrColumnCodec::Plain, &[&["a"]]);
+        let dictionary_columnar =
+            make_text_columnar_single_column("texts", StrColumnCodec::Dictionary, &[&["b"]]);
+        let columnars = &[&plain_columnar, &dictionary_columnar];
+        let merged = merge(columnars, &[], stack(columnars));
+        assert_eq!(merged.num_docs(), 2);
+        assert_eq!(
+            plain_str_values(&merged, "texts"),
+            to_strings(&[&["a"], &["b"]])
+        );
+    }
+
+    #[test]
+    fn test_merge_columnar_plain_stacked_multivalued_and_missing() {
+        let columnar1 = make_text_columnar_single_column(
+            "texts",
+            StrColumnCodec::Plain,
+            &[&["a", "b"], &[], &["c"]],
+        );
+        // No `texts` column at all.
+        let columnar2 = make_text_columnar_single_column(
+            "other",
+            StrColumnCodec::Dictionary,
+            &[&["x"], &["y"]],
+        );
+        let columnar3 = make_text_columnar_single_column(
+            "texts",
+            StrColumnCodec::Plain,
+            &[&["d"], &["e", "e", "f"]],
+        );
+        let columnars = &[&columnar1, &columnar2, &columnar3];
+        let merged = merge(columnars, &[], stack(columnars));
+        assert_eq!(merged.num_docs(), 7);
+        assert_eq!(
+            plain_str_values(&merged, "texts"),
+            to_strings(&[&["a", "b"], &[], &["c"], &[], &[], &["d"], &["e", "e", "f"]])
+        );
+    }
+
+    #[test]
+    fn test_merge_columnar_plain_shuffled_with_deletes() {
+        let columnar1 = make_text_columnar_single_column(
+            "texts",
+            StrColumnCodec::Plain,
+            &[&["a0"], &["a1", "a1bis"], &["a2"], &["a3", "a3bis"]],
+        );
+        let columnar2 = make_text_columnar_single_column(
+            "texts",
+            StrColumnCodec::Dictionary,
+            &[&["b0"], &[], &["b2"], &["b3", "b3bis"]],
+        );
+        let columnars = &[&columnar1, &columnar2];
+        // Rows 1 and 3 of columnar 1 and row 0 of columnar 2 are deleted. Rows are interleaved.
+        let new_to_old_row_addrs: Vec<RowAddr> = [(1, 2), (1, 3), (0, 2), (1, 1), (0, 0)]
+            .into_iter()
+            .map(|(segment_ord, row_id)| RowAddr {
+                segment_ord,
+                row_id,
+            })
+            .collect();
+        let shuffle_merge_order = ShuffleMergeOrder::for_test(&[4, 4], new_to_old_row_addrs);
+        let merged = merge(columnars, &[], MergeRowOrder::Shuffled(shuffle_merge_order));
+        assert_eq!(merged.num_docs(), 5);
+        assert_eq!(
+            plain_str_values(&merged, "texts"),
+            to_strings(&[&["b2"], &["b3", "b3bis"], &["a2"], &[], &["a0"]])
+        );
+    }
+
+    #[test]
+    fn test_merge_columnar_plain_many_blocks() {
+        // Each input has more values than a block can hold.
+        let num_rows: usize = 120_000;
+        let make_columnar = |prefix: &str| {
+            let values: Vec<String> = (0..num_rows).map(|i| format!("{prefix}{i}")).collect();
+            let mut columnar_writer = ColumnarWriter::default();
+            columnar_writer.set_str_column_codec("texts", ColumnType::Str, StrColumnCodec::Plain);
+            for (row_id, value) in values.iter().enumerate() {
+                columnar_writer.record_str(row_id as RowId, "texts", value);
+            }
+            let mut buffer: Vec<u8> = Vec::new();
+            columnar_writer
+                .serialize(num_rows as RowId, None, &mut buffer)
+                .unwrap();
+            ColumnarReader::open(buffer).unwrap()
+        };
+        let columnar1 = make_columnar("left");
+        let columnar2 = make_columnar("right");
+        let columnars = &[&columnar1, &columnar2];
+        let merged = merge(columnars, &[], stack(columnars));
+        let values_per_row = plain_str_values(&merged, "texts");
+        assert_eq!(values_per_row.len(), 2 * num_rows);
+        for (row_id, row_values) in values_per_row.iter().enumerate() {
+            let expected = if row_id < num_rows {
+                format!("left{row_id}")
+            } else {
+                format!("right{}", row_id - num_rows)
+            };
+            assert_eq!(row_values, &vec![expected]);
+        }
+    }
+
+    #[test]
+    fn test_merge_columnar_required_plain_without_input() {
+        let columnar1 =
+            make_text_columnar_single_column("other", StrColumnCodec::Dictionary, &[&["x"]]);
+        let columnar2 =
+            make_text_columnar_single_column("other", StrColumnCodec::Dictionary, &[&["y"]]);
+        let columnars = &[&columnar1, &columnar2];
+        let required_columns = [(
+            "texts".to_string(),
+            ColumnTypeAndCodec::Str(StrColumnCodec::Plain),
+        )];
+        let merged = merge(columnars, &required_columns, stack(columnars));
+        assert_eq!(plain_str_values(&merged, "texts"), to_strings(&[&[], &[]]));
+    }
+
+    #[test]
+    fn test_merge_columnar_required_plain_converts_dictionary_inputs() {
+        let columnar1 = make_text_columnar_single_column(
+            "texts",
+            StrColumnCodec::Dictionary,
+            &[&["b", "a", "b"], &["c"]],
+        );
+        let columnar2 =
+            make_text_columnar_single_column("texts", StrColumnCodec::Dictionary, &[&[], &["a"]]);
+        let columnars = &[&columnar1, &columnar2];
+        let required_columns = [(
+            "texts".to_string(),
+            ColumnTypeAndCodec::Str(StrColumnCodec::Plain),
+        )];
+        let merged = merge(columnars, &required_columns, stack(columnars));
+        // The values of a row keep their record order, duplicates included.
+        assert_eq!(
+            plain_str_values(&merged, "texts"),
+            to_strings(&[&["b", "a", "b"], &["c"], &[], &["a"]])
+        );
+    }
+
+    #[test]
+    fn test_merge_columnar_plain_key_order() {
+        // The key code of a plain bytes column (0x13) is greater than the key codes of a
+        // dictionary str column (0x04) and of a bool column (0x05).
+        let mut columnar_writer = ColumnarWriter::default();
+        columnar_writer.set_str_column_codec("field", ColumnType::Bytes, StrColumnCodec::Plain);
+        columnar_writer.record_bytes(0, "field", b"bytes");
+        columnar_writer.record_str(0, "field", "str");
+        columnar_writer.record_bool(0, "field", true);
+        let mut buffer: Vec<u8> = Vec::new();
+        columnar_writer.serialize(1, None, &mut buffer).unwrap();
+        let columnar = ColumnarReader::open(buffer).unwrap();
+        let columnars = &[&columnar, &columnar];
+        let merged = merge(columnars, &[], stack(columnars));
+        let mut codecs: Vec<(ColumnType, Option<StrColumnCodec>)> = merged
+            .read_columns("field")
+            .unwrap()
+            .iter()
+            .map(|handle| (handle.column_type(), handle.str_codec()))
+            .collect();
+        codecs.sort_by_key(|(column_type, _)| *column_type);
+        assert_eq!(
+            codecs,
+            vec![
+                (ColumnType::Bytes, Some(StrColumnCodec::Plain)),
+                (ColumnType::Str, Some(StrColumnCodec::Dictionary)),
+                (ColumnType::Bool, None),
+            ]
+        );
+    }
+}
+
+#[cfg(not(feature = "plain_codec"))]
+#[test]
+fn test_merge_columnar_required_plain_without_feature_returns_error() {
+    let columnar = make_text_columnar_single_column("texts", StrColumnCodec::Dictionary, &[&["a"]]);
+    let columnars = &[&columnar];
+    let required_columns = [(
+        "texts".to_string(),
+        ColumnTypeAndCodec::Str(StrColumnCodec::Plain),
+    )];
+    let mut buffer: Vec<u8> = Vec::new();
+    let merge_error = crate::columnar::merge_columnar_with_codecs(
+        columnars,
+        &required_columns,
+        MergeRowOrder::Stack(StackMergeOrder::stack(columnars)),
+        &mut buffer,
+    )
+    .unwrap_err();
+    assert_eq!(merge_error.kind(), io::ErrorKind::InvalidInput);
+}
+
+/// Warmup code reads all the columns of a JSON path with a single read of their covering
+/// slice. This relies on these columns being contiguous, in a merged columnar too.
+#[test]
+fn test_merge_columnar_keeps_subpath_columns_contiguous() {
+    use common::HasLen;
+    use common::file_slice::FileSlice;
+    use common::json_path_writer::JSON_PATH_SEGMENT_SEP;
+
+    fn make_json_columnar(key_ids: &[usize]) -> ColumnarReader {
+        let mut columnar_writer = ColumnarWriter::default();
+        // Columns sorting right before and after the `attributes` columns.
+        columnar_writer.record_str(0, "attribute", "before");
+        columnar_writer.record_str(0, "attributez", "after");
+        columnar_writer.record_numerical(0, "attributes", NumericalValue::U64(1));
+        for &key_id in key_ids {
+            let column_name = format!("attributes{}key{key_id}", JSON_PATH_SEGMENT_SEP as char);
+            // Two types for some keys, so a key can have several columns.
+            columnar_writer.record_str(0, &column_name, "value");
+            if key_id % 3 == 0 {
+                columnar_writer.record_numerical(0, &column_name, NumericalValue::I64(-1));
+            }
+        }
+        let mut buffer: Vec<u8> = Vec::new();
+        columnar_writer.serialize(1, None, &mut buffer).unwrap();
+        ColumnarReader::open(buffer).unwrap()
+    }
+
+    let even_key_ids: Vec<usize> = (0..40).step_by(2).collect();
+    let low_key_ids: Vec<usize> = (0..20).collect();
+    let columnar1 = make_json_columnar(&even_key_ids);
+    let columnar2 = make_json_columnar(&low_key_ids);
+    let columnars = &[&columnar1, &columnar2];
+    let mut buffer = Vec::new();
+    merge_columnar(
+        columnars,
+        &[],
+        MergeRowOrder::Stack(StackMergeOrder::stack(columnars)),
+        &mut buffer,
+    )
+    .unwrap();
+    let merged_columnar = ColumnarReader::open(buffer).unwrap();
+
+    let mut column_slices: Vec<FileSlice> = merged_columnar
+        .read_columns("attributes")
+        .unwrap()
+        .iter()
+        .map(|column_handle| column_handle.file_slice().clone())
+        .collect();
+    assert_eq!(column_slices.len(), 1);
+    let subpath_column_handles = merged_columnar.read_subpath_columns("attributes").unwrap();
+    // 30 distinct keys, 10 of which also have a numerical column.
+    assert_eq!(subpath_column_handles.len(), 40);
+    for column_handle in &subpath_column_handles {
+        column_slices.push(column_handle.file_slice().clone());
+    }
+    let total_num_bytes: usize = column_slices
+        .iter()
+        .map(|file_slice| file_slice.len())
+        .sum();
+    let covering_slice = FileSlice::covering_slice(&column_slices).unwrap();
+    // No gap between the columns.
+    assert_eq!(covering_slice.len(), total_num_bytes);
 }

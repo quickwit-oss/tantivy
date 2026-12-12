@@ -23,6 +23,11 @@ pub trait ValueSourceProvider: Send + Sync + 'static {
         reader: &SegmentReader,
         allowed_column_types: Option<&[ColumnType]>,
     ) -> crate::Result<Option<Box<dyn ValueSource>>>;
+
+    /// Fast fields read by this value source, if any.
+    fn fast_field_names(&self) -> &[String] {
+        &[]
+    }
 }
 
 /// Named computed sources available to an aggregation request.
@@ -40,8 +45,19 @@ impl ValueSourceRegistry {
         self.providers.insert(name, provider);
     }
 
+    /// Returns `true` if no value sources are registered.
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+
+    /// Returns `true` if a value source is registered under `name`.
+    pub fn contains(&self, name: &str) -> bool {
+        self.providers.contains_key(name)
+    }
+
+    /// Returns the provider registered under `name`, if any.
     #[inline]
-    pub(crate) fn get(&self, name: &str) -> Option<&Arc<dyn ValueSourceProvider>> {
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn ValueSourceProvider>> {
         self.providers.get(name)
     }
 }
@@ -55,9 +71,41 @@ mod tests {
     #[test]
     fn test_register_then_get() {
         let mut registry = ValueSourceRegistry::default();
+        assert!(registry.is_empty());
         registry.register("computed", Arc::new(ConstantProvider(1)));
+        assert!(!registry.is_empty());
+        assert!(registry.contains("computed"));
+        assert!(!registry.contains("absent"));
         assert!(registry.get("computed").is_some());
         assert!(registry.get("absent").is_none());
+    }
+
+    #[cfg(feature = "jitexpr")]
+    #[test]
+    fn test_jitexpr_fast_field_names() {
+        use crate::aggregation::JitExprValueSourceProvider;
+
+        let mut registry = ValueSourceRegistry::default();
+        let ratio_expr = jitexpr::ast::deserialize("(DIVIDE latency duration)").unwrap();
+        let const_expr = jitexpr::ast::deserialize("(ADD 1i64 2i64)").unwrap();
+        registry.register(
+            "ratio",
+            Arc::new(JitExprValueSourceProvider::new(ratio_expr).unwrap()),
+        );
+        registry.register(
+            "const_num",
+            Arc::new(JitExprValueSourceProvider::new(const_expr).unwrap()),
+        );
+
+        assert_eq!(
+            registry.get("ratio").unwrap().fast_field_names(),
+            &["duration".to_string(), "latency".to_string()]
+        );
+        assert!(registry
+            .get("const_num")
+            .unwrap()
+            .fast_field_names()
+            .is_empty());
     }
 
     #[test]

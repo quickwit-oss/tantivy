@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use columnar::Dictionary;
+use columnar::{Dictionary, StrTermCache};
 use rustc_hash::FxHashMap;
 
 use crate::{TantivyError, COLLECT_BLOCK_BUFFER_LEN};
@@ -20,7 +20,7 @@ pub(super) enum TermResolver {
     /// Not a text input.
     None,
     /// All of the terms of the dictionary, decoded upfront. The arena index is the term ord.
-    Full(TermArena),
+    Full(StrTermCache),
     /// Terms decoded on demand, cached across blocks.
     Cached(CachedTerms),
 }
@@ -29,7 +29,8 @@ impl TermResolver {
     /// Decodes the whole dictionary if it is small, and decodes terms on demand otherwise.
     pub(super) fn for_dictionary(term_dictionary: Arc<Dictionary>) -> crate::Result<TermResolver> {
         if term_dictionary.num_terms() <= FULL_DECODE_MAX_NUM_TERMS {
-            let all_terms = decode_all_terms(&term_dictionary)?;
+            let all_terms = StrTermCache::from_dictionary(&term_dictionary)
+                .map_err(|_| corrupted_dictionary())?;
             return Ok(TermResolver::Full(all_terms));
         }
         Ok(TermResolver::Cached(CachedTerms::new(
@@ -37,6 +38,43 @@ impl TermResolver {
             CACHE_MAX_NUM_BYTES,
             CACHE_MAX_NUM_TERMS,
         )))
+    }
+
+    /// Dictionary term count, or `None` for non-text inputs.
+    pub(super) fn num_terms(&self) -> Option<usize> {
+        match self {
+            TermResolver::None => None,
+            TermResolver::Full(all_terms) => Some(all_terms.num_terms()),
+            TermResolver::Cached(cached_terms) => Some(cached_terms.term_dictionary.num_terms()),
+        }
+    }
+
+    /// Decodes `ords` in one sorted scan without caching across blocks (no-op for `Full`;
+    /// invalidates `load()`). Read afterwards with `get_decoded_term()`.
+    pub(super) fn decode_ords(&mut self, ords: impl Iterator<Item = u64>) {
+        if let TermResolver::Cached(cached_terms) = self {
+            cached_terms.decode_ords(ords);
+        }
+    }
+
+    /// Term decoded by `decode_ords()` (or from `Full`).
+    #[inline]
+    pub(super) fn get_decoded_term(&self, term_ord: u64) -> &str {
+        match self {
+            TermResolver::None => unreachable!("only text inputs have terms"),
+            TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
+            TermResolver::Cached(cached_terms) => cached_terms.get_decoded_term(term_ord),
+        }
+    }
+
+    /// Decodes a single `term_ord` without inserting into the cache. Panics on corrupt dictionary.
+    #[inline]
+    pub(super) fn decode_single_term(&mut self, term_ord: u64) -> &str {
+        match self {
+            TermResolver::None => unreachable!("only text inputs have terms"),
+            TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
+            TermResolver::Cached(cached_terms) => cached_terms.decode_single_term(term_ord),
+        }
     }
 
     /// Prepares the terms of `term_ords`, the term ords of a block.
@@ -73,72 +111,15 @@ impl TermResolver {
             TermResolver::Cached(cached_terms) => cached_terms.term_for_ord(term_ord),
         }
     }
-}
 
-/// Decodes all of the terms of `term_dictionary`. The term of term ord `i` gets index `i`.
-fn decode_all_terms(term_dictionary: &Dictionary) -> crate::Result<TermArena> {
-    let num_terms = term_dictionary.num_terms();
-    let mut all_terms = TermArena::with_num_terms(num_terms);
-    // The stream returns the terms in term ord order, starting at 0.
-    let mut term_stream = term_dictionary.stream()?;
-    while term_stream.advance() {
-        let term = std::str::from_utf8(term_stream.key()).map_err(|_| corrupted_dictionary())?;
-        all_terms.push(term);
+    #[cfg(test)]
+    pub(super) fn is_cached(&self) -> bool {
+        matches!(self, TermResolver::Cached(_))
     }
-    if all_terms.num_terms() != num_terms {
-        return Err(corrupted_dictionary());
-    }
-    Ok(all_terms)
 }
 
 fn corrupted_dictionary() -> TantivyError {
     TantivyError::InternalError("fast-field string dictionary is corrupted".to_string())
-}
-
-/// Terms concatenated in a single buffer.
-pub(super) struct TermArena {
-    buffer: String,
-    /// `buffer[offsets[idx]..offsets[idx + 1]]` is the term of index `idx`.
-    ///
-    /// Invariant: `offsets[0] == 0`, and `offsets.len() == num_terms() + 1`.
-    offsets: Vec<usize>,
-}
-
-impl TermArena {
-    fn with_num_terms(num_terms: usize) -> TermArena {
-        let mut offsets = Vec::with_capacity(num_terms + 1);
-        offsets.push(0);
-        TermArena {
-            buffer: String::new(),
-            offsets,
-        }
-    }
-
-    fn num_terms(&self) -> usize {
-        self.offsets.len() - 1
-    }
-
-    fn num_bytes(&self) -> usize {
-        self.buffer.len()
-    }
-
-    /// Appends `term` and returns its index.
-    fn push(&mut self, term: &str) -> usize {
-        let idx = self.num_terms();
-        self.buffer.push_str(term);
-        self.offsets.push(self.buffer.len());
-        idx
-    }
-
-    #[inline]
-    fn get(&self, idx: usize) -> &str {
-        &self.buffer[self.offsets[idx]..self.offsets[idx + 1]]
-    }
-
-    fn clear(&mut self) {
-        self.buffer.clear();
-        self.offsets.truncate(1);
-    }
 }
 
 /// Terms decoded on demand, cached across blocks.
@@ -154,10 +135,10 @@ pub(super) struct CachedTerms {
     max_num_terms: usize,
     /// Term ord -> index of its term in `arena`.
     ord_to_idx: FxHashMap<u64, usize>,
-    arena: TermArena,
+    arena: StrTermCache,
     /// Scratch buffer: the term ords of the block missing from the cache.
     missing_ords: Vec<u64>,
-    /// Scratch buffer: the bytes of a term decoded by `term_for_ord`.
+    /// Scratch buffer: the bytes of a term decoded by `term_for_ord` or `decode_single_term`.
     term_bytes: Vec<u8>,
     /// `doc_term_idx[doc_pos]` is the index in `arena` of the term of the doc at `doc_pos` in the
     /// last block. Meaningless for the docs without a value.
@@ -175,7 +156,7 @@ impl CachedTerms {
             max_num_bytes,
             max_num_terms,
             ord_to_idx: FxHashMap::default(),
-            arena: TermArena::with_num_terms(0),
+            arena: StrTermCache::default(),
             missing_ords: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
             term_bytes: Vec::new(),
             doc_term_idx: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
@@ -191,51 +172,53 @@ impl CachedTerms {
         }
     }
 
+    /// Sorts, deduplicates, and decodes `self.missing_ords` into `self.arena` and
+    /// `self.ord_to_idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dictionary is corrupted (I/O error, missing ord, or invalid UTF-8).
+    fn decode_missing_ords(&mut self) {
+        if self.missing_ords.is_empty() {
+            return;
+        }
+        self.missing_ords.sort_unstable();
+        self.missing_ords.dedup();
+        // The callback is called once per ord of `missing_ords`, in order: they are deduped.
+        let mut missing_ords_iter = self.missing_ords.iter();
+        let all_found = self
+            .term_dictionary
+            .sorted_ords_to_term_cb(&self.missing_ords, |term| {
+                let term_str =
+                    std::str::from_utf8(term).expect("fast-field string dictionary is corrupted");
+                let term_ord = *missing_ords_iter
+                    .next()
+                    .expect("one callback call per missing ord");
+                let idx = self.arena.push(term_str);
+                self.ord_to_idx.insert(term_ord, idx);
+            })
+            .expect("fast-field string dictionary is corrupted");
+        assert!(all_found, "fast-field string dictionary is corrupted");
+    }
+
     /// Panics if the dictionary is corrupted.
     fn load(&mut self, term_ords: &[Option<u64>]) {
         // Evicting before resolving the block ensures that all of its terms are in the cache.
         self.evict_if_too_large();
-        let CachedTerms {
-            term_dictionary,
-            ord_to_idx,
-            arena,
-            missing_ords,
-            doc_term_idx,
-            ..
-        } = self;
-        missing_ords.clear();
-        // identify the term ord that are not in cache.
+        self.missing_ords.clear();
         for &term_ord in term_ords.iter().flatten() {
-            if !ord_to_idx.contains_key(&term_ord) {
-                missing_ords.push(term_ord);
+            if !self.ord_to_idx.contains_key(&term_ord) {
+                self.missing_ords.push(term_ord);
             }
         }
-        // If we do have missing term_ord, we need to populate those from the cache.
-        if !missing_ords.is_empty() {
-            missing_ords.sort_unstable();
-            missing_ords.dedup();
-            // The callback is called once per ord of `missing_ords`, in order: they are deduped.
-            let mut missing_ords_iter = missing_ords.iter();
-            let all_found = term_dictionary
-                .sorted_ords_to_term_cb(missing_ords, |term| {
-                    let term_str = std::str::from_utf8(term)
-                        .expect("fast-field string dictionary is corrupted");
-                    let term_ord = *missing_ords_iter
-                        .next()
-                        .expect("one callback call per missing ord");
-                    let idx = arena.push(term_str);
-                    ord_to_idx.insert(term_ord, idx);
-                })
-                .expect("fast-field string dictionary is corrupted");
-            assert!(all_found, "fast-field string dictionary is corrupted");
-        }
-        doc_term_idx.clear();
+        self.decode_missing_ords();
+        self.doc_term_idx.clear();
         for term_ord_opt in term_ords {
             let idx: usize = match term_ord_opt {
-                Some(term_ord) => ord_to_idx[term_ord],
+                Some(term_ord) => self.ord_to_idx[term_ord],
                 None => MISSING_TERM_ORD_SENTINEL,
             };
-            doc_term_idx.push(idx);
+            self.doc_term_idx.push(idx);
         }
     }
 
@@ -243,6 +226,28 @@ impl CachedTerms {
     #[inline]
     fn term(&self, doc_pos: usize) -> &str {
         self.arena.get(self.doc_term_idx[doc_pos])
+    }
+
+    /// Replaces cache contents with only `ords` (or clears them when empty) so memoized callers do
+    /// not retain decoded terms across blocks.
+    fn decode_ords(&mut self, ords: impl Iterator<Item = u64>) {
+        self.missing_ords.clear();
+        self.missing_ords.extend(ords);
+        if !self.ord_to_idx.is_empty() {
+            self.ord_to_idx.clear();
+            self.arena.clear();
+        }
+        self.decode_missing_ords();
+    }
+
+    #[inline]
+    fn get_decoded_term(&self, term_ord: u64) -> &str {
+        self.arena.get(self.ord_to_idx[&term_ord])
+    }
+
+    /// Decodes a single term into `self.term_bytes` without inserting it into the cache.
+    fn decode_single_term(&mut self, term_ord: u64) -> &str {
+        decode_term_into(&self.term_dictionary, term_ord, &mut self.term_bytes)
     }
 
     /// Returns the term of `term_ord`, decoding it if it is not in the cache.
@@ -255,14 +260,8 @@ impl CachedTerms {
         let idx: usize = match self.ord_to_idx.get(&term_ord) {
             Some(&idx) => idx,
             None => {
-                self.term_bytes.clear();
-                let found = self
-                    .term_dictionary
-                    .ord_to_term(term_ord, &mut self.term_bytes)
-                    .expect("fast-field string dictionary is corrupted");
-                assert!(found, "fast-field string dictionary is corrupted");
-                let term_str = std::str::from_utf8(&self.term_bytes)
-                    .expect("fast-field string dictionary is corrupted");
+                let term_str =
+                    decode_term_into(&self.term_dictionary, term_ord, &mut self.term_bytes);
                 let idx = self.arena.push(term_str);
                 self.ord_to_idx.insert(term_ord, idx);
                 idx
@@ -270,6 +269,24 @@ impl CachedTerms {
         };
         self.arena.get(idx)
     }
+}
+
+/// Decodes `term_ord` from `term_dictionary` into `term_bytes`.
+///
+/// # Panics
+///
+/// Panics if the dictionary is corrupted (I/O error, missing ord, or invalid UTF-8).
+fn decode_term_into<'a>(
+    term_dictionary: &Dictionary,
+    term_ord: u64,
+    term_bytes: &'a mut Vec<u8>,
+) -> &'a str {
+    term_bytes.clear();
+    let found = term_dictionary
+        .ord_to_term(term_ord, term_bytes)
+        .expect("fast-field string dictionary is corrupted");
+    assert!(found, "fast-field string dictionary is corrupted");
+    std::str::from_utf8(term_bytes).expect("fast-field string dictionary is corrupted")
 }
 
 #[cfg(test)]

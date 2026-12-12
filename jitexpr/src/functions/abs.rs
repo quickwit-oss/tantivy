@@ -49,6 +49,10 @@ impl FnCall for AbsFnCall {
         }
         let arg_types =
             crate::ast::infer_types_aux(&args[0], InferredTypeSet::NUMERICAL, inferred_types)?;
+        // Missing segment columns seed as NONE; return NONE so compile yields null, not Err.
+        if arg_types.is_none() {
+            return Ok(InferredTypeSet::NONE);
+        }
         let return_types = arg_types.intersect(target_type);
         if return_types.is_none() {
             return Err(TypeError::WrongFunctionReturnType {
@@ -66,28 +70,17 @@ impl FnCall for AbsFnCall {
         context: &mut CompileFnBuilder<'_, '_>,
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
-        let target_types = match &args[0] {
-            UntypedExpr::Literal(literal) => {
-                let declared = literal.types();
-                let constrained = declared.intersect(target_type_set);
-                if constrained.is_none() {
-                    InferredTypeSet::NUMERICAL.intersect(target_type_set)
-                } else {
-                    constrained
-                }
-            }
-            UntypedExpr::Variable(variable) => context
-                .variable_types()
-                .get(variable.as_ref())
-                .copied()
-                .map(InferredTypeSet::singleton)
-                .unwrap_or(InferredTypeSet::NONE)
-                .intersect(target_type_set),
-            _ => InferredTypeSet::NUMERICAL.intersect(target_type_set),
-        };
-        let return_type = select_return_type(with_float_fallback(target_types));
+        // Recurse into args[0] so F64 calls (e.g. DIVIDE or coerced Str) select F64, not I64.
+        let arg_types = crate::ast::infer_type_with_variable_types(
+            &args[0],
+            InferredTypeSet::NUMERICAL,
+            context.variable_types(),
+        )?;
+        let return_type =
+            select_return_type(with_float_fallback(arg_types.intersect(target_type_set)));
         let arg = context.apply_types(&args[0], InferredTypeSet::singleton(return_type))?;
-        if arg.return_type == VarType::None {
+        // Absent or non-numeric args degrade to None; ABS can only lower I64/U64/F64.
+        if !arg.return_type.is_numerical() {
             return Ok(TypedExpr::none());
         }
         Ok(TypedExpr {

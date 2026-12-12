@@ -9,7 +9,7 @@ use crate::column::{BytesColumn, Column, StrColumn};
 #[cfg(feature = "plain_codec")]
 use crate::column::{PlainBytesColumn, PlainStrColumn};
 use crate::column_values::{StrictlyMonotonicFn, monotonic_map_column};
-use crate::columnar::{ColumnType, StrColumnCodec};
+use crate::columnar::{ColumnType, ColumnTypeAndCodec, StrColumnCodec};
 use crate::{Cardinality, ColumnIndex, ColumnValues, NumericalType, Version};
 
 #[derive(Clone)]
@@ -294,9 +294,7 @@ static_dynamic_conversions!(PlainBytesColumn, PlainBytes);
 #[derive(Clone, Debug)]
 pub struct DynamicColumnHandle {
     pub(crate) file_slice: FileSlice,
-    pub(crate) column_type: ColumnType,
-    /// Always `Dictionary` for columns other than `Str` and `Bytes`.
-    pub(crate) codec: StrColumnCodec,
+    pub(crate) column_type_and_codec: ColumnTypeAndCodec,
     pub(crate) format_version: Version,
 }
 
@@ -310,23 +308,24 @@ fn plain_column_has_no_u64_representation() -> io::Error {
 impl DynamicColumnHandle {
     // TODO rename load
     pub fn open(&self) -> io::Result<DynamicColumn> {
+        // Only the metadata of a plain column is read: its blocks are read lazily.
         #[cfg(feature = "plain_codec")]
-        if self.codec == StrColumnCodec::Plain {
-            // Only the column metadata is read: the blocks are read lazily.
-            let plain_column =
-                PlainBytesColumn::open(self.file_slice.clone(), self.format_version)?;
-            return match self.column_type {
-                ColumnType::Str => Ok(DynamicColumn::PlainStr(PlainStrColumn::wrap(plain_column))),
-                ColumnType::Bytes => Ok(DynamicColumn::PlainBytes(plain_column)),
-                _ => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the plain codec is only valid for str and bytes columns",
-                )),
-            };
+        match self.column_type_and_codec {
+            ColumnTypeAndCodec::Str(StrColumnCodec::Plain) => {
+                let plain_column =
+                    PlainBytesColumn::open(self.file_slice.clone(), self.format_version)?;
+                return Ok(DynamicColumn::PlainStr(PlainStrColumn::wrap(plain_column)));
+            }
+            ColumnTypeAndCodec::Bytes(StrColumnCodec::Plain) => {
+                let plain_column =
+                    PlainBytesColumn::open(self.file_slice.clone(), self.format_version)?;
+                return Ok(DynamicColumn::PlainBytes(plain_column));
+            }
+            _ => {}
         }
         #[cfg(not(feature = "plain_codec"))]
         assert!(
-            self.codec != StrColumnCodec::Plain,
+            !self.column_type_and_codec.is_plain(),
             "opening a plain-encoded column requires the `plain_codec` feature"
         );
         let column_bytes: OwnedBytes = self.file_slice.read_bytes()?;
@@ -335,10 +334,7 @@ impl DynamicColumnHandle {
 
     /// Returns the codec of `Str` and `Bytes` columns, and `None` for other column types.
     pub fn str_codec(&self) -> Option<StrColumnCodec> {
-        match self.column_type {
-            ColumnType::Str | ColumnType::Bytes => Some(self.codec),
-            _ => None,
-        }
+        self.column_type_and_codec.str_codec()
     }
 
     #[doc(hidden)]
@@ -360,14 +356,16 @@ impl DynamicColumnHandle {
     /// Plain-encoded columns have no `u64` representation: this method returns an
     /// `InvalidInput` error for them.
     pub fn open_u64_lenient(&self) -> io::Result<Option<Column<u64>>> {
-        if self.codec == StrColumnCodec::Plain {
+        if self.column_type_and_codec.is_plain() {
             return Err(plain_column_has_no_u64_representation());
         }
         let column_bytes = self.file_slice.read_bytes()?;
-        match self.column_type {
+        match self.column_type() {
             ColumnType::Str | ColumnType::Bytes => {
-                let column: BytesColumn =
-                    crate::column::open_column_bytes(column_bytes, self.format_version)?;
+                let column: BytesColumn = crate::column::open_dictionary_encoded_column_bytes(
+                    column_bytes,
+                    self.format_version,
+                )?;
                 Ok(Some(column.term_ord_column))
             }
             ColumnType::IpAddr => {
@@ -390,10 +388,12 @@ impl DynamicColumnHandle {
     }
 
     fn open_internal(&self, column_bytes: OwnedBytes) -> io::Result<DynamicColumn> {
-        let dynamic_column: DynamicColumn = match self.column_type {
-            ColumnType::Bytes => {
-                crate::column::open_column_bytes(column_bytes, self.format_version)?.into()
-            }
+        let dynamic_column: DynamicColumn = match self.column_type() {
+            ColumnType::Bytes => crate::column::open_dictionary_encoded_column_bytes(
+                column_bytes,
+                self.format_version,
+            )?
+            .into(),
             ColumnType::Str => {
                 crate::column::open_column_str(column_bytes, self.format_version)?.into()
             }
@@ -457,7 +457,7 @@ impl DynamicColumnHandle {
     }
 
     pub fn column_type(&self) -> ColumnType {
-        self.column_type
+        self.column_type_and_codec.column_type()
     }
 }
 

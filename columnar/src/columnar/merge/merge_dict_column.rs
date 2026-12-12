@@ -11,7 +11,7 @@ use crate::{BytesColumn, MergeRowOrder, ShuffleMergeOrder};
 
 // Serialize [Dictionary, Column, dictionary num bytes U32::LE]
 // Column: [Column Index, Column Values, column index num bytes U32::LE]
-pub fn merge_bytes_or_str_column(
+pub fn merge_dict_column(
     column_index: SerializableColumnIndex<'_>,
     bytes_columns: &[Option<BytesColumn>],
     merge_row_order: &MergeRowOrder,

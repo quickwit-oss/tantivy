@@ -132,6 +132,9 @@ mod numeric_options;
 mod text_options;
 
 use columnar::ColumnType;
+/// Codec of text and bytes fast fields, re-exported for `TextOptions::set_fast_codec` and
+/// `BytesOptions::set_fast_codec`.
+pub use columnar::StrColumnCodec;
 
 pub use self::bytes_options::BytesOptions;
 pub use self::custom_options::CustomOptions;

@@ -415,6 +415,44 @@ impl Function {
     }
 }
 
+/// Return type of a string function for `target_type`: `STRING`, or `F64` if the target accepts
+/// `f64` but not strings (`CompileFnBuilder::apply_types` then coerces the result to `f64`).
+pub(super) fn infer_str_return_type(
+    function: Function,
+    target_type: InferredTypeSet,
+) -> Result<InferredTypeSet, TypeError> {
+    if target_type.string {
+        Ok(InferredTypeSet::STRING)
+    } else if target_type.f64 {
+        Ok(InferredTypeSet::F64)
+    } else {
+        Err(TypeError::WrongFunctionReturnType {
+            function,
+            expected: target_type,
+            got: InferredTypeSet::STRING,
+        })
+    }
+}
+
+/// Return type of a function computing an `i64` for `target_type`: `I64`, or `F64` if the target
+/// accepts `f64` but not `i64` (`CompileFnBuilder::apply_types` then widens the result).
+pub(super) fn infer_i64_return_type(
+    function: Function,
+    target_type: InferredTypeSet,
+) -> Result<InferredTypeSet, TypeError> {
+    if target_type.i64 {
+        Ok(InferredTypeSet::I64)
+    } else if target_type.f64 {
+        Ok(InferredTypeSet::F64)
+    } else {
+        Err(TypeError::WrongFunctionReturnType {
+            function,
+            expected: target_type,
+            got: InferredTypeSet::I64.union(InferredTypeSet::F64),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FnCallEnum {
     Abs(AbsFnCall),
@@ -874,5 +912,29 @@ mod tests {
                 expected: VarType::Str,
             })
         ));
+    }
+
+    #[test]
+    fn test_str_fn_coerces_to_f64_for_numerical_target() {
+        let string_expr = crate::ast::deserialize(r#"(REGEXP_EXTRACT msg "(\\d+)" 1u64)"#).unwrap();
+        let vars =
+            crate::ast::infer_types_with_target(&string_expr, InferredTypeSet::NUMERICAL).unwrap();
+        assert_eq!(vars.get("msg"), Some(&InferredTypeSet::STRING));
+        // Not coerced for non-f64 targets.
+        assert!(
+            crate::ast::infer_types_with_target(&string_expr, InferredTypeSet::BOOLEAN).is_err()
+        );
+
+        // Bare variable is constrained to NUMERICAL, not STRING.
+        let variable_expr = UntypedExpr::variable("a");
+        let vars = crate::ast::infer_types_with_target(&variable_expr, InferredTypeSet::NUMERICAL)
+            .unwrap();
+        assert_eq!(vars.get("a"), Some(&InferredTypeSet::NUMERICAL));
+
+        // Mixed expression infers msg as STRING.
+        let mixed_expr =
+            crate::ast::deserialize(r#"(ADD (REGEXP_EXTRACT msg "(\\d+)" 1u64) 1i64)"#).unwrap();
+        let vars = crate::ast::infer_types(&mixed_expr).unwrap();
+        assert_eq!(vars.get("msg"), Some(&InferredTypeSet::STRING));
     }
 }

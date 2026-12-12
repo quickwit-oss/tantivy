@@ -7,17 +7,16 @@
 //! - `BLOCK_KIND_RAW`: values stored as is, see `raw_block`.
 //! - `BLOCK_KIND_ONPAIR16`: values compressed with OnPair16, see `onpair16_block`.
 
+mod offsets;
 mod onpair16_block;
 mod raw_block;
 
 use std::io;
-use std::sync::Arc;
 
 use common::OwnedBytes;
 
 use self::onpair16_block::{OnPair16Block, encode_onpair16_block};
 use self::raw_block::{RAW_HEADER_NUM_BYTES, RawBlock, encode_raw_block};
-use crate::column_values::{CodecType, ColumnValues, load_u64_based_column_values};
 
 /// Kind of a block storing its values as is.
 const BLOCK_KIND_RAW: u8 = 0;
@@ -27,9 +26,6 @@ const BLOCK_KIND_ONPAIR16: u8 = 1;
 /// Blocks with fewer raw bytes than this are stored raw: an OnPair dictionary always contains the
 /// 256 single-byte tokens, which does not pay off on small blocks.
 const MIN_ONPAIR16_BLOCK_NUM_BYTES: usize = 4 << 10;
-
-/// Codecs considered for the code offsets and the byte offsets of a block.
-const OFFSETS_CODECS: [CodecType; 2] = [CodecType::Bitpacked, CodecType::BlockwiseLinear];
 
 /// Reads a little endian `u16` from the front of `bytes`, and advances `bytes` past it.
 ///
@@ -53,20 +49,6 @@ fn read_u32(bytes: &mut &[u8]) -> u32 {
     u32::from_le_bytes(*u32_bytes)
 }
 
-/// Loads `ColumnValues<u32>` with `expected_num_vals` values.
-///
-/// Panics if `bytes` is corrupted.
-fn load_offsets(bytes: OwnedBytes, expected_num_vals: u32) -> Arc<dyn ColumnValues<u32>> {
-    let offsets: Arc<dyn ColumnValues<u32>> =
-        load_u64_based_column_values::<u32>(bytes).expect("corrupted offsets in plain block");
-    assert_eq!(
-        offsets.num_vals(),
-        expected_num_vals,
-        "unexpected number of offsets in plain block"
-    );
-    offsets
-}
-
 /// Encodes the values of a block into `output`.
 ///
 /// `bytes` holds the `n` values of the block, concatenated. `offsets` has `n + 1` entries, with
@@ -74,7 +56,9 @@ fn load_offsets(bytes: OwnedBytes, expected_num_vals: u32) -> Arc<dyn ColumnValu
 ///
 /// The block is compressed with OnPair16, unless it is small or OnPair16 does not make it
 /// smaller. In that case, it is stored raw.
-pub(crate) fn encode_block(
+/// Public for benchmarks only: not part of the stable API.
+#[doc(hidden)]
+pub fn encode_block(
     bytes: &[u8],
     offsets: &[u32],
     output: &mut Vec<u8>,
@@ -100,7 +84,9 @@ pub(crate) fn encode_block(
 
 /// The decoded metadata of a block. All of the buffers are zero-copy views on the block bytes,
 /// except the dictionary offsets.
-pub(crate) enum PlainBlock {
+/// Public for benchmarks only: not part of the stable API.
+#[doc(hidden)]
+pub enum PlainBlock {
     OnPair16(OnPair16Block),
     Raw(RawBlock),
 }
@@ -109,7 +95,7 @@ impl PlainBlock {
     /// Opens a block holding `num_values` values.
     ///
     /// Panics if `bytes` is corrupted.
-    pub(crate) fn open(bytes: OwnedBytes, num_values: u32) -> PlainBlock {
+    pub fn open(bytes: OwnedBytes, num_values: u32) -> PlainBlock {
         assert!(!bytes.is_empty(), "empty plain block");
         let kind: u8 = bytes[0];
         match kind {
@@ -122,25 +108,17 @@ impl PlainBlock {
     /// Appends the bytes of the value at position `slot` in the block to `output`.
     ///
     /// Output is NOT cleared beforehand.
-    ///
-    /// `codes_buffer` is scratch space to contain the token codes.
-    pub(crate) fn append_value(
-        &self,
-        slot: u32,
-        codes_buffer: &mut Vec<u16>,
-        output: &mut Vec<u8>,
-    ) {
+    #[inline]
+    pub fn append_value(&self, slot: u32, output: &mut Vec<u8>) {
         match self {
-            PlainBlock::OnPair16(onpair16_block) => {
-                onpair16_block.append_value(slot, codes_buffer, output)
-            }
+            PlainBlock::OnPair16(onpair16_block) => onpair16_block.append_value(slot, output),
             PlainBlock::Raw(raw_block) => raw_block.append_value(slot, output),
         }
     }
 
     // TODO add a batched version
-    // pub(crate) fn append_value_batch(&self, slots: &[u32], codes_buffer: &mut Vec<u16>,
-    // concatenated_output: &mut Vec<u8>, ouput_lens: &[u32]);
+    // pub(crate) fn append_value_batch(&self, slots: &[u32], concatenated_output: &mut Vec<u8>,
+    // ouput_lens: &[u32]);
 }
 
 #[cfg(test)]
@@ -184,11 +162,10 @@ mod tests {
 
     fn decode_all(block_bytes: Vec<u8>, num_values: usize) -> Vec<Vec<u8>> {
         let block = PlainBlock::open(OwnedBytes::new(block_bytes), num_values as u32);
-        let mut codes_buffer = Vec::new();
         (0..num_values as u32)
             .map(|slot| {
                 let mut value = Vec::new();
-                block.append_value(slot, &mut codes_buffer, &mut value);
+                block.append_value(slot, &mut value);
                 value
             })
             .collect()

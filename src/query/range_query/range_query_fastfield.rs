@@ -1518,6 +1518,51 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_range_query_plain_codec_returns_error() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::{BytesOptions, STRING};
+
+        let mut schema_builder = Schema::builder();
+        let text_field =
+            schema_builder.add_text_field("text", STRING.set_fast_codec(StrColumnCodec::Plain));
+        let bytes_field = schema_builder.add_bytes_field(
+            "bytes",
+            BytesOptions::default()
+                .set_indexed()
+                .set_fast_codec(StrColumnCodec::Plain),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer
+            .add_document(doc!(text_field => "b", bytes_field => vec![2u8]))
+            .unwrap();
+        index_writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+
+        let text_range_query = RangeQuery::new(
+            Bound::Included(Term::from_field_text(text_field, "a")),
+            Bound::Included(Term::from_field_text(text_field, "c")),
+        );
+        let text_error = searcher.search(&text_range_query, &Count).unwrap_err();
+        assert!(
+            text_error.to_string().contains("plain codec"),
+            "{text_error}"
+        );
+
+        let bytes_range_query = RangeQuery::new(
+            Bound::Included(Term::from_field_bytes(bytes_field, &[1u8])),
+            Bound::Included(Term::from_field_bytes(bytes_field, &[3u8])),
+        );
+        let bytes_error = searcher.search(&bytes_range_query, &Count).unwrap_err();
+        assert!(
+            bytes_error.to_string().contains("plain codec"),
+            "{bytes_error}"
+        );
+    }
 }
 
 #[cfg(test)]

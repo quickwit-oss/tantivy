@@ -1,14 +1,21 @@
 use std::ops::BitOr;
 
+use columnar::StrColumnCodec;
 use serde::{Deserialize, Serialize};
 
 use super::text_options::{merge_fast_field_options, FastFieldTextOptions};
 use crate::schema::flags::{FastFlag, SchemaFlagList, StoredFlag};
 use crate::schema::{TextFieldIndexing, TextOptions};
+use crate::TantivyError;
 
 /// The `JsonObjectOptions` make it possible to
 /// configure how a json object field should be indexed and stored.
+///
+/// Invariant: the fast field codec, if any, is never `StrColumnCodec::Plain`.
+/// It is checked on deserialization (error) and in `From<TextOptions>` (panic).
+/// The other constructors and setters only produce the dictionary codec.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "UnvalidatedJsonObjectOptions")]
 pub struct JsonObjectOptions {
     stored: bool,
     // If set to some, int, date, f64 and text will be indexed.
@@ -17,7 +24,7 @@ pub struct JsonObjectOptions {
     // Store all field as fast fields with an optional tokenizer for text.
     #[serde(default)]
     #[serde(with = "super::text_options::fast_field_text_options_serde")]
-    pub(crate) fast: Option<FastFieldTextOptions>,
+    fast: Option<FastFieldTextOptions>,
     /// tantivy will generate paths to the different nodes of the json object
     /// both in:
     /// - the inverted index (for the terms)
@@ -44,6 +51,49 @@ pub struct JsonObjectOptions {
     /// `root.child.with.dot:hello`
     #[serde(default)]
     expand_dots_enabled: bool,
+}
+
+/// Wire format of `JsonObjectOptions`, before validation.
+///
+/// It must have the same fields and serde attributes as `JsonObjectOptions`.
+#[derive(Deserialize)]
+struct UnvalidatedJsonObjectOptions {
+    stored: bool,
+    indexing: Option<TextFieldIndexing>,
+    #[serde(default)]
+    #[serde(with = "super::text_options::fast_field_text_options_serde")]
+    fast: Option<FastFieldTextOptions>,
+    #[serde(default)]
+    expand_dots_enabled: bool,
+}
+
+/// Returns an error if the fast field options are not supported for JSON fields.
+fn validate_json_fast_field_options(
+    fast_field_options: Option<&FastFieldTextOptions>,
+) -> crate::Result<()> {
+    let Some(fast_field_options) = fast_field_options else {
+        return Ok(());
+    };
+    if fast_field_options.codec == StrColumnCodec::Plain {
+        return Err(TantivyError::InvalidArgument(
+            "the plain fast field codec is not supported for JSON fields".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+impl TryFrom<UnvalidatedJsonObjectOptions> for JsonObjectOptions {
+    type Error = TantivyError;
+
+    fn try_from(unvalidated: UnvalidatedJsonObjectOptions) -> crate::Result<Self> {
+        validate_json_fast_field_options(unvalidated.fast.as_ref())?;
+        Ok(JsonObjectOptions {
+            stored: unvalidated.stored,
+            indexing: unvalidated.indexing,
+            fast: unvalidated.fast,
+            expand_dots_enabled: unvalidated.expand_dots_enabled,
+        })
+    }
 }
 
 impl JsonObjectOptions {
@@ -139,8 +189,8 @@ impl JsonObjectOptions {
     /// from the dictionary.
     #[must_use]
     pub fn set_fast(mut self, tokenizer_name: impl ToString) -> Self {
-        let tokenizer = Some(tokenizer_name.to_string());
-        self.fast = Some(FastFieldTextOptions { tokenizer });
+        let fast_options = self.fast.get_or_insert_with(FastFieldTextOptions::default);
+        fast_options.tokenizer = Some(tokenizer_name.to_string());
         self
     }
 
@@ -149,7 +199,8 @@ impl JsonObjectOptions {
     /// Text values are recorded as is. This is the same as the `FAST` flag.
     #[must_use]
     pub fn set_fast_no_tokenizer(mut self) -> Self {
-        self.fast = Some(FastFieldTextOptions { tokenizer: None });
+        let fast_options = self.fast.get_or_insert_with(FastFieldTextOptions::default);
+        fast_options.tokenizer = None;
         self
     }
 
@@ -214,8 +265,15 @@ where
     }
 }
 
+/// # Panics
+///
+/// Panics if the text options use the plain fast field codec, as it is not supported for JSON
+/// fields.
 impl From<TextOptions> for JsonObjectOptions {
     fn from(text_options: TextOptions) -> Self {
+        if let Err(error) = validate_json_fast_field_options(text_options.fast.as_ref()) {
+            panic!("{error}");
+        }
         JsonObjectOptions {
             stored: text_options.is_stored(),
             indexing: text_options.get_indexing_options().cloned(),
@@ -292,5 +350,26 @@ mod tests {
             serde_json::to_value(options).unwrap()["fast"],
             serde_json::json!(true)
         );
+    }
+
+    #[test]
+    fn test_plain_codec_rejected_on_deserialization() {
+        let result: Result<JsonObjectOptions, _> = serde_json::from_value(serde_json::json!({
+            "stored": false,
+            "indexing": null,
+            "fast": { "codec": "plain" }
+        }));
+        let error = result.expect_err("the plain codec should be rejected for JSON fields");
+        assert!(
+            error.to_string().contains("not supported for JSON fields"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "not supported for JSON fields")]
+    fn test_plain_codec_text_options_panics() {
+        let plain_text_options = TextOptions::default().set_fast_codec(StrColumnCodec::Plain);
+        let _json_options: JsonObjectOptions = plain_text_options.into();
     }
 }

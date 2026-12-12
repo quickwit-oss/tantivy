@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{FloatCC, InstBuilder, IntCC, types};
 
-use super::add::{is_numerical, select_return_type, with_float_fallback};
+use super::add::{select_return_type, with_float_fallback};
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
 use crate::compile::{
     CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
@@ -83,7 +83,7 @@ impl FnCall for MinFnCall {
             .iter()
             .map(|arg| context.apply_types(arg, InferredTypeSet::singleton(return_type)))
             .collect::<Result<Vec<_>, _>>()?;
-        if args.iter().any(|arg| !is_numerical(arg.return_type)) {
+        if args.iter().any(|arg| !arg.return_type.is_numerical()) {
             return Ok(TypedExpr::none());
         }
         Ok(TypedExpr {

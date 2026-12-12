@@ -11,11 +11,20 @@ use crate::aggregation::f64_from_fastfield_u64;
 use crate::aggregation::value_source::{coerce_to_f64, ValueSource, ValueSourceDictionary};
 use crate::DocId;
 
+/// Maximum input dictionary size eligible for per-term-ord memoization ([`TermOrdResults`]).
+const TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 5_000_000;
+/// Byte size of each lazily allocated [`TermOrdResults`] page.
+const MEMO_PAGE_SIZE: usize = 4_096;
+/// Number of [`MemoSlot`]s per page.
+const MEMO_PAGE_ELEMS: usize = MEMO_PAGE_SIZE / std::mem::size_of::<MemoSlot>();
+// Keep `/` and `%` compiling to bit-shift and mask.
+const _: () = assert!(MEMO_PAGE_ELEMS.is_power_of_two());
+
 /// The value source of a jitexpr expression on a segment.
 ///
 /// Each input takes the first value of the doc. A doc without a value for an input gets null for
-/// that input. The expression is evaluated once per doc, and a null result means that the doc has
-/// no value. A doc therefore has at most one value.
+/// that input. The expression is logically evaluated once per doc, and a null result means that
+/// the doc has no value. A doc therefore has at most one value.
 ///
 /// Why the first value only: using all of the values of multivalued inputs would require
 /// evaluating the cartesian product of the values of the inputs, which explodes with several
@@ -23,6 +32,8 @@ use crate::DocId;
 ///
 /// Values use the monotonic `u64` mapping of fast fields. `Str` results are interned in a
 /// [`DynamicTermDictionary`] owned by the source: their values are term ords in first-seen order.
+/// Single-text-input expressions with small dictionaries are memoized per input term ord
+/// ([`TermOrdResults`]).
 pub(crate) struct JitExprValueSource {
     compiled_fn: CompiledFnCtx,
     /// The column type of the result type of `compiled_fn`.
@@ -34,6 +45,123 @@ pub(crate) struct JitExprValueSource {
     /// Reusable allocation for the arguments of `compiled_fn`, lent as a `Vec<VariableValue>` for
     /// each block.
     args: VersatileBuffer<VariableValue<'static>>,
+    evaluation: Evaluation,
+}
+
+/// How `compiled_fn` is evaluated on a segment.
+enum Evaluation {
+    /// Evaluates `compiled_fn` once per document (multi-input, non-`Str`, or large dictionaries).
+    PerDoc,
+    /// Evaluates `compiled_fn` at most once per distinct input `Str` term ord and reuses the
+    /// encoded result across documents.
+    PerTermOrd(TermOrdResults),
+}
+
+/// Per-term-ord memo of encoded results for a deterministic single-text-input expression.
+///
+/// Evaluated on first encounter of each term ord, preserving first-seen `Str` interning order.
+/// Uses lazily allocated 4 KiB pages (`MEMO_PAGE_ELEMS` slots) so selective queries on large
+/// dictionaries only allocate touched pages; null inputs use `no_value` (e.g. for `IS_NULL`).
+#[derive(Clone, Copy, Default)]
+enum MemoSlot {
+    #[default]
+    Unknown,
+    Value(Option<u64>),
+}
+
+struct TermOrdResults {
+    /// Directory of lazily allocated 4 KiB pages.
+    pages: Box<[Option<Box<[MemoSlot; MEMO_PAGE_ELEMS]>>]>,
+    /// Cached result for null inputs.
+    no_value: MemoSlot,
+}
+
+impl TermOrdResults {
+    fn new(num_terms: usize) -> TermOrdResults {
+        TermOrdResults {
+            pages: vec![None; num_terms.div_ceil(MEMO_PAGE_ELEMS)].into_boxed_slice(),
+            no_value: MemoSlot::Unknown,
+        }
+    }
+
+    #[inline]
+    fn is_unknown(&self, term_ord: u64) -> bool {
+        let idx = term_ord as usize;
+        self.pages[idx / MEMO_PAGE_ELEMS]
+            .as_deref()
+            .is_none_or(|page| matches!(page[idx % MEMO_PAGE_ELEMS], MemoSlot::Unknown))
+    }
+
+    #[inline]
+    fn get_or_create_page(&mut self, page_id: usize) -> &mut [MemoSlot; MEMO_PAGE_ELEMS] {
+        self.pages[page_id].get_or_insert_with(|| Box::new([MemoSlot::Unknown; MEMO_PAGE_ELEMS]))
+    }
+
+    #[inline]
+    fn get_slot_mut(&mut self, term_ord: u64) -> &mut MemoSlot {
+        let idx = term_ord as usize;
+        &mut self.get_or_create_page(idx / MEMO_PAGE_ELEMS)[idx % MEMO_PAGE_ELEMS]
+    }
+
+    /// Returns the memoized result for `input_value`, computing it with `eval` on first access.
+    #[inline]
+    fn get_or_eval(
+        &mut self,
+        input_value: Option<u64>,
+        eval: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        let slot: &mut MemoSlot = match input_value {
+            Some(ord) => self.get_slot_mut(ord),
+            None => &mut self.no_value,
+        };
+        if let MemoSlot::Value(val) = *slot {
+            return val;
+        }
+        let val = eval();
+        *slot = MemoSlot::Value(val);
+        val
+    }
+
+    fn clear(&mut self) {
+        for page in self.pages.iter_mut().flatten() {
+            page.fill(MemoSlot::Unknown);
+        }
+        self.no_value = MemoSlot::Unknown;
+    }
+}
+
+/// Evaluates a single-input `compiled_fn` on `value` and encodes its result.
+///
+/// # Safety
+///
+/// `compiled_fn` must take a single input whose type matches `value`.
+#[inline]
+unsafe fn eval_single_value(
+    compiled_fn: &mut CompiledFnCtx,
+    args: &mut VersatileBuffer<VariableValue<'static>>,
+    term_dictionary: &mut DynamicTermDictionary,
+    value: VariableValue<'_>,
+) -> Option<u64> {
+    let result_type: VarType = compiled_fn.result_type();
+    let mut args = args.borrow::<VariableValue>();
+    args.push(value);
+    // SAFETY: guaranteed by the caller.
+    let result: VariableValue = unsafe { compiled_fn.call(&args) };
+    // SAFETY: `result` has `compiled_fn.result_type()`.
+    unsafe { encode_result(result, result_type, term_dictionary) }
+}
+
+fn select_evaluation(inputs: &[InputColumn], max_num_terms: usize) -> Evaluation {
+    match inputs {
+        [input] => match input.num_terms() {
+            Some(num_terms) if num_terms <= max_num_terms => {
+                Evaluation::PerTermOrd(TermOrdResults::new(num_terms))
+            }
+            // Not a text input, or a large dictionary.
+            _ => Evaluation::PerDoc,
+        },
+        _ => Evaluation::PerDoc,
+    }
 }
 
 impl JitExprValueSource {
@@ -51,12 +179,14 @@ impl JitExprValueSource {
             assert_eq!(compiled_input.r#type, input.var_type());
         }
         let num_inputs = inputs.len();
+        let evaluation = select_evaluation(&inputs, TERM_ORD_RESULTS_MAX_NUM_TERMS);
         JitExprValueSource {
             compiled_fn,
             column_type,
             inputs,
             term_dictionary: DynamicTermDictionary::default(),
             args: VersatileBuffer::with_capacity(num_inputs),
+            evaluation,
         }
     }
 
@@ -72,19 +202,33 @@ impl JitExprValueSource {
             inputs,
             term_dictionary,
             args,
+            evaluation,
             ..
         } = self;
-        let result_type: VarType = compiled_fn.result_type();
-        let mut args = args.borrow::<VariableValue>();
-        // Each input is borrowed once: the values can borrow their input.
-        for input in inputs.iter_mut() {
-            args.push(input.value_for_doc(doc));
+        match evaluation {
+            Evaluation::PerTermOrd(results) => {
+                let input = &mut inputs[0];
+                let term_ord = input.first_value(doc);
+                results.get_or_eval(term_ord, || {
+                    let value = input.decode_single_str(term_ord);
+                    // SAFETY: `PerTermOrd` is only selected for a single `Str` input (see `new`).
+                    unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
+                })
+            }
+            Evaluation::PerDoc => {
+                let result_type: VarType = compiled_fn.result_type();
+                let mut args = args.borrow::<VariableValue>();
+                // Each input is borrowed once: the values can borrow their input.
+                for input in inputs.iter_mut() {
+                    args.push(input.value_for_doc(doc));
+                }
+                // SAFETY: `args` follow the compiled inputs, with their types (see `new`). The
+                // strings are borrowed from `inputs`, which are not modified during the call.
+                let result: VariableValue = unsafe { compiled_fn.call(&args) };
+                // SAFETY: `result` has the result type of the compiled function.
+                unsafe { encode_result(result, result_type, term_dictionary) }
+            }
         }
-        // SAFETY: `args` follow the compiled inputs, with their types (see `new`). The strings
-        // are borrowed from `inputs`, which are not modified during the call.
-        let result: VariableValue = unsafe { compiled_fn.call(&args) };
-        // SAFETY: `result` has the result type of the compiled function.
-        unsafe { encode_result(result, result_type, term_dictionary) }
     }
 
     /// Returns the variable name and the column index of each input.
@@ -123,32 +267,52 @@ impl ValueSource for JitExprValueSource {
     ) -> Cardinality {
         values.clear();
         docids.clear();
-        for input in &mut self.inputs {
-            input.load_block(docs);
-        }
         let JitExprValueSource {
             compiled_fn,
             inputs,
             term_dictionary,
             args,
+            evaluation,
             ..
         } = self;
-        let result_type: VarType = compiled_fn.result_type();
-        let mut args = args.borrow::<VariableValue>();
-        for (doc_pos, &doc) in docs.iter().enumerate() {
-            args.clear();
-            for input in inputs.iter() {
-                args.push(input.value(doc_pos));
+        match evaluation {
+            Evaluation::PerTermOrd(results) => {
+                let input = &mut inputs[0];
+                input.load_block_ords(docs, |ord| results.is_unknown(ord));
+                for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
+                    let value_opt = results.get_or_eval(term_ord, || {
+                        let value = input.get_decoded_str(term_ord);
+                        // SAFETY: `PerTermOrd` is only selected for a single `Str` input.
+                        unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
+                    });
+                    if let Some(value) = value_opt {
+                        values.push(value);
+                        docids.push(doc);
+                    }
+                }
             }
-            // SAFETY: `args` follow the compiled inputs, with their types (see `new`). The strings
-            // are borrowed from `inputs`, which are not modified during the call.
-            let result: VariableValue = unsafe { compiled_fn.call(&args) };
-            // SAFETY: `result` has the result type of the compiled function.
-            let value_opt: Option<u64> =
-                unsafe { encode_result(result, result_type, term_dictionary) };
-            if let Some(value) = value_opt {
-                values.push(value);
-                docids.push(doc);
+            Evaluation::PerDoc => {
+                for input in inputs.iter_mut() {
+                    input.load_block(docs);
+                }
+                let result_type: VarType = compiled_fn.result_type();
+                let mut args = args.borrow::<VariableValue>();
+                for (doc_pos, &doc) in docs.iter().enumerate() {
+                    args.clear();
+                    for input in inputs.iter() {
+                        args.push(input.value(doc_pos));
+                    }
+                    // SAFETY: `args` follow the compiled inputs, with their types (see `new`). The
+                    // strings are borrowed from `inputs`, which are not modified during the call.
+                    let result: VariableValue = unsafe { compiled_fn.call(&args) };
+                    // SAFETY: `result` has the result type of the compiled function.
+                    let value_opt: Option<u64> =
+                        unsafe { encode_result(result, result_type, term_dictionary) };
+                    if let Some(value) = value_opt {
+                        values.push(value);
+                        docids.push(doc);
+                    }
+                }
             }
         }
         if values.len() == docs.len() {
@@ -174,6 +338,11 @@ impl ValueSource for JitExprValueSource {
         debug_assert!(coerced_fn.inputs() == self.compiled_fn.inputs());
         self.compiled_fn = coerced_fn.context();
         self.column_type = ColumnType::F64;
+        // Memoized results are encoded for the previous result type.
+        match &mut self.evaluation {
+            Evaluation::PerTermOrd(results) => results.clear(),
+            Evaluation::PerDoc => {}
+        }
         self
     }
 
@@ -451,6 +620,217 @@ mod tests {
                 .collect();
             assert_eq!(single_doc_values, expected, "expression `{expression}`");
             assert_eq!(single_doc_values[2], None, "doc 2 has no value");
+        }
+    }
+
+    fn open_value_source(index: &Index, expression: &str) -> JitExprValueSource {
+        let provider =
+            JitExprValueSourceProvider::new(jitexpr::ast::deserialize(expression).unwrap())
+                .unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        match provider
+            .open_segment(searcher.segment_reader(0), None)
+            .unwrap()
+        {
+            JitExprSegmentSource::Variable(source) => source,
+            _ => panic!("expected a variable source for `{expression}`"),
+        }
+    }
+
+    #[test]
+    fn test_term_ord_results_is_limited_to_a_single_small_text_input() {
+        let small = create_index(&["b", "a", "b", "c"], &[]);
+        assert!(matches!(
+            open_value_source(&small, "(UPPER label)").evaluation,
+            Evaluation::PerTermOrd(_)
+        ));
+        // A numeric input.
+        assert!(matches!(
+            open_value_source(&small, "(ADD number 1u64)").evaluation,
+            Evaluation::PerDoc
+        ));
+        // Several inputs.
+        assert!(matches!(
+            open_value_source(&small, r#"(IF (EQ number 1u64) label "x")"#).evaluation,
+            Evaluation::PerDoc
+        ));
+        // At and above the dictionary size limit (`small` has 3 distinct terms: "a", "b", "c").
+        let single_text = open_value_source(&small, "(UPPER label)");
+        assert!(matches!(
+            select_evaluation(&single_text.inputs, 3),
+            Evaluation::PerTermOrd(_)
+        ));
+        assert!(matches!(
+            select_evaluation(&single_text.inputs, 2),
+            Evaluation::PerDoc
+        ));
+    }
+
+    #[test]
+    fn test_term_ord_results_matches_per_doc_evaluation() {
+        let index = create_index(&["b_1", "a_2", "b_1", "c", "a_2", "b_1", "c"], &[3, 5]);
+        let expressions = [
+            "(UPPER label)",
+            r#"(REGEXP_EXTRACT label "^([^_]+)_" 1u64)"#,
+            r#"(EQ label "b_1")"#,
+            "(IS_NULL label)",
+            r#"(IF (EQ label "a_2") 1i64 2i64)"#,
+        ];
+        let blocks: [&[DocId]; 3] = [&[0, 1, 2, 3], &[4, 5, 6], &[6, 0, 3, 1]];
+        for expression in expressions {
+            let mut memoized = open_value_source(&index, expression);
+            assert!(
+                matches!(memoized.evaluation, Evaluation::PerTermOrd(_)),
+                "`{expression}`"
+            );
+            let mut per_doc = open_value_source(&index, expression);
+            per_doc.evaluation = Evaluation::PerDoc;
+            for docs in blocks {
+                assert_eq!(
+                    load_block(&mut memoized, docs),
+                    load_block(&mut per_doc, docs),
+                    "`{expression}` on {docs:?}"
+                );
+            }
+            for doc in 0..7 {
+                assert_eq!(
+                    memoized.eval_single_doc(doc),
+                    per_doc.eval_single_doc(doc),
+                    "`{expression}` on doc {doc}"
+                );
+            }
+            if memoized.column_type == ColumnType::Str {
+                // Same terms, interned in the same first-seen order.
+                let num_terms = per_doc.term_dictionary.num_terms();
+                assert_eq!(memoized.term_dictionary.num_terms(), num_terms);
+                let all_ords: Vec<u64> = (0..num_terms).collect();
+                assert_eq!(
+                    terms(&memoized, &all_ords),
+                    terms(&per_doc, &all_ords),
+                    "`{expression}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_term_ord_results_null_input() {
+        let index = create_index(&["a", "b", "a"], &[1]);
+        let mut source = open_value_source(&index, "(IS_NULL label)");
+        assert!(matches!(source.evaluation, Evaluation::PerTermOrd(_)));
+        // Doc 1 has no label. The second block only reads memoized results.
+        for _ in 0..2 {
+            let (cardinality, values, _) = load_block(&mut source, &[0, 1, 2]);
+            assert_eq!(cardinality, Cardinality::Full);
+            assert_eq!(values, vec![0, 1, 0]);
+        }
+        // A null result for a null input.
+        let mut source = open_value_source(&index, "(UPPER label)");
+        let (cardinality, values, docids) = load_block(&mut source, &[0, 1, 2]);
+        assert_eq!(cardinality, Cardinality::Optional);
+        assert_eq!(values, vec![0, 0]);
+        assert_eq!(docids, vec![0, 2]);
+    }
+
+    #[test]
+    fn test_to_f64_after_memoized_block() {
+        let index = create_index(&["a", "b", "a"], &[]);
+        let mut source = open_value_source(&index, r#"(IF (EQ label "a") 1i64 2i64)"#);
+        assert!(matches!(source.evaluation, Evaluation::PerTermOrd(_)));
+        // Memoizes the `i64` encodings.
+        let (_, values, _) = load_block(&mut source, &[0, 1, 2]);
+        let decoded: Vec<i64> = values.iter().map(|value| i64::from_u64(*value)).collect();
+        assert_eq!(decoded, vec![1, 2, 1]);
+        let mut source = Box::new(source).to_f64();
+        assert_eq!(source.column_type(), ColumnType::F64);
+        let (_, values, _) = load_block(&mut *source, &[0, 1, 2]);
+        let decoded: Vec<f64> = values.iter().map(|value| f64::from_u64(*value)).collect();
+        assert_eq!(decoded, vec![1.0, 2.0, 1.0]);
+    }
+
+    #[test]
+    fn test_term_ord_results_with_cached_term_resolver() {
+        // More than `FULL_DECODE_MAX_NUM_TERMS` (1024) but <= `TERM_ORD_RESULTS_MAX_NUM_TERMS`:
+        // exercises `TermResolver::Cached` together with `Evaluation::PerTermOrd`.
+        let mut schema_builder = Schema::builder();
+        let label = schema_builder.add_text_field("label", STRING | FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_with_num_threads(1, 50_000_000).unwrap();
+        let num_terms = 1_500u32;
+        for i in 0..num_terms {
+            writer
+                .add_document(doc!(label => format!("term_{i:04}")))
+                .unwrap();
+        }
+        // Duplicate some terms and add a null doc.
+        writer.add_document(doc!()).unwrap();
+        writer.add_document(doc!(label => "term_0042")).unwrap();
+        writer.commit().unwrap();
+        assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
+
+        let mut memoized = open_value_source(&index, "(UPPER label)");
+        assert!(matches!(memoized.evaluation, Evaluation::PerTermOrd(_)));
+        assert!(memoized.inputs[0].is_cached_terms());
+        // Pages are lazily allocated: none allocated before the first non-null lookup.
+        if let Evaluation::PerTermOrd(ref results) = memoized.evaluation {
+            assert!(results.pages.iter().all(Option::is_none));
+        }
+        let mut per_doc = open_value_source(&index, "(UPPER label)");
+        per_doc.evaluation = Evaluation::PerDoc;
+
+        let blocks: [&[DocId]; 3] = [
+            &[1400, 10, 1500, 42, 10],
+            &[1501, 42, 1400, 777],
+            &[1500, 1501],
+        ];
+        for docs in blocks {
+            assert_eq!(
+                load_block(&mut memoized, docs),
+                load_block(&mut per_doc, docs),
+                "on {docs:?}"
+            );
+        }
+        // Also exercise `eval_single_doc` on `TermResolver::Cached` (unmemoized, memoized, null).
+        for doc in [500, 1400, 1500, 500] {
+            assert_eq!(
+                memoized.eval_single_doc(doc),
+                per_doc.eval_single_doc(doc),
+                "eval_single_doc on doc {doc}"
+            );
+        }
+        let num_out = per_doc.term_dictionary.num_terms();
+        let all_ords: Vec<u64> = (0..num_out).collect();
+        assert_eq!(terms(&memoized, &all_ords), terms(&per_doc, &all_ords));
+        // Only touched 256-slot pages (0, 1, 3, 5 out of 6) should be allocated.
+        if let Evaluation::PerTermOrd(ref results) = memoized.evaluation {
+            let allocated = results.pages.iter().filter(|p| p.is_some()).count();
+            assert_eq!(allocated, 4);
+            assert_eq!(results.pages.len(), 6);
+        }
+    }
+
+    #[test]
+    fn test_term_ord_results_output_collision_and_empty_dict() {
+        // Distinct input terms collapsing to the same output string preserve first-seen ord.
+        let index = create_index(&["b", "a", "A", "B", "a"], &[]);
+        let mut memoized = open_value_source(&index, "(UPPER label)");
+        let mut per_doc = open_value_source(&index, "(UPPER label)");
+        per_doc.evaluation = Evaluation::PerDoc;
+        assert_eq!(
+            load_block(&mut memoized, &[0, 1, 2, 3, 4]),
+            load_block(&mut per_doc, &[0, 1, 2, 3, 4])
+        );
+        assert_eq!(terms(&memoized, &[0, 1]), vec!["B", "A"]);
+
+        // Empty text column (`num_terms == 0`): pages slice is empty and null slot works.
+        let empty_index = create_index(&["x", "y"], &[0, 1]);
+        let mut source = open_value_source(&empty_index, "(IS_NULL label)");
+        assert!(matches!(source.evaluation, Evaluation::PerTermOrd(_)));
+        let (cardinality, values, _) = load_block(&mut source, &[0, 1]);
+        assert_eq!(cardinality, Cardinality::Full);
+        assert_eq!(values, vec![1, 1]);
+        if let Evaluation::PerTermOrd(ref results) = source.evaluation {
+            assert!(results.pages.is_empty());
         }
     }
 

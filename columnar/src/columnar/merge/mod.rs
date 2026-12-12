@@ -1,8 +1,10 @@
 mod merge_dict_column;
 mod merge_mapping;
+#[cfg(feature = "plain_codec")]
+mod merge_plain_column;
 mod term_merger;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
@@ -13,9 +15,9 @@ pub use merge_mapping::{MergeRowOrder, ShuffleMergeOrder, StackMergeOrder};
 use super::writer::ColumnarSerializer;
 use crate::column::{serialize_column_mappable_to_u64, serialize_column_mappable_to_u128};
 use crate::column_values::MergedColumnValues;
-use crate::columnar::ColumnarReader;
-use crate::columnar::merge::merge_dict_column::merge_bytes_or_str_column;
+use crate::columnar::merge::merge_dict_column::merge_dict_column;
 use crate::columnar::writer::CompatibleNumericalTypes;
+use crate::columnar::{ColumnTypeAndCodec, ColumnarReader, StrColumnCodec};
 use crate::dynamic_column::DynamicColumn;
 use crate::{
     BytesColumn, Column, ColumnIndex, ColumnType, ColumnValues, DynamicColumnHandle, NumericalType,
@@ -29,9 +31,7 @@ use crate::{
 /// In practise, today, only Numerical columns are coerced into one type today.
 ///
 /// See also [README.md].
-///
-/// The ordering has to match the ordering of the variants in [ColumnType].
-#[derive(Copy, Clone, Eq, PartialOrd, Ord, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub(crate) enum ColumnTypeCategory {
     Numerical,
     Bytes,
@@ -74,9 +74,39 @@ impl From<ColumnType> for ColumnTypeCategory {
 ///
 /// Reminder: a string and a numerical column may bare the same column name. This is not
 /// considered a conflict.
+///
+/// Required columns use the dictionary codec. See [`merge_columnar_with_codecs`].
 pub fn merge_columnar(
     columnar_readers: &[&ColumnarReader],
     required_columns: &[(String, ColumnType)],
+    merge_row_order: MergeRowOrder,
+    output: &mut impl io::Write,
+) -> io::Result<()> {
+    let required_columns_with_codecs: Vec<(String, ColumnTypeAndCodec)> = required_columns
+        .iter()
+        .map(|(column_name, column_type)| {
+            let column_type_and_codec =
+                ColumnTypeAndCodec::new(*column_type, StrColumnCodec::Dictionary)
+                    .expect("the dictionary codec is valid for every column type");
+            (column_name.clone(), column_type_and_codec)
+        })
+        .collect();
+    merge_columnar_with_codecs(
+        columnar_readers,
+        &required_columns_with_codecs,
+        merge_row_order,
+        output,
+    )
+}
+
+/// Same as [`merge_columnar`], with a codec for each required column.
+///
+/// A merged `Str` or `Bytes` column is plain-encoded if at least one of its inputs is plain, or
+/// if it is required with the plain codec. Dictionary encoded inputs are then converted. A plain
+/// input is never converted to the dictionary codec.
+pub fn merge_columnar_with_codecs(
+    columnar_readers: &[&ColumnarReader],
+    required_columns: &[(String, ColumnTypeAndCodec)],
     merge_row_order: MergeRowOrder,
     output: &mut impl io::Write,
 ) -> io::Result<()> {
@@ -86,9 +116,49 @@ pub fn merge_columnar(
         .map(|reader| reader.num_docs())
         .collect::<Vec<u32>>();
 
-    let columns_to_merge = group_columns_for_merge(columnar_readers, required_columns)?;
-    for res in columns_to_merge {
-        let ((column_name, _column_type_category), grouped_columns) = res;
+    let columns_to_merge: HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle> =
+        group_columns_for_merge(columnar_readers, required_columns)?;
+
+    // The serializer requires the columns in the order of their keys in the sstable.
+    // The keys takes the form: (column name, type_code).
+    //
+    // The type code is a 8bit code that contains both the column type and its codec.
+    // At this point, we do not really know what the column type will be, if the column is
+    // numerical. (Later, we will open the actual columns and identify the right destination
+    // column type based on min/max.)
+    //
+    // However, we know there will be only one numerical column for a given name, and we know f64,
+    // i64, u64 are at the same position in the ordering.
+    //
+    // That's exactly what merge_key_code does.
+    //
+    // Therefore, computing the type code as if any numerical type will be `i64` gives us the right
+    // order.
+    let mut columns_to_merge: Vec<(
+        String,
+        ColumnTypeCategory,
+        StrColumnCodec,
+        GroupedColumnsHandle,
+    )> = columns_to_merge
+        .into_iter()
+        .map(|((column_name, column_type_category), grouped_columns)| {
+            let codec = grouped_columns.str_codec_after_merge();
+            (column_name, column_type_category, codec, grouped_columns)
+        })
+        .collect();
+    columns_to_merge.sort_by(|left, right| {
+        let left_key = (&left.0, merge_key_code(left.1, left.2));
+        let right_key = (&right.0, merge_key_code(right.1, right.2));
+        left_key.cmp(&right_key)
+    });
+    for (column_name, _column_type_category, codec, grouped_columns) in columns_to_merge {
+        #[cfg(not(feature = "plain_codec"))]
+        if codec == StrColumnCodec::Plain {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "merging plain-encoded columns requires the `plain_codec` feature",
+            ));
+        }
         let grouped_columns = grouped_columns.open(&merge_row_order)?;
         if grouped_columns.is_empty() {
             continue;
@@ -101,10 +171,18 @@ pub fn merge_columnar(
         assert_eq!(columns.len(), columnar_readers.len());
         coerce_columns(column_type_after_merge, &mut columns)?;
 
+        // `str_codec_after_merge` is `Dictionary` for the columns other than `Str` and `Bytes`.
+        let column_type_and_codec = ColumnTypeAndCodec::new(column_type_after_merge, codec)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the plain codec is only supported for str and bytes columns",
+                )
+            })?;
         let mut column_serializer =
-            serializer.start_serialize_column(column_name.as_bytes(), column_type_after_merge);
+            serializer.start_serialize_column(column_name.as_bytes(), column_type_and_codec);
         merge_column(
-            column_type_after_merge,
+            column_type_and_codec,
             &num_docs_per_columnar,
             columns,
             &merge_row_order,
@@ -130,19 +208,38 @@ fn dynamic_column_to_u64_monotonic(dynamic_column: DynamicColumn) -> Option<Colu
     }
 }
 
+/// Returns the key code of the merged column of a category, used to sort the merged columns.
+///
+/// For the numerical category, the actual numerical type is only known after opening the
+/// columns. Any numerical code works will give us the right order, because the numerical
+/// types are grouped together.
+///
+/// `codec` is only used for the `Bytes` and `Str` categories.
+fn merge_key_code(column_type_category: ColumnTypeCategory, codec: StrColumnCodec) -> u8 {
+    let column_type_and_codec = match column_type_category {
+        ColumnTypeCategory::Numerical => ColumnTypeAndCodec::I64,
+        ColumnTypeCategory::Bytes => ColumnTypeAndCodec::Bytes(codec),
+        ColumnTypeCategory::Str => ColumnTypeAndCodec::Str(codec),
+        ColumnTypeCategory::Bool => ColumnTypeAndCodec::Bool,
+        ColumnTypeCategory::IpAddr => ColumnTypeAndCodec::IpAddr,
+        ColumnTypeCategory::DateTime => ColumnTypeAndCodec::DateTime,
+    };
+    column_type_and_codec.to_code()
+}
+
 fn merge_column(
-    column_type: ColumnType,
+    column_type_and_codec: ColumnTypeAndCodec,
     num_docs_per_column: &[u32],
     columns_to_merge: Vec<Option<DynamicColumn>>,
     merge_row_order: &MergeRowOrder,
     wrt: &mut impl io::Write,
 ) -> io::Result<()> {
-    match column_type {
-        ColumnType::I64
-        | ColumnType::U64
-        | ColumnType::F64
-        | ColumnType::DateTime
-        | ColumnType::Bool => {
+    match column_type_and_codec {
+        ColumnTypeAndCodec::I64
+        | ColumnTypeAndCodec::U64
+        | ColumnTypeAndCodec::F64
+        | ColumnTypeAndCodec::DateTime
+        | ColumnTypeAndCodec::Bool => {
             let mut column_indexes: Vec<ColumnIndex> = Vec::with_capacity(columns_to_merge.len());
             let mut column_values: Vec<Option<Arc<dyn ColumnValues>>> =
                 Vec::with_capacity(columns_to_merge.len());
@@ -169,7 +266,7 @@ fn merge_column(
             };
             serialize_column_mappable_to_u64(merged_column_index, &merge_column_values, wrt)?;
         }
-        ColumnType::IpAddr => {
+        ColumnTypeAndCodec::IpAddr => {
             let mut column_indexes: Vec<ColumnIndex> = Vec::with_capacity(columns_to_merge.len());
             let mut column_values: Vec<Option<Arc<dyn ColumnValues<Ipv6Addr>>>> =
                 Vec::with_capacity(columns_to_merge.len());
@@ -197,7 +294,49 @@ fn merge_column(
 
             serialize_column_mappable_to_u128(merged_column_index, &merge_column_values, wrt)?;
         }
-        ColumnType::Bytes | ColumnType::Str => {
+        #[cfg(feature = "plain_codec")]
+        ColumnTypeAndCodec::Bytes(StrColumnCodec::Plain)
+        | ColumnTypeAndCodec::Str(StrColumnCodec::Plain) => {
+            use merge_plain_column::{MergePlainInputColumn, merge_plain_column};
+            let mut column_indexes: Vec<ColumnIndex> = Vec::with_capacity(columns_to_merge.len());
+            let mut inputs: Vec<Option<MergePlainInputColumn>> =
+                Vec::with_capacity(columns_to_merge.len());
+            for (i, dynamic_column_opt) in columns_to_merge.into_iter().enumerate() {
+                let input_opt = match dynamic_column_opt {
+                    Some(DynamicColumn::Str(str_column)) => {
+                        Some(MergePlainInputColumn::from_dictionary(str_column.into())?)
+                    }
+                    Some(DynamicColumn::Bytes(bytes_column)) => {
+                        Some(MergePlainInputColumn::from_dictionary(bytes_column)?)
+                    }
+                    Some(DynamicColumn::PlainStr(plain_str_column)) => {
+                        Some(MergePlainInputColumn::from_plain(plain_str_column.into()))
+                    }
+                    Some(DynamicColumn::PlainBytes(plain_bytes_column)) => {
+                        Some(MergePlainInputColumn::from_plain(plain_bytes_column))
+                    }
+                    _ => None,
+                };
+                let column_index = match &input_opt {
+                    Some(input) => input.column_index.clone(),
+                    None => ColumnIndex::Empty {
+                        num_docs: num_docs_per_column[i],
+                    },
+                };
+                column_indexes.push(column_index);
+                inputs.push(input_opt);
+            }
+            let merged_column_index =
+                crate::column_index::merge_column_index(&column_indexes[..], merge_row_order);
+            merge_plain_column(merged_column_index, inputs, merge_row_order, wrt)?;
+        }
+        #[cfg(not(feature = "plain_codec"))]
+        ColumnTypeAndCodec::Bytes(StrColumnCodec::Plain)
+        | ColumnTypeAndCodec::Str(StrColumnCodec::Plain) => {
+            unreachable!("`merge_columnar_with_codecs` rejects plain columns without the feature")
+        }
+        ColumnTypeAndCodec::Bytes(StrColumnCodec::Dictionary)
+        | ColumnTypeAndCodec::Str(StrColumnCodec::Dictionary) => {
             let mut column_indexes: Vec<ColumnIndex> = Vec::with_capacity(columns_to_merge.len());
             let mut bytes_columns: Vec<Option<BytesColumn>> =
                 Vec::with_capacity(columns_to_merge.len());
@@ -213,10 +352,7 @@ fn merge_column(
                     }
                     #[cfg(feature = "plain_codec")]
                     Some(DynamicColumn::PlainStr(_) | DynamicColumn::PlainBytes(_)) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "merging plain-encoded columns is not supported",
-                        ));
+                        unreachable!("a plain input makes the merged column plain");
                     }
                     _ => {
                         column_indexes.push(ColumnIndex::Empty {
@@ -228,7 +364,7 @@ fn merge_column(
             }
             let merged_column_index =
                 crate::column_index::merge_column_index(&column_indexes[..], merge_row_order);
-            merge_bytes_or_str_column(merged_column_index, &bytes_columns, merge_row_order, wrt)?;
+            merge_dict_column(merged_column_index, &bytes_columns, merge_row_order, wrt)?;
         }
     }
     Ok(())
@@ -277,6 +413,8 @@ impl GroupedColumns {
 
 struct GroupedColumnsHandle {
     required_column_type: Option<ColumnType>,
+    /// True if the column is required with the plain codec.
+    is_required_plain: bool,
     columns: Vec<Option<DynamicColumnHandle>>,
 }
 
@@ -284,7 +422,23 @@ impl GroupedColumnsHandle {
     fn new(num_columnars: usize) -> Self {
         GroupedColumnsHandle {
             required_column_type: None,
+            is_required_plain: false,
             columns: vec![None; num_columnars],
+        }
+    }
+
+    /// Returns the codec of the merged column: plain if it is required plain, or if one of the
+    /// inputs is plain (even if all of its rows are deleted by the merge).
+    fn str_codec_after_merge(&self) -> StrColumnCodec {
+        let has_plain_input = self
+            .columns
+            .iter()
+            .flatten()
+            .any(|handle| handle.str_codec() == Some(StrColumnCodec::Plain));
+        if self.is_required_plain || has_plain_input {
+            StrColumnCodec::Plain
+        } else {
+            StrColumnCodec::Dictionary
         }
     }
     fn open(self, merge_row_order: &MergeRowOrder) -> io::Result<GroupedColumns> {
@@ -316,8 +470,10 @@ impl GroupedColumnsHandle {
         self.columns[columnar_id] = Some(column);
     }
 
-    /// Force the existence of a column, as well as its type.
-    fn require_type(&mut self, required_type: ColumnType) -> io::Result<()> {
+    /// Force the existence of a column, as well as its type and codec.
+    fn require_type(&mut self, required_type_and_codec: ColumnTypeAndCodec) -> io::Result<()> {
+        self.is_required_plain |= required_type_and_codec.is_plain();
+        let required_type = required_type_and_codec.column_type();
         if let Some(existing_required_type) = self.required_column_type {
             if existing_required_type == required_type {
                 // This was just a duplicate in the `required_columns`.
@@ -402,24 +558,28 @@ fn is_empty_after_merge(
     }
 }
 
-/// Iterates over the columns of the columnar readers, grouped by column name.
+/// Groups the columns of the columnar readers by column name and type category.
 /// Key functionality is that `open` of the Columns is done lazy per group.
+///
+/// The groups are not ordered: see `merge_columnar_with_codecs` for the serialization order.
 fn group_columns_for_merge<'a>(
     columnar_readers: &'a [&'a ColumnarReader],
-    required_columns: &'a [(String, ColumnType)],
-) -> io::Result<BTreeMap<(String, ColumnTypeCategory), GroupedColumnsHandle>> {
-    let mut columns: BTreeMap<(String, ColumnTypeCategory), GroupedColumnsHandle> = BTreeMap::new();
+    required_columns: &'a [(String, ColumnTypeAndCodec)],
+) -> io::Result<HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle>> {
+    let mut columns: HashMap<(String, ColumnTypeCategory), GroupedColumnsHandle> = HashMap::new();
 
-    for &(ref column_name, column_type) in required_columns {
+    for &(ref column_name, column_type_and_codec) in required_columns {
         columns
-            .entry((column_name.clone(), column_type.into()))
+            .entry((
+                column_name.clone(),
+                column_type_and_codec.column_type().into(),
+            ))
             .or_insert_with(|| GroupedColumnsHandle::new(columnar_readers.len()))
-            .require_type(column_type)?;
+            .require_type(column_type_and_codec)?;
     }
 
     for (columnar_id, columnar_reader) in columnar_readers.iter().enumerate() {
         let column_name_and_handle = columnar_reader.iter_columns()?;
-
         for (column_name, handle) in column_name_and_handle {
             let column_category: ColumnTypeCategory = handle.column_type().into();
             columns
