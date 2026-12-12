@@ -150,3 +150,125 @@ impl Surface for Sphere {
         brute_force_contains_source(point, len, vertex, origin_inside)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use num_rational::BigRational;
+    use num_traits::ToPrimitive;
+
+    use super::*;
+    use crate::spatial::s2coords::{face_uv_to_xyz, ij_to_st_min};
+    use crate::spatial::s2padded_cell::S2PaddedCell;
+
+    #[test]
+    fn test_point_location_against_exact_uv() {
+        let rational = |x| BigRational::from_float(x).unwrap();
+        let zero = rational(0.0);
+        let epsilon = rational(f64::EPSILON);
+        // Division contributes eps/4, inverse projection 2*eps after forward
+        // propagation, and rounded cell bounds 5*eps/6. This is not a distance tolerance.
+        let bound = &epsilon * BigRational::new(37.into(), 12.into());
+        let mut maximum = zero.clone();
+        let mut worst = None;
+        let mut count = 0;
+        let mut faces = [0; 6];
+        let mut observe = |point: [f64; 3]| {
+            let cell = Sphere::cell_id_from_point(&point);
+            let rect = S2PaddedCell::<Sphere>::new(cell, 0.0).bound();
+            let [x, y, z] = point;
+            let (u, v, w) = match cell.face() {
+                0 => (y, z, x),
+                1 => (-x, z, y),
+                2 => (-x, -y, z),
+                3 => (-z, -y, -x),
+                4 => (-z, x, -y),
+                _ => (y, x, -z),
+            };
+            assert!(w > 0.0);
+            for (axis, numerator) in [u, v].into_iter().enumerate() {
+                let exact = rational(numerator) / rational(w);
+                let displacement = (rational(rect[axis].lo()) - &exact)
+                    .max(&exact - rational(rect[axis].hi()))
+                    .max(zero.clone());
+                assert!(
+                    displacement <= bound,
+                    "point={point:?}, cell={:016x}, axis={axis}, error={displacement}",
+                    cell.0
+                );
+                if displacement > maximum {
+                    maximum = displacement;
+                    worst = Some((point.map(f64::to_bits), cell.0, axis));
+                }
+            }
+            count += 1;
+            faces[cell.face() as usize] += 1;
+        };
+
+        let limit = 1 << 30;
+        let mut indices = vec![
+            0,
+            1,
+            2,
+            127,
+            1 << 20,
+            1 << 28,
+            (1 << 29) - 2,
+            (1 << 29) - 1,
+            1 << 29,
+            (1 << 29) + 1,
+            (1 << 29) + 2,
+            3 << 28,
+            limit - (1 << 20),
+            limit - 128,
+            limit - 2,
+            limit - 1,
+            limit,
+        ];
+        let mut state = 0x68043_u64;
+        for _ in 0..32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            indices.push(((state >> 32) % (limit as u64 + 1)) as i32);
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        let step = |mut value: f64, offset: i32| {
+            for _ in 0..offset.unsigned_abs() {
+                value = if offset < 0 {
+                    value.next_down()
+                } else {
+                    value.next_up()
+                };
+            }
+            value
+        };
+        for face in 0..6 {
+            for &index in &indices {
+                let boundary = Sphere::st_to_uv(ij_to_st_min(index));
+                for offset in -2..=2 {
+                    let u = step(boundary, offset);
+                    let v = step(boundary, -offset);
+                    for (u, v) in [(u, v), (u, -v), (u, 0.375), (0.375, u)] {
+                        let point = face_uv_to_xyz(face, u, v);
+                        observe(point);
+                        observe(point.map(|x| x * 0.625));
+                        observe(point.map(|x| x * 1.75));
+                        observe(normalize(&point));
+                    }
+                }
+            }
+            for u in [0.0, -0.0] {
+                for v in [0.0, -0.0] {
+                    observe(face_uv_to_xyz(face, u, v));
+                }
+            }
+        }
+        assert!(faces.iter().all(|&count| count > 0));
+        assert!(maximum > zero);
+        let in_epsilon = maximum / epsilon;
+        eprintln!(
+            "point-location controls: {count} points; maximum UV displacement {} eps (exact \
+             {in_epsilon}); worst {worst:?}",
+            in_epsilon.to_f64().unwrap()
+        );
+    }
+}

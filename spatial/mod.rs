@@ -26,6 +26,8 @@ pub mod crossings;
 pub mod delta;
 pub mod distance;
 mod distance_boundary;
+mod distance_bounds;
+mod distance_tree;
 pub mod edge_crosser;
 pub mod edge_provider;
 pub mod edge_reader;

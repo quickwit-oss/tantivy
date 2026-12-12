@@ -1,8 +1,8 @@
 //! Find indexed geometries within a distance of the query geometry.
 //!
-//! A covering descent searches the query interior, and a flood at one cell level searches
-//! around its boundary. Index cells can be larger than flood cells, so a cell overlap only
-//! identifies candidates. Containment and edge distances determine which geometries match.
+//! A covering descent searches the query interior. A uniform flood or an experimental
+//! occupied-range walk searches around its boundary. Cell overlap only identifies
+//! candidates. Containment and edge distances determine which geometries match.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
@@ -14,7 +14,9 @@ use super::cell_index_reader::CellIndexReader;
 use super::clip_options::ClipOptions;
 use super::clipper::Clipper;
 use super::covering::{split_edges, CoveringCell};
-use super::distance_boundary::{xyz, DistanceBoundary};
+use super::distance_boundary::DistanceBoundary;
+use super::distance_bounds::{discovery_distance, xyz};
+use super::distance_tree::QueryTree;
 use super::edge_crosser::EdgeCrosser;
 use super::edge_provider::EdgeProvider;
 use super::edge_resolver::EdgeResolver;
@@ -50,18 +52,34 @@ pub struct DistancePhaseStats {
     pub geometry_locates: u64,
     pub stored_edge_fetches: u64,
     pub query_contains_tests: u64,
+    pub query_nodes: u64,
+    pub query_nodes_rejected: u64,
+    pub query_edge_bounds: u64,
+    pub complete_member_contains_tests: u64,
+    pub boundary_rejected_ranges: u64,
+    pub range_splits: u64,
+    pub occupied_leaf_levels: [u64; 31],
+    pub rejected_range_levels: [u64; 31],
     pub documents_added: u64,
     pub queue_pops: u64,
     pub queue_high_water: usize,
     pub empty_lookups: u64,
 }
 
-/// Diagnostic phases of the existing distance query, not an Intersects prepass.
+/// Diagnostic phases of Sphere distance search, not an Intersects prepass.
 #[derive(Clone, Debug, Default)]
 pub struct DistanceStats {
     pub containment: DistancePhaseStats,
     pub covering: DistancePhaseStats,
     pub flood: DistancePhaseStats,
+    pub occupied: DistancePhaseStats,
+}
+
+/// Boundary traversal used after containment and covering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistanceWalk {
+    Flood,
+    Occupied,
 }
 
 /// A sweep cell in the flood fill priority queue.
@@ -99,6 +117,25 @@ struct Matches {
     doc_ids: BitSet,
 }
 
+/// Return the smallest S2 cell containing this sorted range of persisted cells.
+///
+/// The first and last cells determine that ancestor because the cell directory is
+/// ordered and non-nesting. If the range contains more than one cell, those two
+/// cells must occupy different immediate children of the returned ancestor;
+/// otherwise that child would be a smaller common ancestor. A split therefore
+/// always produces smaller nonempty ranges. Recomputing the ancestor for each
+/// child range also jumps over levels where all of its persisted cells follow the
+/// same branch. The cell directory supplies the tree without stored child links.
+fn range_cell(reader: &CellIndexReader<'_>, start: u32, end: u32) -> S2CellId {
+    let first = reader.cell_id_at(start);
+    if end - start == 1 {
+        return first;
+    }
+    let level = first.common_ancestor_level(reader.cell_id_at(end - 1));
+    assert!(level >= 0);
+    first.parent(level as i32)
+}
+
 /// Prepared distance query, built once from query geometry and applied per segment.
 pub struct Distance<S: Surface> {
     plane: Option<PlaneQuery>,
@@ -108,6 +145,7 @@ pub struct Distance<S: Surface> {
     edges: Vec<(u32, u32)>,
     edge_ids: Vec<Vec<u32>>,
     boundary: Option<DistanceBoundary>,
+    query_tree: Option<QueryTree>,
     max_distance: Option<S1ChordAngle>,
     first_only: bool,
 }
@@ -116,7 +154,18 @@ impl<S: Surface> Distance<S> {
     /// Build the query from a smashed GeometrySet. Distance is in radians.
     /// Nonpositive values and NaN select the intersection path. Positive values are capped at PI.
     /// Panics if a positive distance is requested on the plane.
-    pub fn new(set: GeometrySet<S>, max_distance: f64, _options: CovererOptions) -> Self {
+    pub fn new(set: GeometrySet<S>, max_distance: f64, options: CovererOptions) -> Self {
+        Self::new_with_walk(set, max_distance, options, DistanceWalk::Flood)
+    }
+
+    /// Select the boundary walk. The occupied control uses per-member containment and
+    /// rejection only; it does not accept complete stored ranges.
+    pub fn new_with_walk(
+        set: GeometrySet<S>,
+        max_distance: f64,
+        _options: CovererOptions,
+        walk: DistanceWalk,
+    ) -> Self {
         if S::DIMENSIONS == 2 {
             assert!(
                 !(max_distance > 0.0),
@@ -151,32 +200,43 @@ impl<S: Surface> Distance<S> {
         let query_edges = QueryEdgeProvider { set };
         let max_distance = (max_distance > 0.0)
             .then(|| S1ChordAngle::from_radians(max_distance.min(std::f64::consts::PI)));
-        let boundary = max_distance.map(|distance| {
+        let mut boundary = None;
+        let mut query_tree = None;
+        if let Some(distance) = max_distance {
             assert_eq!(
                 S::DIMENSIONS,
                 3,
                 "positive planar distance is not implemented"
             );
-            let seeds = query_index.cells.iter().map(|cell| {
-                let ids = cell
-                    .shapes
-                    .iter()
-                    .flat_map(|shape| {
-                        let member = shape.geometry_id.1 as usize;
-                        let ids = &edge_ids[member];
-                        shape
-                            .edge_indices
-                            .iter()
-                            .map(move |&edge| ids[edge as usize])
-                    })
-                    .collect();
-                (cell.cell_id, ids)
-            });
-            DistanceBoundary::build::<S>(distance, seeds, &|id| {
-                let (member, edge) = edges[id as usize];
-                query_edges.get_edge((0, member), edge)
-            })
-        });
+            let seeds: Vec<_> = query_index
+                .cells
+                .iter()
+                .map(|cell| {
+                    let ids = cell
+                        .shapes
+                        .iter()
+                        .flat_map(|shape| {
+                            let member = shape.geometry_id.1 as usize;
+                            let ids = &edge_ids[member];
+                            shape
+                                .edge_indices
+                                .iter()
+                                .map(move |&edge| ids[edge as usize])
+                        })
+                        .collect();
+                    (cell.cell_id, ids)
+                })
+                .collect();
+            match walk {
+                DistanceWalk::Flood => {
+                    boundary = Some(DistanceBoundary::build::<S>(distance, seeds, &|id| {
+                        let (member, edge) = edges[id as usize];
+                        query_edges.get_edge((0, member), edge)
+                    }));
+                }
+                DistanceWalk::Occupied => query_tree = Some(QueryTree::build::<S>(seeds)),
+            }
+        }
         Self {
             plane,
             query_index,
@@ -184,6 +244,7 @@ impl<S: Surface> Distance<S> {
             edges,
             edge_ids,
             boundary,
+            query_tree,
             max_distance,
             first_only: false,
         }
@@ -257,6 +318,20 @@ impl<S: Surface> Distance<S> {
             .map(|boundary| (boundary.level, boundary.cells.len()))
     }
 
+    /// Number of cells in the adaptive Sphere query index, including interior cells.
+    pub fn query_cell_count(&self) -> usize {
+        self.query_index.cells.len()
+    }
+
+    pub fn query_tree_node_count(&self) -> Option<usize> {
+        self.query_tree.as_ref().map(QueryTree::node_count)
+    }
+
+    /// Query boundary leaves by cell level, excluding edge-free interior cells.
+    pub fn query_leaf_levels(&self) -> Option<&[u64; 31]> {
+        self.query_tree.as_ref().map(|tree| &tree.leaf_levels)
+    }
+
     fn search_inner<'a, const RECORD: bool>(
         &self,
         reader: &'a CellIndexReader<'a>,
@@ -328,18 +403,25 @@ impl<S: Surface> Distance<S> {
                     if !located.closed {
                         continue;
                     }
-                    let mut inside = shape.contains_center;
-                    let mut crosser = S::EdgeCrosser::new(&center, query_vertex);
-                    for &edge in &shape.edge_indices {
+                    let inside = if self.query_tree.is_some() {
+                        // Use complete stored rings rather than a clipped cell's interior state.
                         if RECORD {
-                            stats.containment.containment_edges += 1;
+                            stats.containment.complete_member_contains_tests += 1;
                         }
-                        if RECORD {
-                            stats.containment.stored_edge_fetches += 1;
+                        located.contains_point(query_vertex)
+                    } else {
+                        let mut inside = shape.contains_center;
+                        let mut crosser = S::EdgeCrosser::new(&center, query_vertex);
+                        for &edge in &shape.edge_indices {
+                            if RECORD {
+                                stats.containment.containment_edges += 1;
+                                stats.containment.stored_edge_fetches += 1;
+                            }
+                            let (a, b) = located.edge(edge);
+                            inside ^= crosser.edge_or_vertex_crossing_two(&a, &b);
                         }
-                        let (a, b) = located.edge(edge);
-                        inside ^= crosser.edge_or_vertex_crossing_two(&a, &b);
-                    }
+                        inside
+                    };
                     if inside {
                         matches.seen.insert(gid);
                         if RECORD && !matches.doc_ids.contains(located.doc_id) {
@@ -480,7 +562,123 @@ impl<S: Surface> Distance<S> {
                 stats.flood.elapsed = started.elapsed();
             }
         }
+        if let Some(tree) = &self.query_tree {
+            let started = RECORD.then(Instant::now);
+            self.occupied_walk::<RECORD>(
+                tree,
+                reader,
+                terms_filter,
+                edge_resolver,
+                &mut matches,
+                &mut stats.occupied,
+            );
+            if let Some(started) = started {
+                stats.occupied.elapsed = started.elapsed();
+            }
+        }
         matches.doc_ids
+    }
+
+    fn occupied_walk<'a, const RECORD: bool>(
+        &self,
+        tree: &QueryTree,
+        reader: &'a CellIndexReader<'a>,
+        terms_filter: Option<&BitSet>,
+        edge_resolver: &mut EdgeResolver<'a, S>,
+        matches: &mut Matches,
+        stats: &mut DistancePhaseStats,
+    ) {
+        if tree.roots.is_empty() {
+            return;
+        }
+        let distance = discovery_distance(self.max_distance.unwrap());
+        let mut pending = Vec::new();
+        for face in 0..6 {
+            if RECORD {
+                stats.range_lookups += 1;
+            }
+            let (start, end) =
+                reader.range_for_cell(S2CellId::from_face(face), 0, reader.cell_count());
+            if start < end {
+                // Nearby edges can lie on another face, so every query root is a candidate.
+                pending.push((
+                    start,
+                    end,
+                    range_cell(reader, start, end),
+                    tree.roots.clone(),
+                ));
+            } else if RECORD {
+                stats.empty_lookups += 1;
+            }
+        }
+        if RECORD {
+            stats.queue_high_water = pending.len();
+        }
+        let get_edge = |id| {
+            let (a, b) = self.edge(id);
+            (xyz(&a), xyz(&b))
+        };
+        let mut query_edges = Vec::new();
+        while let Some((start, end, cell, query_nodes)) = pending.pop() {
+            if RECORD {
+                stats.queue_pops += 1;
+            }
+            let leaf = end - start == 1;
+            let retained =
+                tree.retain::<S, RECORD>(cell, leaf, &query_nodes, distance, &get_edge, stats);
+            if retained.is_empty() {
+                if RECORD {
+                    stats.boundary_rejected_ranges += 1;
+                    stats.rejected_range_levels[cell.level() as usize] += 1;
+                }
+                continue;
+            }
+            if leaf {
+                if RECORD {
+                    stats.occupied_leaf_levels[cell.level() as usize] += 1;
+                }
+                tree.edge_ids(&retained, &mut query_edges);
+                if self.visit_cell::<RECORD>(
+                    &reader.cell_at(start),
+                    &query_edges,
+                    terms_filter,
+                    edge_resolver,
+                    matches,
+                    stats,
+                ) {
+                    return;
+                }
+            } else {
+                if RECORD {
+                    stats.range_splits += 1;
+                }
+                // Partition only this parent's directory slice. Empty children never
+                // enter the pending stack; range_cell jumps each occupied child range
+                // to its own smallest enclosing ancestor.
+                let mut cursor = start;
+                for pos in 0..4 {
+                    if RECORD {
+                        stats.range_lookups += 1;
+                    }
+                    let (child_start, child_end) =
+                        reader.range_for_cell(cell.child(pos), start, end);
+                    assert_eq!(child_start, cursor);
+                    if child_start < child_end {
+                        assert!(child_end - child_start < end - start);
+                        let child_cell = range_cell(reader, child_start, child_end);
+                        assert!(cell.contains(child_cell));
+                        pending.push((child_start, child_end, child_cell, retained.clone()));
+                    } else if RECORD {
+                        stats.empty_lookups += 1;
+                    }
+                    cursor = child_end;
+                }
+                assert_eq!(cursor, end);
+                if RECORD {
+                    stats.queue_high_water = stats.queue_high_water.max(pending.len());
+                }
+            }
+        }
     }
 
     /// Check candidate geometries for containment or an edge pair within the requested distance.
@@ -536,6 +734,7 @@ impl<S: Surface> Distance<S> {
             }
             let mut found = false;
             if !matches.containment_tested.contains(gid) {
+                // This uses the complete query index, not this cell's retained edge subset.
                 matches.containment_tested.insert(gid);
                 if RECORD {
                     stats.query_contains_tests += 1;
