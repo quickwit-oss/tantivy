@@ -4,6 +4,7 @@ Tantivy Upcoming Release
 ## Breaking change
 - MSRV is now 1.91, required by the `onpair` crate [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
 - `DynamicColumn` has new `PlainStr` and `PlainBytes` variants; exhaustive matches on `DynamicColumn` need new arms [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
+- `explain` now returns the new `TantivyError::DocumentDoesNotMatch` variant instead of `InvalidArgument` when the document does not match; exhaustive matches on `TantivyError` need a new arm. Custom `Weight` implementations must also return it for non-matching documents, as `BooleanWeight::explain` now propagates any other error from its clauses [#3237](https://github.com/quickwit-oss/tantivy/issues/3237)
 
 
 Tantivy 0.27.0

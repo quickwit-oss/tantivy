@@ -204,14 +204,14 @@ mod tests {
             let explanation_err = term_query.explain(&searcher, DocAddress::new(0u32, 0u32));
             assert!(matches!(
                 explanation_err,
-                Err(crate::TantivyError::InvalidArgument(_msg))
+                Err(crate::TantivyError::DocumentDoesNotMatch(0))
             ));
         }
         {
             let explanation_err = term_query.explain(&searcher, DocAddress::new(0u32, 3u32));
             assert!(matches!(
                 explanation_err,
-                Err(crate::TantivyError::InvalidArgument(_msg))
+                Err(crate::TantivyError::DocumentDoesNotMatch(3))
             ));
         }
         Ok(())
