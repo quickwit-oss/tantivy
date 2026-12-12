@@ -155,11 +155,15 @@ impl From<Vec<(Occur, Box<dyn Query>)>> for BooleanQuery {
 
 impl Query for BooleanQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> crate::Result<Box<dyn Weight>> {
-        let sub_weights = self
-            .subqueries
-            .iter()
-            .map(|(occur, subquery)| Ok((*occur, subquery.weight(enable_scoring)?)))
-            .collect::<crate::Result<_>>()?;
+        let mut sub_weights: Vec<(Occur, Box<dyn Weight>)> =
+            Vec::with_capacity(self.subqueries.len());
+        for (occur, subquery) in &self.subqueries {
+            if *occur == Occur::MustNot {
+                push_must_not_weights(subquery.as_ref(), enable_scoring, &mut sub_weights)?;
+            } else {
+                sub_weights.push((*occur, subquery.weight(enable_scoring)?));
+            }
+        }
         Ok(Box::new(BooleanWeight::with_minimum_number_should_match(
             sub_weights,
             self.minimum_number_should_match,
@@ -175,7 +179,49 @@ impl Query for BooleanQuery {
     }
 }
 
+/// Pushes the weights for `excluded_query`, used as a `MustNot` clause, to `sub_weights`.
+///
+/// `NOT (A OR B)` is equivalent to `NOT A AND NOT B`, and excluded clauses do not contribute
+/// to the score. A should-only boolean query used as a `MustNot` clause is therefore replaced
+/// by its sub-queries, each pushed as a separate `MustNot` clause. This is applied recursively.
+///
+/// This is a performance optimization. A should-only boolean query is evaluated by a union
+/// scorer. When it is used as an exclusion, seeking it to a candidate fills a whole window of
+/// documents from all of its children. Separate `MustNot` clauses are only checked on the
+/// candidate documents. This matters a lot when the children are expensive (e.g. phrase
+/// queries) and the candidates are sparse.
+fn push_must_not_weights(
+    excluded_query: &dyn Query,
+    enable_scoring: EnableScoring<'_>,
+    sub_weights: &mut Vec<(Occur, Box<dyn Weight>)>,
+) -> crate::Result<()> {
+    if let Some(boolean_query) = excluded_query.downcast_ref::<BooleanQuery>() {
+        if boolean_query.is_union() {
+            for (_occur, subquery) in &boolean_query.subqueries {
+                push_must_not_weights(subquery.as_ref(), enable_scoring, sub_weights)?;
+            }
+            return Ok(());
+        }
+    }
+    sub_weights.push((Occur::MustNot, excluded_query.weight(enable_scoring)?));
+    Ok(())
+}
+
 impl BooleanQuery {
+    /// Returns true if this query matches exactly the union of its sub-queries.
+    ///
+    /// This is the case when all clauses are `Should` and at most one of them is required to
+    /// match. With `minimum_number_should_match == 0`, a should-only query still requires one
+    /// match, since there is no `Must` clause. With no clauses, the query matches nothing,
+    /// which is also the (empty) union.
+    fn is_union(&self) -> bool {
+        self.minimum_number_should_match <= 1
+            && self
+                .subqueries
+                .iter()
+                .all(|(occur, _subquery)| *occur == Occur::Should)
+    }
+
     /// Creates a new boolean query.
     pub fn new(subqueries: Vec<(Occur, Box<dyn Query>)>) -> BooleanQuery {
         // If the bool query includes at least one should clause
@@ -265,7 +311,9 @@ mod tests {
 
     use super::BooleanQuery;
     use crate::collector::{Count, DocSetCollector};
-    use crate::query::{Query, QueryClone, QueryParser, TermQuery};
+    use crate::query::{
+        AllQuery, EnableScoring, Exclude, Occur, Query, QueryClone, QueryParser, Scorer, TermQuery,
+    };
     use crate::schema::{Field, IndexRecordOption, Schema, TEXT};
     use crate::{DocAddress, DocId, Index, Term};
 
@@ -446,5 +494,174 @@ mod tests {
             r#"cart.product_type:sneakers AND cart.attributes.color:blues"#
         ));
         Ok(())
+    }
+
+    fn term_query(field: Field, text: &str) -> Box<dyn Query> {
+        Box::new(TermQuery::new(
+            Term::from_field_text(field, text),
+            IndexRecordOption::Basic,
+        ))
+    }
+
+    fn matching_doc_ids(index: &Index, query: &dyn Query) -> Vec<DocId> {
+        let searcher = index.reader().unwrap().searcher();
+        let doc_addresses = searcher.search(query, &DocSetCollector).unwrap();
+        let mut doc_ids: Vec<DocId> = doc_addresses
+            .into_iter()
+            .map(|doc_address| doc_address.doc_id)
+            .collect();
+        doc_ids.sort_unstable();
+        doc_ids
+    }
+
+    // Docs: 0: "b c", 1: "a c", 2: "a b", 3: "a d".
+    #[test]
+    fn test_must_not_union_matches_flat_must_not() {
+        let index = create_test_index().unwrap();
+        let text = index.schema().get_field("text").unwrap();
+
+        // +a -(b OR d)
+        let nested_query = BooleanQuery::new(vec![
+            (Occur::Must, term_query(text, "a")),
+            (
+                Occur::MustNot,
+                Box::new(BooleanQuery::union(vec![
+                    term_query(text, "b"),
+                    term_query(text, "d"),
+                ])),
+            ),
+        ]);
+        // +a -b -d
+        let flat_query = BooleanQuery::new(vec![
+            (Occur::Must, term_query(text, "a")),
+            (Occur::MustNot, term_query(text, "b")),
+            (Occur::MustNot, term_query(text, "d")),
+        ]);
+        assert_eq!(matching_doc_ids(&index, &nested_query), vec![1]);
+        assert_eq!(matching_doc_ids(&index, &flat_query), vec![1]);
+    }
+
+    #[test]
+    fn test_must_not_union_recursive() {
+        let index = create_test_index().unwrap();
+        let text = index.schema().get_field("text").unwrap();
+
+        // +c -(d OR (a OR z))
+        let inner_union = BooleanQuery::union(vec![term_query(text, "a"), term_query(text, "z")]);
+        let outer_union = BooleanQuery::union(vec![term_query(text, "d"), Box::new(inner_union)]);
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, term_query(text, "c")),
+            (Occur::MustNot, Box::new(outer_union)),
+        ]);
+        assert_eq!(matching_doc_ids(&index, &query), vec![0]);
+    }
+
+    #[test]
+    fn test_must_not_union_with_minimum_should_match_zero() {
+        let index = create_test_index().unwrap();
+        let text = index.schema().get_field("text").unwrap();
+
+        // A should-only query with `minimum_number_should_match == 0` is still a union.
+        let union = BooleanQuery::union_with_minimum_required_clauses(
+            vec![term_query(text, "b"), term_query(text, "d")],
+            0,
+        );
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, term_query(text, "a")),
+            (Occur::MustNot, Box::new(union)),
+        ]);
+        assert_eq!(matching_doc_ids(&index, &query), vec![1]);
+    }
+
+    #[test]
+    fn test_must_not_with_minimum_should_match_two_is_not_flattened() {
+        let index = create_test_index().unwrap();
+        let text = index.schema().get_field("text").unwrap();
+
+        // -(at least 2 of a, b, c) excludes docs 0, 1, 2 but not doc 3 ("a d").
+        let at_least_two = BooleanQuery::union_with_minimum_required_clauses(
+            vec![
+                term_query(text, "a"),
+                term_query(text, "b"),
+                term_query(text, "c"),
+            ],
+            2,
+        );
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, Box::new(AllQuery)),
+            (Occur::MustNot, Box::new(at_least_two)),
+        ]);
+        assert_eq!(matching_doc_ids(&index, &query), vec![3]);
+    }
+
+    #[test]
+    fn test_must_not_with_must_clause_is_not_flattened() {
+        let index = create_test_index().unwrap();
+        let text = index.schema().get_field("text").unwrap();
+
+        // -(+a b): the nested query has a must clause, so it is not a union.
+        // It matches docs 1, 2, 3 (all docs with "a").
+        let nested = BooleanQuery::new(vec![
+            (Occur::Must, term_query(text, "a")),
+            (Occur::Should, term_query(text, "b")),
+        ]);
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, Box::new(AllQuery)),
+            (Occur::MustNot, Box::new(nested)),
+        ]);
+        assert_eq!(matching_doc_ids(&index, &query), vec![0]);
+    }
+
+    #[test]
+    fn test_must_not_empty_union() {
+        let index = create_test_index().unwrap();
+        let text = index.schema().get_field("text").unwrap();
+
+        // An empty union matches nothing, so it excludes nothing.
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, term_query(text, "a")),
+            (Occur::MustNot, Box::new(BooleanQuery::union(Vec::new()))),
+        ]);
+        assert_eq!(matching_doc_ids(&index, &query), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_must_not_union_containing_all_query() {
+        let index = create_test_index().unwrap();
+        let text = index.schema().get_field("text").unwrap();
+
+        // -(b OR *) excludes everything.
+        let union = BooleanQuery::union(vec![term_query(text, "b"), Box::new(AllQuery)]);
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, term_query(text, "a")),
+            (Occur::MustNot, Box::new(union)),
+        ]);
+        assert!(matching_doc_ids(&index, &query).is_empty());
+    }
+
+    #[test]
+    fn test_must_not_union_uses_one_exclusion_per_child() {
+        let index = create_test_index().unwrap();
+        let text = index.schema().get_field("text").unwrap();
+        let searcher = index.reader().unwrap().searcher();
+
+        // +a -(b OR d)
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, term_query(text, "a")),
+            (
+                Occur::MustNot,
+                Box::new(BooleanQuery::union(vec![
+                    term_query(text, "b"),
+                    term_query(text, "d"),
+                ])),
+            ),
+        ]);
+        let weight = query
+            .weight(EnableScoring::disabled_from_searcher(&searcher))
+            .unwrap();
+        let scorer = weight.scorer(searcher.segment_reader(0), 1.0).unwrap();
+        // The union is replaced by two separate exclusions. Without the flattening, the
+        // exclusion set would be a single union scorer.
+        assert!(scorer.is::<Exclude<Box<dyn Scorer>, Vec<Box<dyn Scorer>>>>());
     }
 }
