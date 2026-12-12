@@ -12,6 +12,7 @@ use columnar::{
 use common::bounds::{BoundsRange, TransformBound};
 
 use super::fast_field_range_doc_set::RangeDocSet;
+use crate::query::explanation::does_not_match;
 use crate::query::{
     AllScorer, ConstScorer, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight,
 };
@@ -244,9 +245,7 @@ impl Weight for FastFieldRangeWeight {
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> crate::Result<Explanation> {
         let mut scorer = self.scorer(reader, 1.0)?;
         if scorer.seek(doc) != doc {
-            return Err(TantivyError::InvalidArgument(format!(
-                "Document #({doc}) does not match"
-            )));
+            return Err(does_not_match(doc));
         }
         let explanation = Explanation::new("Const", scorer.score());
 
