@@ -109,6 +109,27 @@ impl Fixture {
         self.check(geometry, meters, &self.reference_matches(geometry, meters));
     }
 
+    fn occupied_stats(
+        &self,
+        geometry: &Geometry<Plane>,
+        meters: f64,
+        filter: Option<&BitSet>,
+    ) -> (BitSet, DistanceStats) {
+        let reader = CellIndexReader::open(&self.cells).unwrap();
+        let mut resolver =
+            EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&self.edges).unwrap()]);
+        let query = Distance::new_with_walk(
+            to_geometry_set(&geometry.project::<Sphere>(), 0),
+            meters / EARTH_RADIUS,
+            CovererOptions::default(),
+            DistanceWalk::Occupied,
+        );
+        let mut stats = DistanceStats::default();
+        let hits =
+            query.search_with_stats(&reader, filter, &mut resolver, self.max_doc, &mut stats);
+        (hits, stats)
+    }
+
     fn check(&self, geometry: &Geometry<Plane>, meters: f64, expected: &[u32]) {
         let set = to_geometry_set(&geometry.project::<Sphere>(), 0);
         if meters > 0.0 {
@@ -156,22 +177,31 @@ impl Fixture {
                         hits.len() as u64,
                     );
                     assert_eq!(stats.flood.range_lookups, stats.flood.queue_pops);
+                    let occupied = &stats.occupied;
                     assert_eq!(
-                        stats.occupied.occupied_leaf_levels.iter().sum::<u64>(),
-                        stats.occupied.stored_cells_opened
+                        occupied.occupied_leaf_levels.iter().sum::<u64>(),
+                        occupied.stored_cells_opened
                     );
                     assert_eq!(
-                        stats.occupied.rejected_range_levels.iter().sum::<u64>(),
-                        stats.occupied.boundary_rejected_ranges
+                        occupied.rejected_range_levels.iter().sum::<u64>(),
+                        occupied.boundary_rejected_ranges
                     );
-                    if stats.occupied.queue_pops != 0 {
-                        assert_eq!(
-                            stats.occupied.range_lookups,
-                            6 + 4 * stats.occupied.range_splits
-                        );
-                        assert!(
-                            stats.occupied.boundary_rejected_ranges <= stats.occupied.queue_pops
-                        );
+                    assert!(occupied.rejected_leaves <= occupied.boundary_rejected_ranges);
+                    assert_eq!(
+                        occupied.leaf_prechecks,
+                        occupied.all_seen_leaves
+                            + occupied.rejected_leaves
+                            + occupied.stored_cells_opened
+                    );
+                    assert_eq!(
+                        occupied.queue_pops,
+                        occupied.range_splits
+                            + occupied.all_seen_leaves
+                            + occupied.boundary_rejected_ranges
+                            + occupied.stored_cells_opened
+                    );
+                    if occupied.queue_pops != 0 {
+                        assert_eq!(occupied.range_lookups, 6 + 4 * occupied.range_splits);
                     }
                     assert_eq!(
                         stats.containment.point_lookups,
@@ -572,6 +602,65 @@ fn test_occupied_walk_finds_long_stored_edges_across_faces() {
         assert_eq!(stats.covering.documents_added, 0);
         assert_eq!(stats.occupied.documents_added, 1);
     }
+}
+
+#[test]
+fn test_occupied_skips_seen_leaf_before_query_descent() {
+    let point = Geometry::<Plane>::Point([0.0, 0.0]);
+    let fixture = Fixture::new(&[point.clone(), point.clone()]);
+    let mut filter = BitSet::with_max_value(fixture.max_doc);
+    filter.insert(0);
+    let (hits, stats) = fixture.occupied_stats(&point, 61.0, Some(&filter));
+    assert!(hits.contains(0));
+    assert!(!hits.contains(1));
+    assert_eq!(stats.containment.filtered_skips, 1);
+    assert_eq!(stats.covering.documents_added, 1);
+    assert_eq!(stats.occupied.leaf_prechecks, 1);
+    assert_eq!(stats.occupied.all_seen_leaves, 1);
+    assert_eq!(stats.occupied.query_nodes, 0);
+    assert_eq!(stats.occupied.stored_cells_opened, 0);
+    assert_eq!(stats.occupied.clipped_shape_refs, 0);
+    assert_eq!(stats.occupied.boundary_rejected_ranges, 0);
+}
+
+#[test]
+fn test_occupied_skips_line_matched_on_another_face() {
+    // The line crosses faces 0 and 1 near a cube corner. The query is on
+    // face 2, so neither part of the line is found during covering.
+    let fixture = Fixture::new(&[Geometry::LineString(vec![[44.99, 35.263], [45.01, 35.263]])]);
+    let point = Geometry::Point([45.0, 35.265]);
+    let (hits, stats) = fixture.occupied_stats(&point, 500.0, None);
+    assert!(hits.contains(0));
+    assert_eq!(stats.covering.documents_added, 0);
+    assert_eq!(stats.occupied.documents_added, 1);
+    assert_eq!(stats.occupied.leaf_prechecks, 2);
+    assert_eq!(stats.occupied.stored_cells_opened, 1);
+    assert_eq!(stats.occupied.all_seen_leaves, 1);
+}
+
+#[test]
+fn test_occupied_prechecks_mixed_and_distant_leaves() {
+    // Covering finds the line on face 0. On face 1 it shares a leaf with
+    // a point that only the boundary walk can find. The last point is on face 3.
+    let fixture = Fixture::new(&[
+        Geometry::LineString(vec![[44.99, 0.0], [45.01, 0.0]]),
+        Geometry::Point([45.001, 0.0]),
+        Geometry::Point([180.0, 0.0]),
+    ]);
+    let point = Geometry::<Plane>::Point([44.999, 0.0]);
+    fixture.check(&point, 500.0, &[0, 1]);
+    let (hits, stats) = fixture.occupied_stats(&point, 500.0, None);
+    assert!(hits.contains(1));
+    assert_eq!(stats.covering.documents_added, 1);
+    let occupied = stats.occupied;
+    assert_eq!(occupied.leaf_prechecks, 3);
+    assert_eq!(occupied.all_seen_leaves, 1);
+    assert_eq!(occupied.rejected_leaves, 1);
+    assert_eq!(occupied.boundary_rejected_ranges, 1);
+    assert_eq!(occupied.stored_cells_opened, 1);
+    assert_eq!(occupied.clipped_shape_refs, 2);
+    assert_eq!(occupied.seen_skips, 1);
+    assert_eq!(occupied.documents_added, 1);
 }
 
 #[test]

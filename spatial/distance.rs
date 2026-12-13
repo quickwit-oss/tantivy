@@ -37,6 +37,7 @@ use super::surface::Surface;
 #[derive(Clone, Debug, Default)]
 pub struct DistancePhaseStats {
     pub elapsed: Duration,
+    /// In the occupied walk, count only leaves passed to visit_cell.
     pub stored_cells_opened: u64,
     pub clipped_shape_refs: u64,
     pub document_lookups: u64,
@@ -58,6 +59,12 @@ pub struct DistancePhaseStats {
     pub complete_member_contains_tests: u64,
     pub boundary_rejected_ranges: u64,
     pub range_splits: u64,
+    /// Stored leaves decoded before testing the spatial bound.
+    pub leaf_prechecks: u64,
+    /// Leaves skipped without testing the bound because every geometry was seen.
+    pub all_seen_leaves: u64,
+    /// Stored leaves included in boundary_rejected_ranges.
+    pub rejected_leaves: u64,
     pub occupied_leaf_levels: [u64; 31],
     pub rejected_range_levels: [u64; 31],
     pub documents_added: u64,
@@ -623,23 +630,49 @@ impl<S: Surface> Distance<S> {
             if RECORD {
                 stats.queue_pops += 1;
             }
-            let leaf = end - start == 1;
-            let retained =
-                tree.retain::<S, RECORD>(cell, leaf, &query_nodes, distance, &get_edge, stats);
+            let leaf = (end - start == 1).then(|| reader.cell_at(start));
+            if let Some(stored) = &leaf {
+                if RECORD {
+                    stats.leaf_prechecks += 1;
+                }
+                // A stored leaf forces descent to the query leaves. Avoid that
+                // work if every geometry in the cell is already settled.
+                if stored
+                    .shapes
+                    .iter()
+                    .all(|shape| matches.seen.contains(shape.geometry_id.1))
+                {
+                    if RECORD {
+                        stats.all_seen_leaves += 1;
+                    }
+                    continue;
+                }
+            }
+            let retained = tree.retain::<S, RECORD>(
+                cell,
+                leaf.is_some(),
+                &query_nodes,
+                distance,
+                &get_edge,
+                stats,
+            );
             if retained.is_empty() {
                 if RECORD {
                     stats.boundary_rejected_ranges += 1;
                     stats.rejected_range_levels[cell.level() as usize] += 1;
+                    if leaf.is_some() {
+                        stats.rejected_leaves += 1;
+                    }
                 }
                 continue;
             }
-            if leaf {
+            if let Some(stored) = &leaf {
                 if RECORD {
                     stats.occupied_leaf_levels[cell.level() as usize] += 1;
                 }
                 tree.edge_ids(&retained, &mut query_edges);
                 if self.visit_cell::<RECORD>(
-                    &reader.cell_at(start),
+                    stored,
                     &query_edges,
                     terms_filter,
                     edge_resolver,
