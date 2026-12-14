@@ -56,13 +56,15 @@ impl<S: Surface> Intersects<S> {
     }
 
     fn contains_point(&self, point: &S::Point) -> bool {
-        (0..self.query_edges.set.members.len()).any(|member| {
-            index_contains_point::<S, QueryEdgeProvider<S>>(
-                &self.query_index,
-                &self.query_edges,
-                (0, member as u32),
-                point,
-            )
+        let members = &self.query_edges.set.members;
+        members.iter().enumerate().any(|(member, member_set)| {
+            member_set.closed
+                && index_contains_point::<S, _>(
+                    &self.query_index,
+                    &self.query_edges,
+                    (0, member as u32),
+                    point,
+                )
         })
     }
 
@@ -168,6 +170,8 @@ impl<S: Surface> Intersects<S> {
         }
 
         while let Some((entry, member)) = heap.pop() {
+            let member_set = self.query_edges.get_edge_set((0, member));
+            debug_assert!(!entry.contains_center || member_set.closed);
             if entry.query_edges.is_empty()
                 && entry.contains_center
                 && entry.first_index_level > entry.pcell.level()
@@ -207,13 +211,17 @@ impl<S: Surface> Intersects<S> {
                     };
                     (start, level)
                 };
-                let parent_center = entry.pcell.get_center();
                 let mut children = covering_split(&entry, &get_edge, &start_for_cell);
-                covering_contains_center::<S>(&parent_center, &mut children, &get_edge, &|point| {
-                    self.query_edges
-                        .get_edge_set((0, member))
-                        .contains_point(point)
-                });
+                // A line can cross the path to a child center without enclosing it.
+                if member_set.closed {
+                    let parent_center = entry.pcell.get_center();
+                    covering_contains_center::<S>(
+                        &parent_center,
+                        &mut children,
+                        &get_edge,
+                        &|point| member_set.contains_point(point),
+                    );
+                }
                 for child in children {
                     heap.push((child, member));
                 }

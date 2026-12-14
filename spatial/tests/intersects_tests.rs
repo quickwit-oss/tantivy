@@ -1,7 +1,7 @@
 use common::CountingWriter;
 
 use super::*;
-use crate::spatial::covering::split_edges;
+use crate::spatial::covering::{crossing_parity, split_edges};
 use crate::spatial::edge_reader::EdgeReader;
 use crate::spatial::edge_writer::EdgeWriter;
 use crate::spatial::geometry::{to_geometry_set, Geometry};
@@ -52,34 +52,28 @@ impl<S: Surface> Fixture<S> {
 
     fn check(&self, query: &Intersects<S>, expected: &[u32]) {
         let max_doc = self.sets.len() as u32;
-        let mut filter = BitSet::with_max_value(max_doc);
-        for doc in 0..max_doc {
-            filter.insert(doc);
-        }
+        let all = BitSet::with_max_value_and_full(max_doc);
+        let mut without_first = all.clone();
+        without_first.remove(0);
+        let remaining: Vec<_> = expected.iter().copied().filter(|&doc| doc != 0).collect();
         for sidecar in [false, true] {
             let reader = if sidecar {
                 self.reader()
             } else {
                 CellIndexReader::open(&self.cells).unwrap()
             };
-            for terms_filter in [None, Some(&filter)] {
+            for (terms_filter, wanted) in [
+                (None, expected),
+                (Some(&all), expected),
+                (Some(&without_first), remaining.as_slice()),
+            ] {
                 let mut resolver =
                     EdgeResolver::new(vec![EdgeReader::<S>::open(&self.edges).unwrap()]);
                 let hits = query.search(&reader, terms_filter, &mut resolver, max_doc);
                 let actual: Vec<_> = (0..max_doc).filter(|&doc| hits.contains(doc)).collect();
-                assert_eq!(actual, expected, "sidecar {sidecar}");
+                assert_eq!(actual, wanted, "sidecar {sidecar}, filter {terms_filter:?}");
             }
         }
-        for &doc in expected {
-            filter.remove(doc);
-        }
-        let mut resolver = EdgeResolver::new(vec![EdgeReader::<S>::open(&self.edges).unwrap()]);
-        assert_eq!(
-            query
-                .search(&self.reader(), Some(&filter), &mut resolver, max_doc)
-                .len(),
-            0
-        );
     }
 }
 
@@ -185,12 +179,21 @@ fn check_later_member_containment<S: Surface + Clone>() {
     fixture.check(&query(vec![first.clone()]), &[]);
     fixture.check(&multipart, &[0]);
     let reversed = query(vec![second, first]);
-    let reversed_cell = &query_index(&reversed).cells[0];
+    let first_member = first_heap_member(&fixture, &reversed);
+    assert!(!inside::<S>(
+        &point,
+        &reversed.query_edges.set.members[first_member]
+    ));
+    fixture.check(&reversed, &[0]);
+}
+
+fn first_heap_member<S: Surface>(fixture: &Fixture<S>, query: &Intersects<S>) -> usize {
+    let cell = &query_index(query).cells[0];
     let mut heap = BinaryHeap::new();
-    for shape in &reversed_cell.shapes {
+    for shape in &cell.shapes {
         heap.push((
             CoveringCell::<S> {
-                pcell: S2PaddedCell::new(reversed_cell.cell_id, S::CELL_PADDING),
+                pcell: S2PaddedCell::new(cell.cell_id, S::CELL_PADDING),
                 query_edges: shape.edge_indices.clone(),
                 contains_center: shape.contains_center,
                 index_start: 0,
@@ -200,12 +203,8 @@ fn check_later_member_containment<S: Surface + Clone>() {
             shape.geometry_id.1,
         ));
     }
-    let (_, first_member) = heap.pop().unwrap();
-    assert!(!inside::<S>(
-        &point,
-        &reversed.query_edges.set.members[first_member as usize]
-    ));
-    fixture.check(&reversed, &[0]);
+    let (_, member) = heap.pop().unwrap();
+    member as usize
 }
 
 #[test]
@@ -226,6 +225,141 @@ fn test_later_member_containment_plane() {
 #[test]
 fn test_later_member_containment_sphere() {
     check_later_member_containment::<Sphere>();
+}
+
+#[test]
+fn test_open_line_does_not_contain_point_on_sphere() {
+    let uv = |u, v| Sphere::face_uv_to_point(0, u, v);
+    let line = query::<Sphere>(vec![Geometry::LineString(vec![
+        uv(-0.2, 0.5),
+        uv(0.2, 0.5),
+    ])]);
+    let point = uv(0.0, 0.8);
+    // The second point keeps the index at face level. The ray from the face
+    // center to the first point crosses the line, but the point is not on it.
+    let fixture = Fixture::new(&[Geometry::Point(point), Geometry::Point(uv(-0.5, -0.5))]);
+    let face = S2CellId::from_face(0);
+    assert_eq!(fixture.reader().cell_count(), 1);
+    assert_eq!(fixture.reader().cell_id_at(0), face);
+    assert_eq!(line.query_index.cells[0].cell_id, face);
+    fixture.check(&line, &[]);
+}
+
+fn check_sphere_descendant(geometry: Geometry<Sphere>, expected: &[u32]) {
+    let query = query(vec![geometry]);
+    let fixture = Fixture::new(&[Geometry::Point(Sphere::face_uv_to_point(0, 0.8, 0.8))]);
+    let candidate = fixture.reader().cell_id_at(0);
+    assert_eq!(fixture.reader().cell_count(), 1);
+    assert!(candidate.level() > 2);
+    let cell = &query.query_index.cells[0];
+    assert_eq!(cell.cell_id, S2CellId::from_face(0));
+
+    // The path to the child center crosses one edge. Only a polygon can
+    // give the edge-free grandchild an interior.
+    let shape = &cell.shapes[0];
+    assert!(!shape.contains_center);
+    let get_edge = |idx| query.query_edges.get_edge(shape.geometry_id, idx);
+    let mut pcell = S2PaddedCell::<Sphere>::new(cell.cell_id, Sphere::CELL_PADDING);
+    let mut edges = shape.edge_indices.clone();
+    for level in 1..=2 {
+        let mut quadrants = split_edges(&pcell, &edges, &get_edge);
+        let (i, j) = pcell.get_child_ij(candidate.child_position_at_level(level) as i32);
+        edges = std::mem::take(&mut quadrants[i][j]);
+        let child = S2PaddedCell::from_parent(&pcell, i, j);
+        if level == 1 {
+            assert!(crossing_parity::<Sphere>(
+                &pcell.get_center(),
+                &child.get_center(),
+                &edges,
+                &get_edge
+            ));
+        }
+        pcell = child;
+    }
+    assert!(edges.is_empty());
+    fixture.check(&query, expected);
+}
+
+#[test]
+fn test_open_line_does_not_fill_descendants_on_sphere() {
+    let uv = |u, v| Sphere::face_uv_to_point(0, u, v);
+    check_sphere_descendant(Geometry::LineString(vec![uv(0.0, 0.3), uv(0.3, 0.0)]), &[]);
+}
+
+#[test]
+fn test_polygon_fills_descendants_on_sphere() {
+    // Extend past the face so no edge reaches the northeast grandchild.
+    check_sphere_descendant(rectangle(-0.1, 0.25, 1.25, 1.25), &[0]);
+}
+
+#[test]
+fn test_line_and_polygon_descendants_on_sphere() {
+    let uv = |u, v| Sphere::face_uv_to_point(0, u, v);
+    let line = Geometry::LineString(vec![uv(0.0, 0.3), uv(0.3, 0.0)]);
+    let polygon = rectangle::<Sphere>(-0.1, 0.25, 1.25, 1.25);
+    // Together the points would keep the index at level one. Both lie
+    // beyond the line, but only the first is inside the polygon.
+    let inside = Fixture::new(&[Geometry::Point(uv(0.8, 0.8))]);
+    let outside = Fixture::new(&[Geometry::Point(uv(0.8, 0.1))]);
+    assert!(inside.reader().cell_id_at(0).level() > 2);
+    assert!(outside.reader().cell_id_at(0).level() > 2);
+    for mixed in [
+        query(vec![line.clone(), polygon.clone()]),
+        query(vec![polygon, line]),
+    ] {
+        let cell = &mixed.query_index.cells[0];
+        assert_eq!(cell.cell_id, S2CellId::from_face(0));
+        assert_eq!(cell.shapes.len(), 2);
+        inside.check(&mixed, &[0]);
+        outside.check(&mixed, &[]);
+    }
+}
+
+#[test]
+fn test_line_and_polygon_containment_on_sphere() {
+    let uv = |u, v| Sphere::face_uv_to_point(0, u, v);
+    let fixture = Fixture::new(&[
+        Geometry::Point(uv(0.0, 0.25)),
+        Geometry::Point(uv(0.0, 0.8)),
+    ]);
+    let line = Geometry::LineString(vec![uv(-0.2, 0.5), uv(0.2, 0.5)]);
+    let polygon = rectangle::<Sphere>(-0.1, 0.2, 0.1, 0.3);
+    let mixed = query(vec![polygon.clone(), line.clone()]);
+    assert_eq!(fixture.reader().cell_id_at(0), S2CellId::from_face(0));
+    assert_eq!(mixed.query_index.cells.len(), 1);
+    // The line gets the first containment test. It must find the polygon
+    // around document zero, not the point beyond the line.
+    assert_eq!(first_heap_member(&fixture, &mixed), 1);
+    fixture.check(&mixed, &[0]);
+    fixture.check(&query(vec![line, polygon]), &[0]);
+}
+
+#[test]
+fn test_open_line_crossings_after_descent_on_sphere() {
+    let uv = |u, v| Sphere::face_uv_to_point(0, u, v);
+    let fixture = Fixture::new(&[
+        Geometry::LineString(vec![uv(0.3, 0.25), uv(0.3, 0.45)]),
+        rectangle::<Sphere>(0.29, 0.25, 0.31, 0.45),
+    ]);
+    let line = query(vec![Geometry::LineString(vec![
+        uv(-0.2, 0.35),
+        uv(0.7, 0.35),
+    ])]);
+    assert_eq!(line.query_index.cells[0].cell_id.level(), 0);
+    assert_eq!(fixture.reader().cell_count(), 1);
+    assert!(fixture.reader().cell_id_at(0).level() > 0);
+    fixture.check(&line, &[0, 1]);
+}
+
+#[test]
+fn test_open_line_inside_indexed_polygon_on_sphere() {
+    let uv = |u, v| Sphere::face_uv_to_point(0, u, v);
+    let fixture = Fixture::new(&[rectangle::<Sphere>(-0.5, -0.5, 0.5, 0.5)]);
+    let inside = Geometry::LineString(vec![uv(0.1, 0.1), uv(0.2, 0.2)]);
+    let outside = Geometry::LineString(vec![uv(-0.8, -0.75), uv(-0.6, -0.55)]);
+    fixture.check(&query(vec![inside.clone()]), &[0]);
+    fixture.check(&query(vec![outside.clone()]), &[]);
+    fixture.check(&query(vec![outside, inside]), &[0]);
 }
 
 #[test]
