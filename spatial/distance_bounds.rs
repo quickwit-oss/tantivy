@@ -1,4 +1,4 @@
-//! Conservative center and radius bounds for spherical distance discovery.
+//! Conservative center and radius bounds for spherical distance searches.
 
 use super::s1chord_angle::{S1ChordAngle, RELATIVE_SUM_ERROR};
 use super::s2cell_id::S2CellId;
@@ -10,22 +10,73 @@ pub(super) fn discovery_distance(distance: S1ChordAngle) -> S1ChordAngle {
     expand(distance, discovery_error(distance))
 }
 
-pub(super) fn edge_is_farther(
+// With normalized inputs the interior error is below 20 epsilons (see
+// discovery_error). For endpoints, allow four epsilons for the product
+// of the two lengths and 2.5 for arithmetic, times a squared chord of at
+// most four. Use the same absolute allowance on both sides of the test.
+const DISTANCE_ERROR: f64 = 32.0 * f64::EPSILON;
+
+#[derive(Clone, Copy)]
+pub(super) struct Bounds {
+    pub discovery: S1ChordAngle,
+    pub limit: f64,
+}
+
+impl Bounds {
+    pub fn new(distance: S1ChordAngle) -> Self {
+        Self {
+            discovery: discovery_distance(distance),
+            // Leave room for the final edge pair calculation to round up.
+            limit: (distance.length2() - DISTANCE_ERROR).next_down(),
+        }
+    }
+
+    pub fn acceptance(self, radius: S1ChordAngle) -> Option<Acceptance> {
+        if radius.length2() > self.limit {
+            return None;
+        }
+        // The padded corners themselves are rounded. A clipped edge can
+        // also lie just outside the padding. The face map does not increase
+        // UV distances. Allow 2^-40 radians for both effects, well above
+        // the face and edge clipping errors of nine epsilons per axis.
+        let radius = add_upper(radius, S1ChordAngle::from_radians(4096.0 * f64::EPSILON));
+        (radius.length2() <= self.limit).then_some(Acceptance {
+            radius,
+            limit: self.limit,
+        })
+    }
+}
+
+pub(super) struct Acceptance {
+    radius: S1ChordAngle,
+    limit: f64,
+}
+
+impl Acceptance {
+    pub fn covers(&self, measured: S1ChordAngle) -> bool {
+        // The center distance can round down. Add the radius as an
+        // angle, not a squared chord. A sum saturated at PI cannot pass.
+        measured.length2() <= self.limit
+            && add_upper(expand(measured, DISTANCE_ERROR), self.radius).length2() <= self.limit
+    }
+}
+
+pub(super) fn edge_candidate(
     point: &[f64; 3],
     a: &[f64; 3],
     b: &[f64; 3],
     threshold: S1ChordAngle,
-) -> bool {
+) -> Option<S1ChordAngle> {
     let mut distance = S1ChordAngle::infinity();
     update_min_distance(point, a, b, &mut distance);
     debug_assert!(!distance.is_special());
     // Only an overestimate needs correction. The error bound increases up to 60 degrees;
     // beyond that discovery_error bounds the whole interval below the computed distance.
     // Subtract the squared-chord error, not another angle, and round down once more.
-    distance
+    let lower = distance
         .plus_error(-discovery_error(distance))
-        .predecessor()
-        > threshold
+        .predecessor();
+    (lower <= threshold).then_some(distance)
 }
 
 pub(super) fn search_threshold(
@@ -101,6 +152,71 @@ mod tests {
     use super::*;
     use crate::spatial::s2edge_distances::update_edge_pair_min_distance;
     use crate::spatial::sphere::Sphere;
+
+    fn edge_is_farther(
+        point: &[f64; 3],
+        a: &[f64; 3],
+        b: &[f64; 3],
+        threshold: S1ChordAngle,
+    ) -> bool {
+        edge_candidate(point, a, b, threshold).is_none()
+    }
+
+    #[test]
+    fn test_acceptance_encloses_unrounded_corner_directions() {
+        use crate::spatial::s2coords::face_uv_to_xyz;
+        use crate::spatial::s2edge_clipping::{EDGE_CLIP_ERROR_UV_COORD, FACE_CLIP_ERROR_UV_COORD};
+
+        let id = S2CellId(0x9fed71fb2db00000);
+        let center = Sphere::cell_center(id);
+        let radius = cell_radius::<Sphere>(id);
+        let test = Bounds::new(S1ChordAngle::right())
+            .acceptance(radius)
+            .unwrap();
+        let dot = |a: [f64; 3], b: [f64; 3]| -> BigRational {
+            a.into_iter()
+                .zip(b)
+                .map(|(x, y)| {
+                    BigRational::from_float(x).unwrap() * BigRational::from_float(y).unwrap()
+                })
+                .sum()
+        };
+        let error = FACE_CLIP_ERROR_UV_COORD + EDGE_CLIP_ERROR_UV_COORD;
+        for padding in [Sphere::CELL_PADDING, Sphere::CELL_PADDING + error] {
+            let cell = S2PaddedCell::<Sphere>::new(id, padding);
+            for i in 0..4 {
+                let uv = cell.bound().get_vertex(i);
+                let corner = face_uv_to_xyz(id.face(), uv[0], uv[1]);
+                // Compare cosines without rounding the normalized corner.
+                let inside = |r: S1ChordAngle| {
+                    let two = BigRational::from_integer(2.into());
+                    let d = BigRational::from_float(r.length2()).unwrap();
+                    (dot(center, corner) * &two).pow(2)
+                        >= (two - d).pow(2) * dot(center, center) * dot(corner, corner)
+                };
+                assert!(inside(test.radius));
+                if i == 0 && padding == Sphere::CELL_PADDING {
+                    assert!(!inside(radius));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_acceptance_leaves_the_margin_for_the_rim() {
+        let tiny = Bounds::new(S1ChordAngle::from_radians(1e-8));
+        assert!(tiny.acceptance(S1ChordAngle::zero()).is_none());
+        let radius = S1ChordAngle::from_radians(0.01);
+        let straight = Bounds::new(S1ChordAngle::straight())
+            .acceptance(radius)
+            .unwrap();
+        assert!(!straight.covers(S1ChordAngle::from_radians(std::f64::consts::PI - 0.005)));
+        let test = Bounds::new(S1ChordAngle::from_radians(0.04))
+            .acceptance(radius)
+            .unwrap();
+        assert!(test.covers(S1ChordAngle::from_radians(0.029)));
+        assert!(!test.covers(S1ChordAngle::from_radians(0.03).predecessor()));
+    }
 
     #[test]
     fn test_padded_leaf_bounds_fit_every_ancestor() {

@@ -79,8 +79,7 @@ impl Fixture {
         Self {
             cells: cells.finish(),
             edges: edges.finish(),
-            // Keep the optional-sidecar reader path in fresh fixtures.
-            doc_ids: Vec::new(),
+            doc_ids: docs.finish(),
             max_doc: geometries.len() as u32,
         }
     }
@@ -186,12 +185,21 @@ impl Fixture {
                         occupied.rejected_range_levels.iter().sum::<u64>(),
                         occupied.boundary_rejected_ranges
                     );
+                    assert_eq!(
+                        occupied.accepted_range_levels.iter().sum::<u64>(),
+                        occupied.accepted_ranges
+                    );
+                    assert_eq!(
+                        occupied.hint_accepts + occupied.vertex_accepts + occupied.edge_accepts,
+                        occupied.accepted_ranges
+                    );
                     assert!(occupied.rejected_leaves <= occupied.boundary_rejected_ranges);
                     assert_eq!(
                         occupied.leaf_prechecks,
                         occupied.all_seen_leaves
                             + occupied.rejected_leaves
                             + occupied.stored_cells_opened
+                            + occupied.accepted_leaves
                     );
                     assert_eq!(
                         occupied.queue_pops,
@@ -199,6 +207,7 @@ impl Fixture {
                             + occupied.all_seen_leaves
                             + occupied.boundary_rejected_ranges
                             + occupied.stored_cells_opened
+                            + occupied.accepted_ranges
                     );
                     if occupied.queue_pops != 0 {
                         assert_eq!(occupied.range_lookups, 6 + 4 * occupied.range_splits);
@@ -737,5 +746,164 @@ fn test_long_fiber_parcel_grid_matches_full_geometry() {
             fixture.check_reference(&query, 61.0);
             fixture.check_reference(&query, 2000.0);
         }
+    }
+}
+
+#[test]
+fn test_occupied_accepts_the_middle_of_a_long_line() {
+    // The line stays on face 0. Its endpoints are both over 100 km from
+    // the points on face 1. Only the middle of the line is close enough.
+    let line = Geometry::<Plane>::LineString(vec![[44.99, -1.0], [44.99, 1.0]]);
+    let mut values: Vec<_> = (0..32)
+        .map(|i| {
+            let lon = 45.001 + i as f64 * 0.0001;
+            Geometry::MultiPoint(vec![[lon, 0.01], [lon, 0.011]])
+        })
+        .collect();
+    values.push(Geometry::Point([180.0, 0.0]));
+    for merged in [false, true] {
+        let fixture = Fixture::build(&values, merged);
+        assert_eq!(
+            fixture.reference_matches(&line, 10000.0),
+            (0..32).collect::<Vec<_>>()
+        );
+        let mut query = Distance::new_with_walk(
+            to_geometry_set(&line.project::<Sphere>(), 0),
+            10000.0 / EARTH_RADIUS,
+            CovererOptions::default(),
+            DistanceWalk::Occupied,
+        );
+        let first = u32::from_le_bytes(fixture.doc_ids[..4].try_into().unwrap());
+        assert!(first < 32);
+        let mut selective = BitSet::with_max_value(fixture.max_doc);
+        selective.insert((first + 1) % 32);
+        let mut distant = BitSet::with_max_value(fixture.max_doc);
+        distant.insert(32);
+        for first_only in [false, true] {
+            query.first_only = first_only;
+            for (filter, count) in [
+                (None, if first_only { 1 } else { 32 }),
+                (Some(&selective), 1),
+                (Some(&distant), 0),
+            ] {
+                let mut results = Vec::new();
+                for sidecar in [false, true] {
+                    let docs: &[u8] = if sidecar { &fixture.doc_ids } else { &[] };
+                    let reader = CellIndexReader::open_with_doc_ids(&fixture.cells, docs).unwrap();
+                    let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(
+                        &fixture.edges,
+                    )
+                    .unwrap()]);
+                    let mut stats = DistanceStats::default();
+                    let hits = query.search_with_stats(
+                        &reader,
+                        filter,
+                        &mut resolver,
+                        fixture.max_doc,
+                        &mut stats,
+                    );
+                    let actual: Vec<_> = (0..fixture.max_doc)
+                        .filter(|&doc| hits.contains(doc))
+                        .collect();
+                    assert_eq!(actual.len(), count);
+                    assert!(actual
+                        .iter()
+                        .all(|&doc| doc < 32 && filter.is_none_or(|set| set.contains(doc))));
+                    let work = stats.occupied;
+                    assert!(work.edge_accepts > 0);
+                    assert_eq!(work.bulk_documents_added, count as u64);
+                    assert_eq!(
+                        work.bulk_sidecar_refs + work.bulk_shape_refs,
+                        work.bulk_documents_added
+                            + work.bulk_repeat_skips
+                            + work.bulk_filtered_skips
+                            + work.bulk_seen_skips
+                    );
+                    if sidecar {
+                        assert_eq!(work.bulk_cells_decoded + work.bulk_shape_refs, 0);
+                    } else if !first_only {
+                        assert_eq!(
+                            work.bulk_cells_decoded,
+                            work.accepted_positions - work.accepted_leaves
+                        );
+                        assert!(work.bulk_cells_decoded > 0);
+                    }
+                    if !first_only && filter.is_none() {
+                        assert_eq!(work.bulk_repeat_skips, 32);
+                    }
+                    results.push((
+                        actual,
+                        work.queue_pops,
+                        work.accepted_ranges,
+                        work.bulk_sidecar_refs + work.bulk_shape_refs,
+                    ));
+                }
+                assert_eq!(results[0], results[1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_occupied_rim_at_the_computed_distance_across_faces() {
+    let point = Geometry::<Plane>::Point([44.9999, 0.0]);
+    let candidate = Geometry::Point([45.0001, 0.0]);
+    let fixture = Fixture::new(&[candidate.clone()]);
+    let set = to_geometry_set(&point.project::<Sphere>(), 0);
+    let distance = full_distance(&set, &to_geometry_set(&candidate.project::<Sphere>(), 0));
+    let mut query = Distance::new_with_walk(
+        set,
+        distance.to_radians(),
+        CovererOptions::default(),
+        DistanceWalk::Occupied,
+    );
+    let reader = CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
+    let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
+    for (limit, expected) in [
+        (distance.predecessor(), 0),
+        (distance, 1),
+        (distance.successor(), 1),
+    ] {
+        query.max_distance = Some(limit);
+        let mut stats = DistanceStats::default();
+        let hits =
+            query.search_with_stats(&reader, None, &mut resolver, fixture.max_doc, &mut stats);
+        assert_eq!(hits.len(), expected);
+        assert_eq!(stats.occupied.accepted_ranges, 0);
+        assert_eq!(stats.occupied.edge_pairs, 1);
+    }
+}
+
+#[test]
+fn test_occupied_interior_cells_near_a_face_boundary() {
+    let Geometry::Polygon(mut rings) = square(45.0, 0.0, 0.12) else {
+        unreachable!()
+    };
+    let Geometry::Polygon(hole) = square(45.0, 0.0, 0.02) else {
+        unreachable!()
+    };
+    rings.push(hole[0].iter().rev().copied().collect());
+    let mut values = vec![Geometry::Polygon(rings)];
+    for i in 0..80 {
+        values.push(Geometry::Point([45.005 + i as f64 * 0.0001, 0.06]));
+    }
+    for merged in [false, true] {
+        let fixture = Fixture::build(&values, merged);
+        let cells = CellIndexReader::open(&fixture.cells).unwrap();
+        let edges = EdgeReader::<Sphere>::open(&fixture.edges).unwrap();
+        let mut interiors = 0;
+        for cell in cells.iter() {
+            for shape in cell.shapes {
+                if shape.edge_indices.is_empty() {
+                    let entry = edges.locate_entry(shape.geometry_id.1);
+                    assert!(shape.contains_center);
+                    assert!(entry.contains_point(&Sphere::cell_center(cell.cell_id)));
+                    interiors += 1;
+                }
+            }
+        }
+        assert!(interiors > 0);
+        fixture.check(&Geometry::Point([44.999, 0.0]), 500.0, &[]);
+        fixture.check_reference(&Geometry::Point([44.999, 0.06]), 2000.0);
     }
 }

@@ -1,8 +1,8 @@
 //! Find indexed geometries within a distance of the query geometry.
 //!
 //! A covering descent searches the query interior. A uniform flood or an experimental
-//! occupied-range walk searches around its boundary. Cell overlap only identifies
-//! candidates. Containment and edge distances determine which geometries match.
+//! occupied-range walk searches around its boundary. The latter can accept a
+//! complete stored range when a single point on the query is close enough.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
@@ -15,8 +15,8 @@ use super::clip_options::ClipOptions;
 use super::clipper::Clipper;
 use super::covering::{split_edges, CoveringCell};
 use super::distance_boundary::DistanceBoundary;
-use super::distance_bounds::{discovery_distance, xyz};
-use super::distance_tree::QueryTree;
+use super::distance_bounds::{xyz, Bounds};
+use super::distance_tree::{Decision, QueryTree};
 use super::edge_crosser::EdgeCrosser;
 use super::edge_provider::EdgeProvider;
 use super::edge_resolver::EdgeResolver;
@@ -57,6 +57,26 @@ pub struct DistancePhaseStats {
     pub query_nodes_rejected: u64,
     pub query_edge_bounds: u64,
     pub complete_member_contains_tests: u64,
+    pub hint_tests: u64,
+    pub hint_accepts: u64,
+    pub vertex_tests: u64,
+    pub vertex_accepts: u64,
+    pub edge_tests: u64,
+    pub edge_accepts: u64,
+    pub accepted_ranges: u64,
+    pub accepted_range_levels: [u64; 31],
+    pub accepted_leaves: u64,
+    /// Directory positions covered, even if the search stops at the first match.
+    pub accepted_positions: u64,
+    pub bulk_sidecar_refs: u64,
+    /// Additional decodes. A singleton was already read for the leaf precheck.
+    pub bulk_cells_decoded: u64,
+    pub bulk_shape_refs: u64,
+    pub bulk_seen_skips: u64,
+    pub bulk_filtered_skips: u64,
+    pub bulk_repeat_skips: u64,
+    /// Included in documents_added.
+    pub bulk_documents_added: u64,
     pub boundary_rejected_ranges: u64,
     pub range_splits: u64,
     /// Stored leaves decoded before testing the spatial bound.
@@ -165,8 +185,8 @@ impl<S: Surface> Distance<S> {
         Self::new_with_walk(set, max_distance, options, DistanceWalk::Flood)
     }
 
-    /// Select the boundary walk. The occupied control uses per-member containment and
-    /// rejection only; it does not accept complete stored ranges.
+    /// Select the boundary walk. The occupied walk can accept a whole
+    /// range with or without the optional document id file.
     pub fn new_with_walk(
         set: GeometrySet<S>,
         max_distance: f64,
@@ -234,14 +254,17 @@ impl<S: Surface> Distance<S> {
                     (cell.cell_id, ids)
                 })
                 .collect();
+            let get_edge = |id: u32| {
+                let (member, edge) = edges[id as usize];
+                query_edges.get_edge((0, member), edge)
+            };
             match walk {
                 DistanceWalk::Flood => {
-                    boundary = Some(DistanceBoundary::build::<S>(distance, seeds, &|id| {
-                        let (member, edge) = edges[id as usize];
-                        query_edges.get_edge((0, member), edge)
-                    }));
+                    boundary = Some(DistanceBoundary::build::<S>(distance, seeds, &get_edge));
                 }
-                DistanceWalk::Occupied => query_tree = Some(QueryTree::build::<S>(seeds)),
+                DistanceWalk::Occupied => {
+                    query_tree = Some(QueryTree::build::<S>(seeds, &get_edge))
+                }
             }
         }
         Self {
@@ -595,10 +618,10 @@ impl<S: Surface> Distance<S> {
         matches: &mut Matches,
         stats: &mut DistancePhaseStats,
     ) {
-        if tree.roots.is_empty() {
+        if tree.roots.nodes.is_empty() {
             return;
         }
-        let distance = discovery_distance(self.max_distance.unwrap());
+        let bounds = Bounds::new(self.max_distance.unwrap());
         let mut pending = Vec::new();
         for face in 0..6 {
             if RECORD {
@@ -648,15 +671,34 @@ impl<S: Surface> Distance<S> {
                     continue;
                 }
             }
-            let retained = tree.retain::<S, RECORD>(
+            let Decision::Retain(retained) = tree.retain::<S, RECORD>(
                 cell,
                 leaf.is_some(),
-                &query_nodes,
-                distance,
+                query_nodes,
+                bounds,
                 &get_edge,
                 stats,
-            );
-            if retained.is_empty() {
+            ) else {
+                if RECORD {
+                    stats.accepted_ranges += 1;
+                    stats.accepted_range_levels[cell.level() as usize] += 1;
+                    stats.accepted_positions += u64::from(end - start);
+                    stats.accepted_leaves += u64::from(leaf.is_some());
+                }
+                if self.accept_range::<RECORD>(
+                    reader,
+                    start..end,
+                    leaf.as_ref(),
+                    terms_filter,
+                    edge_resolver,
+                    matches,
+                    stats,
+                ) {
+                    return;
+                }
+                continue;
+            };
+            if retained.nodes.is_empty() {
                 if RECORD {
                     stats.boundary_rejected_ranges += 1;
                     stats.rejected_range_levels[cell.level() as usize] += 1;
@@ -670,7 +712,7 @@ impl<S: Surface> Distance<S> {
                 if RECORD {
                     stats.occupied_leaf_levels[cell.level() as usize] += 1;
                 }
-                tree.edge_ids(&retained, &mut query_edges);
+                tree.edge_ids(&retained.nodes, &mut query_edges);
                 if self.visit_cell::<RECORD>(
                     stored,
                     &query_edges,
@@ -712,6 +754,82 @@ impl<S: Surface> Distance<S> {
                 }
             }
         }
+    }
+
+    // Acceptance assumes each listed value has a point in the enlarged
+    // range cap. An edge near the cell or a genuinely interior cell center
+    // suffices. Merely listing every edge somewhere would not suffice.
+    fn accept_range<'a, const RECORD: bool>(
+        &self,
+        reader: &'a CellIndexReader<'a>,
+        range: std::ops::Range<u32>,
+        leaf: Option<&ShapeCell>,
+        terms_filter: Option<&BitSet>,
+        edge_resolver: &EdgeResolver<'a, S>,
+        matches: &mut Matches,
+        stats: &mut DistancePhaseStats,
+    ) -> bool {
+        // The sidecar names documents, not geometries. Leave the geometry
+        // bits alone on both paths. A later visit checks the document bit
+        // before locating the geometry.
+        let mut admit = |doc_id, stats: &mut DistancePhaseStats| {
+            if terms_filter.is_some_and(|filter| !filter.contains(doc_id)) {
+                if RECORD {
+                    stats.bulk_filtered_skips += 1;
+                }
+            } else if matches.doc_ids.contains(doc_id) {
+                if RECORD {
+                    stats.bulk_repeat_skips += 1;
+                }
+            } else {
+                matches.doc_ids.insert(doc_id);
+                if RECORD {
+                    stats.bulk_documents_added += 1;
+                    stats.documents_added += 1;
+                }
+                return self.first_only;
+            }
+            false
+        };
+        if !reader.doc_ids_data.is_empty() {
+            let mut stop = false;
+            reader.visit_doc_ids(range.start, range.end, |doc_id| {
+                if RECORD {
+                    stats.bulk_sidecar_refs += 1;
+                }
+                stop = admit(doc_id, stats);
+                !stop
+            });
+            return stop;
+        }
+        for pos in range {
+            let decoded;
+            let cell = if let Some(cell) = leaf {
+                cell
+            } else {
+                decoded = reader.cell_at(pos);
+                if RECORD {
+                    stats.bulk_cells_decoded += 1;
+                }
+                &decoded
+            };
+            for shape in &cell.shapes {
+                debug_assert!(shape.contains_center || !shape.edge_indices.is_empty());
+                if RECORD {
+                    stats.bulk_shape_refs += 1;
+                }
+                if matches.seen.contains(shape.geometry_id.1) {
+                    if RECORD {
+                        stats.bulk_seen_skips += 1;
+                    }
+                    continue;
+                }
+                if admit(edge_resolver.doc_id_for(shape.geometry_id), stats) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Check candidate geometries for containment or an edge pair within the requested distance.

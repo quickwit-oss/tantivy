@@ -1,7 +1,9 @@
 //! Adaptive query-boundary cells for the occupied distance walk.
 
 use super::distance::DistancePhaseStats;
-use super::distance_bounds::{add_upper, cell_radius, edge_is_farther, search_threshold, xyz};
+use super::distance_bounds::{
+    add_upper, cell_radius, edge_candidate, search_threshold, xyz, Bounds,
+};
 use super::s1chord_angle::S1ChordAngle;
 use super::s2cell_id::S2CellId;
 use super::surface::Surface;
@@ -14,11 +16,23 @@ enum Contents {
 struct Node {
     center: [f64; 3],
     radius: S1ChordAngle,
+    sample: [f64; 3],
     contents: Contents,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct Candidates {
+    pub nodes: Vec<usize>,
+    hint: Option<usize>,
+}
+
+pub(super) enum Decision {
+    Accept,
+    Retain(Candidates),
+}
+
 pub(super) struct QueryTree {
-    pub roots: Vec<usize>,
+    pub roots: Candidates,
     nodes: Vec<Node>,
     pub leaf_levels: [u64; 31],
 }
@@ -28,13 +42,16 @@ impl QueryTree {
         self.nodes.len()
     }
 
-    pub fn build<S: Surface>(mut cells: Vec<(S2CellId, Vec<u32>)>) -> Self {
+    pub fn build<S: Surface>(
+        mut cells: Vec<(S2CellId, Vec<u32>)>,
+        get_edge: &impl Fn(u32) -> (S::Point, S::Point),
+    ) -> Self {
         cells.retain(|(_, edges)| !edges.is_empty());
         assert!(cells
             .windows(2)
             .all(|pair| pair[0].0.range_max() < pair[1].0.range_min()));
         let mut tree = Self {
-            roots: Vec::new(),
+            roots: Candidates::default(),
             nodes: Vec::new(),
             leaf_levels: [0; 31],
         };
@@ -42,8 +59,8 @@ impl QueryTree {
         for face in 0..6 {
             let end = start + cells[start..].partition_point(|(id, _)| id.face() == face);
             if start < end {
-                let root = tree.build_range::<S>(&mut cells, start, end);
-                tree.roots.push(root);
+                let root = tree.build_range::<S>(&mut cells, start, end, get_edge);
+                tree.roots.nodes.push(root);
             }
             start = end;
         }
@@ -56,17 +73,13 @@ impl QueryTree {
         cells: &mut [(S2CellId, Vec<u32>)],
         start: usize,
         end: usize,
+        get_edge: &impl Fn(u32) -> (S::Point, S::Point),
     ) -> usize {
         let first = cells[start].0;
         let level = first.common_ancestor_level(cells[end - 1].0);
         assert!(level >= 0);
         let id = first.parent(level as i32);
-        let index = self.nodes.len();
-        self.nodes.push(Node {
-            center: xyz(&S::cell_center(id)),
-            radius: cell_radius::<S>(id),
-            contents: Contents::Children(Vec::new()),
-        });
+        let center = xyz(&S::cell_center(id));
         let contents = if end - start == 1 {
             self.leaf_levels[id.level() as usize] += 1;
             let mut edges = std::mem::take(&mut cells[start].1);
@@ -82,32 +95,71 @@ impl QueryTree {
                     cursor + cells[cursor..end].partition_point(|(cell, _)| child.contains(*cell));
                 if cursor < next {
                     assert!(next - cursor < end - start);
-                    children.push(self.build_range::<S>(cells, cursor, next));
+                    children.push(self.build_range::<S>(cells, cursor, next, get_edge));
                 }
                 cursor = next;
             }
             assert_eq!(cursor, end);
             Contents::Children(children)
         };
-        self.nodes[index].contents = contents;
+        // A query cell center need not lie on the query. Keep an actual
+        // vertex near the center, even when this node spans several cells.
+        let key = |p: &[f64; 3]| S1ChordAngle::from_points(&center, p);
+        let sample = match &contents {
+            Contents::Edges(edges) => edges
+                .iter()
+                .flat_map(|&edge| {
+                    let (a, b) = get_edge(edge);
+                    [xyz(&a), xyz(&b)]
+                })
+                .min_by_key(key),
+            Contents::Children(children) => children
+                .iter()
+                .map(|&i| self.nodes[i].sample)
+                .min_by_key(key),
+        }
+        .unwrap();
+        let index = self.nodes.len();
+        self.nodes.push(Node {
+            center,
+            radius: cell_radius::<S>(id),
+            sample,
+            contents,
+        });
         index
     }
 
-    /// Retain boundary candidates, not query-interior matches. distance already includes
-    /// the final edge-pair error. A persisted stored leaf forces descent to query leaves.
+    /// A stored leaf forces descent to query leaves unless a single
+    /// point on the query puts the entire stored range within reach.
     pub fn retain<S: Surface, const RECORD: bool>(
         &self,
         stored_cell: S2CellId,
         stored_leaf: bool,
-        candidates: &[usize],
-        distance: S1ChordAngle,
+        candidates: Candidates,
+        bounds: Bounds,
         get_edge: &impl Fn(u32) -> ([f64; 3], [f64; 3]),
         stats: &mut DistancePhaseStats,
-    ) -> Vec<usize> {
+    ) -> Decision {
         let center = xyz(&S::cell_center(stored_cell));
         let radius = cell_radius::<S>(stored_cell);
-        let edge_threshold = add_upper(distance, radius);
-        let mut pending = candidates.to_vec();
+        let acceptance = bounds.acceptance(radius);
+        let mut nearest = S1ChordAngle::infinity();
+        let mut hint = candidates.hint;
+        if let (Some(test), Some(index)) = (&acceptance, hint) {
+            // Children inherit the vertex, not the distance from the parent.
+            nearest = S1ChordAngle::from_points(&center, &self.nodes[index].sample);
+            if RECORD {
+                stats.hint_tests += 1;
+            }
+            if test.covers(nearest) {
+                if RECORD {
+                    stats.hint_accepts += 1;
+                }
+                return Decision::Accept;
+            }
+        }
+        let edge_threshold = add_upper(bounds.discovery, radius);
+        let mut pending = candidates.nodes;
         let mut retained = Vec::new();
         while let Some(index) = pending.pop() {
             let node = &self.nodes[index];
@@ -119,7 +171,7 @@ impl QueryTree {
                 .zip(node.center)
                 .map(|(a, b)| (a - b) * (a - b))
                 .sum();
-            if center_distance > search_threshold(distance, radius, node.radius) {
+            if center_distance > search_threshold(bounds.discovery, radius, node.radius) {
                 if RECORD {
                     stats.query_nodes_rejected += 1;
                 }
@@ -127,20 +179,48 @@ impl QueryTree {
             }
             match &node.contents {
                 Contents::Edges(edges) => {
-                    let possible = edges.iter().any(|&edge| {
+                    let possible = edges.iter().find_map(|&edge| {
                         if RECORD {
                             stats.query_edge_bounds += 1;
                         }
                         let (a, b) = get_edge(edge);
-                        !edge_is_farther(&center, &a, &b, edge_threshold)
+                        edge_candidate(&center, &a, &b, edge_threshold)
                     });
-                    if possible {
+                    if let Some(distance) = possible {
+                        // The nearest point may be far from either endpoint.
+                        if let Some(test) = &acceptance {
+                            if RECORD {
+                                stats.edge_tests += 1;
+                            }
+                            if test.covers(distance) {
+                                if RECORD {
+                                    stats.edge_accepts += 1;
+                                }
+                                return Decision::Accept;
+                            }
+                        }
                         retained.push(index);
                     } else if RECORD {
                         stats.query_nodes_rejected += 1;
                     }
                 }
                 Contents::Children(children) => {
+                    if let Some(test) = &acceptance {
+                        let distance = S1ChordAngle::from_points(&center, &node.sample);
+                        if RECORD {
+                            stats.vertex_tests += 1;
+                        }
+                        if distance < nearest {
+                            nearest = distance;
+                            hint = Some(index);
+                            if test.covers(distance) {
+                                if RECORD {
+                                    stats.vertex_accepts += 1;
+                                }
+                                return Decision::Accept;
+                            }
+                        }
+                    }
                     if stored_leaf || node.radius > radius {
                         pending.extend(children.iter().rev().copied());
                     } else {
@@ -149,7 +229,10 @@ impl QueryTree {
                 }
             }
         }
-        retained
+        Decision::Retain(Candidates {
+            nodes: retained,
+            hint,
+        })
     }
 
     pub fn edge_ids(&self, leaves: &[usize], output: &mut Vec<u32>) {
@@ -176,31 +259,87 @@ mod tests {
     use crate::spatial::s2edge_distances::update_edge_pair_min_distance;
     use crate::spatial::sphere::Sphere;
 
+    fn rejection_only(discovery: S1ChordAngle) -> Bounds {
+        Bounds {
+            discovery,
+            limit: -1.0,
+        }
+    }
+
+    impl Decision {
+        fn retained(self) -> Candidates {
+            let Self::Retain(candidates) = self else {
+                panic!("unexpected acceptance")
+            };
+            candidates
+        }
+    }
+
+    #[test]
+    fn test_vertex_hint_is_measured_from_each_child() {
+        let parent = S2CellId::from_face(0).child(0).child(1).child(2);
+        let near = parent.child(0).child(0).child(0);
+        let far = parent.child(3).child(3).child(3);
+        let p = Sphere::cell_center(near);
+        let other = S2CellId::from_face(0).child(3).child(3).child(3);
+        let get_edge = |id| {
+            let point = if id == 0 {
+                p
+            } else {
+                Sphere::cell_center(other)
+            };
+            (point, point)
+        };
+        let tree = QueryTree::build::<Sphere>(vec![(near, vec![0]), (other, vec![1])], &get_edge);
+        let bounds = Bounds::new(S1ChordAngle::from_radians(
+            1.05 * cell_radius::<Sphere>(parent).to_radians(),
+        ));
+        let mut stats = DistancePhaseStats::default();
+        let mut classify = |cell, candidates| {
+            tree.retain::<Sphere, true>(cell, false, candidates, bounds, &get_edge, &mut stats)
+        };
+        let candidates = classify(parent, tree.roots.clone()).retained();
+        assert!(candidates.hint.is_some());
+        assert!(matches!(
+            classify(far, candidates.clone()),
+            Decision::Retain(_)
+        ));
+        assert!(matches!(classify(near, candidates), Decision::Accept));
+        assert!(matches!(
+            classify(near, tree.roots.clone()),
+            Decision::Accept
+        ));
+        assert_eq!(stats.hint_accepts, 1);
+        assert_eq!(stats.vertex_accepts, 1);
+    }
+
     #[test]
     fn test_query_tree_keeps_faces_and_coarse_leaves() {
         let cells = (0..6)
             .map(|face| (S2CellId::from_face(face), vec![face as u32, face as u32]))
             .collect();
-        let tree = QueryTree::build::<Sphere>(cells);
-        assert_eq!(tree.roots.len(), 6);
-        assert_eq!(tree.nodes.len(), 6);
-        assert_eq!(tree.leaf_levels[0], 6);
         let get_edge = |id| {
             let point = Sphere::cell_center(S2CellId::from_face(id as i32));
             (point, point)
         };
+        let tree = QueryTree::build::<Sphere>(cells, &get_edge);
+        assert_eq!(tree.roots.nodes.len(), 6);
+        assert_eq!(tree.nodes.len(), 6);
+        assert_eq!(tree.leaf_levels[0], 6);
         for face in 0..6 {
             let cell = S2CellId::from_face(face).child(0).child(3);
-            let leaves = tree.retain::<Sphere, false>(
-                cell,
-                true,
-                &tree.roots,
-                S1ChordAngle::straight(),
-                &get_edge,
-                &mut DistancePhaseStats::default(),
-            );
+            let leaves = tree
+                .retain::<Sphere, false>(
+                    cell,
+                    true,
+                    tree.roots.clone(),
+                    rejection_only(S1ChordAngle::straight()),
+                    &get_edge,
+                    &mut DistancePhaseStats::default(),
+                )
+                .retained();
             let mut edges = Vec::new();
-            tree.edge_ids(&leaves, &mut edges);
+            tree.edge_ids(&leaves.nodes, &mut edges);
             assert_eq!(edges, vec![0, 1, 2, 3, 4, 5]);
         }
     }
@@ -210,28 +349,47 @@ mod tests {
         let face = S2CellId::from_face(0);
         let first = face.child(0).child(0);
         let last = face.child(3).child(3);
-        let tree = QueryTree::build::<Sphere>(vec![
-            (first, vec![0]),
-            (face.child(1), Vec::new()),
-            (last, vec![1]),
-        ]);
-        assert_eq!(tree.roots.len(), 1);
-        assert_eq!(tree.nodes.len(), 3);
-        assert_eq!(tree.leaf_levels[2], 2);
         let get_edge = |id| {
             let point = Sphere::cell_center(if id == 0 { first } else { last });
             (point, point)
         };
+        let tree = QueryTree::build::<Sphere>(
+            vec![
+                (first, vec![0]),
+                (face.child(1), Vec::new()),
+                (last, vec![1]),
+            ],
+            &get_edge,
+        );
+        assert_eq!(tree.roots.nodes.len(), 1);
+        assert_eq!(tree.nodes.len(), 3);
+        assert_eq!(tree.leaf_levels[2], 2);
         let distance = discovery_distance(S1ChordAngle::from_radians(1e-6));
         let mut stats = DistancePhaseStats::default();
-        let parent =
-            tree.retain::<Sphere, true>(face, false, &tree.roots, distance, &get_edge, &mut stats);
-        assert_eq!(parent, tree.roots);
+        let parent = tree
+            .retain::<Sphere, true>(
+                face,
+                false,
+                tree.roots.clone(),
+                rejection_only(distance),
+                &get_edge,
+                &mut stats,
+            )
+            .retained();
+        assert_eq!(parent.nodes, tree.roots.nodes);
         let leaf = Sphere::cell_id_from_point(&get_edge(0).0).parent(20);
-        let leaves =
-            tree.retain::<Sphere, true>(leaf, true, &parent, distance, &get_edge, &mut stats);
+        let leaves = tree
+            .retain::<Sphere, true>(
+                leaf,
+                true,
+                parent,
+                rejection_only(distance),
+                &get_edge,
+                &mut stats,
+            )
+            .retained();
         let mut edges = Vec::new();
-        tree.edge_ids(&leaves, &mut edges);
+        tree.edge_ids(&leaves.nodes, &mut edges);
         assert_eq!(edges, vec![0]);
         assert!(stats.query_nodes_rejected > 0);
         assert!(stats.query_edge_bounds > 0);
@@ -276,9 +434,9 @@ mod tests {
                 (cell.cell_id, ids)
             })
             .collect();
-        let tree = QueryTree::build::<Sphere>(cells);
-        assert!(tree.nodes.len() > tree.roots.len());
         let get_edge = |id: u32| edges[id as usize];
+        let tree = QueryTree::build::<Sphere>(cells, &get_edge);
+        assert!(tree.nodes.len() > tree.roots.nodes.len());
         for &(a, b) in &edges {
             let middle = normalize(&[a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
             for point in [a, b, middle, [-a[0], -a[1], -a[2]]] {
@@ -287,17 +445,19 @@ mod tests {
                     let mut candidates = tree.roots.clone();
                     for level in [0, 4, 12, 30] {
                         let cell = Sphere::cell_id_from_point(&point).parent(level);
-                        candidates = tree.retain::<Sphere, false>(
-                            cell,
-                            level == 30,
-                            &candidates,
-                            discovery_distance(distance),
-                            &get_edge,
-                            &mut DistancePhaseStats::default(),
-                        );
+                        candidates = tree
+                            .retain::<Sphere, false>(
+                                cell,
+                                level == 30,
+                                candidates,
+                                rejection_only(discovery_distance(distance)),
+                                &get_edge,
+                                &mut DistancePhaseStats::default(),
+                            )
+                            .retained();
                     }
                     let mut retained = Vec::new();
-                    tree.edge_ids(&candidates, &mut retained);
+                    tree.edge_ids(&candidates.nodes, &mut retained);
                     for (edge, &(c, d)) in edges.iter().enumerate() {
                         let mut actual = S1ChordAngle::infinity();
                         update_edge_pair_min_distance(&point, &point, &c, &d, &mut actual);
