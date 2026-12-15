@@ -73,7 +73,7 @@ pub struct DistancePhaseStats {
     /// Directory positions covered, even if the search stops at the first match.
     pub accepted_positions: u64,
     pub bulk_sidecar_refs: u64,
-    /// Additional decodes. A singleton was already read for the leaf precheck.
+    /// Cells decoded during bulk admission, excluding any read for the precheck.
     pub bulk_cells_decoded: u64,
     pub bulk_shape_refs: u64,
     pub bulk_seen_skips: u64,
@@ -84,8 +84,16 @@ pub struct DistancePhaseStats {
     pub boundary_rejected_ranges: u64,
     pub rejected_positions: u64,
     pub range_splits: u64,
-    /// Stored leaves decoded before testing the spatial bound.
+    /// Stored leaves checked before testing the spatial bound.
     pub leaf_prechecks: u64,
+    /// Document references read by the precheck, not by bulk admission.
+    pub precheck_sidecar_refs: u64,
+    /// Probes stopped at the first eligible document not yet matched.
+    pub precheck_short_circuits: u64,
+    /// Leaves skipped because every listed document matched or was excluded.
+    pub sidecar_settled_leaves: u64,
+    /// Singletons decoded for the geometry precheck or the rim visit.
+    pub leaf_decodes: u64,
     /// Leaves skipped without testing the bound because every geometry was seen.
     pub all_seen_leaves: u64,
     /// Stored leaves included in boundary_rejected_ranges.
@@ -665,32 +673,52 @@ impl<S: Surface> Distance<S> {
             if RECORD {
                 stats.queue_pops += 1;
             }
-            let leaf = (end - start == 1).then(|| reader.cell_at(start));
-            if let Some(stored) = &leaf {
+            let singleton = end - start == 1;
+            let mut leaf = None;
+            if singleton {
                 if RECORD {
                     stats.leaf_prechecks += 1;
                 }
-                // A stored leaf forces descent to the query leaves. Avoid that
-                // work if every geometry in the cell is already settled.
-                if stored
-                    .shapes
-                    .iter()
-                    .all(|shape| matches.seen.contains(shape.geometry_id.1))
-                {
+                if reader.doc_ids_data.is_empty() {
+                    let stored = reader.cell_at(start);
                     if RECORD {
-                        stats.all_seen_leaves += 1;
+                        stats.leaf_decodes += 1;
                     }
-                    continue;
+                    if stored
+                        .shapes
+                        .iter()
+                        .all(|shape| matches.seen.contains(shape.geometry_id.1))
+                    {
+                        if RECORD {
+                            stats.all_seen_leaves += 1;
+                        }
+                        continue;
+                    }
+                    leaf = Some(stored);
+                } else {
+                    // Bulk admission settles documents without marking their geometries.
+                    let mut settled = true;
+                    reader.visit_doc_ids(start, end, |doc_id| {
+                        if RECORD {
+                            stats.precheck_sidecar_refs += 1;
+                        }
+                        settled = terms_filter.is_some_and(|filter| !filter.contains(doc_id))
+                            || matches.doc_ids.contains(doc_id);
+                        settled
+                    });
+                    if settled {
+                        if RECORD {
+                            stats.sidecar_settled_leaves += 1;
+                        }
+                        continue;
+                    }
+                    if RECORD {
+                        stats.precheck_short_circuits += 1;
+                    }
                 }
             }
-            let decision = tree.retain::<S, RECORD>(
-                cell,
-                leaf.is_some(),
-                query_nodes,
-                bounds,
-                &get_edge,
-                stats,
-            );
+            let decision =
+                tree.retain::<S, RECORD>(cell, singleton, query_nodes, bounds, &get_edge, stats);
             let Decision::Retain(retained) = decision else {
                 let interior = matches!(decision, Decision::BeyondBoundary);
                 if interior {
@@ -704,7 +732,7 @@ impl<S: Surface> Distance<S> {
                             stats.boundary_rejected_ranges += 1;
                             stats.rejected_positions += u64::from(end - start);
                             stats.rejected_range_levels[cell.level() as usize] += 1;
-                            stats.rejected_leaves += u64::from(leaf.is_some());
+                            stats.rejected_leaves += u64::from(singleton);
                         }
                         continue;
                     }
@@ -713,7 +741,7 @@ impl<S: Surface> Distance<S> {
                     stats.accepted_ranges += 1;
                     stats.accepted_range_levels[cell.level() as usize] += 1;
                     stats.accepted_positions += u64::from(end - start);
-                    stats.accepted_leaves += u64::from(leaf.is_some());
+                    stats.accepted_leaves += u64::from(singleton);
                 }
                 let before = stats.bulk_documents_added;
                 let stop = self.accept_range::<RECORD>(
@@ -735,7 +763,13 @@ impl<S: Surface> Distance<S> {
                 }
                 continue;
             };
-            if let Some(stored) = &leaf {
+            if singleton {
+                let stored = leaf.get_or_insert_with(|| {
+                    if RECORD {
+                        stats.leaf_decodes += 1;
+                    }
+                    reader.cell_at(start)
+                });
                 if RECORD {
                     stats.occupied_leaf_levels[cell.level() as usize] += 1;
                 }

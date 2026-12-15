@@ -44,6 +44,10 @@ impl Fixture {
         for (doc, geometry) in geometries.iter().enumerate() {
             writer.add_set(to_geometry_set(&geometry.project::<Sphere>(), doc as u32));
         }
+        Self::from_writer(writer, geometries.len() as u32)
+    }
+
+    fn from_writer(writer: SurfaceFieldWriter<Sphere>, max_doc: u32) -> Self {
         let mut cells = CountingWriter::wrap(Vec::new());
         let mut edges = CountingWriter::wrap(Vec::new());
         let mut docs = CountingWriter::wrap(Vec::new());
@@ -54,7 +58,7 @@ impl Fixture {
             cells: cells.finish(),
             edges: edges.finish(),
             doc_ids: docs.finish(),
-            max_doc: geometries.len() as u32,
+            max_doc,
         }
     }
 
@@ -210,11 +214,17 @@ impl Fixture {
                     if query.query_tree.is_some() {
                         assert_eq!(stats.covering.range_lookups, 0);
                         assert_eq!(stats.covering.stored_cells_opened, 0);
+                        assert_eq!(occupied.all_seen_leaves, 0);
+                        assert_eq!(occupied.leaf_decodes, occupied.stored_cells_opened);
+                        assert_eq!(
+                            occupied.leaf_prechecks,
+                            occupied.sidecar_settled_leaves + occupied.precheck_short_circuits
+                        );
                         if !first_only && occupied.queue_pops != 0 {
                             assert_eq!(
                                 occupied.accepted_positions
                                     + occupied.rejected_positions
-                                    + occupied.all_seen_leaves
+                                    + occupied.sidecar_settled_leaves
                                     + occupied.stored_cells_opened,
                                 u64::from(reader.cell_count())
                             );
@@ -245,7 +255,7 @@ impl Fixture {
                     assert!(occupied.rejected_leaves <= occupied.boundary_rejected_ranges);
                     assert_eq!(
                         occupied.leaf_prechecks,
-                        occupied.all_seen_leaves
+                        occupied.sidecar_settled_leaves
                             + occupied.rejected_leaves
                             + occupied.stored_cells_opened
                             + occupied.accepted_leaves
@@ -253,7 +263,7 @@ impl Fixture {
                     assert_eq!(
                         occupied.queue_pops,
                         occupied.range_splits
-                            + occupied.all_seen_leaves
+                            + occupied.sidecar_settled_leaves
                             + occupied.boundary_rejected_ranges
                             + occupied.stored_cells_opened
                             + occupied.accepted_ranges
@@ -724,6 +734,100 @@ fn test_occupied_prechecks_mixed_and_distant_leaves() {
 }
 
 #[test]
+fn test_occupied_prechecks_the_last_document_in_the_last_cell() {
+    // Face 1 is visited first. Only its last point is eligible. The point
+    // on face 0 is excluded without ever meeting the query vertex.
+    let points = [
+        Geometry::Point([0.0, 0.0]),
+        Geometry::Point([90.0, 0.001]),
+        Geometry::Point([90.0, 0.0]),
+    ];
+    for merged in [false, true] {
+        let fixture = Fixture::build(&points, merged);
+        let reader = CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
+        let mut resolver =
+            EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
+        assert_eq!(reader.cell_count(), 2);
+        let mut docs = Vec::new();
+        reader.visit_doc_ids(1, 2, |id| {
+            docs.push(id);
+            true
+        });
+        assert_eq!(docs, [1, 2]);
+        let mut live = BitSet::with_max_value(fixture.max_doc);
+        live.insert(2);
+        let mut query = Distance::new_with_walk(
+            to_geometry_set(&points[2].project::<Sphere>(), 0),
+            200.0 / EARTH_RADIUS,
+            CovererOptions::default(),
+            DistanceWalk::Occupied,
+        );
+        let mut stats = DistanceStats::default();
+        let hits =
+            query.search_with_stats(&reader, None, &mut resolver, fixture.max_doc, &mut stats);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(stats.occupied.rejected_leaves, 1);
+        assert_eq!(stats.occupied.leaf_decodes, 1);
+        for first in [false, true] {
+            query.first_only = first;
+            let mut stats = DistanceStats::default();
+            let hits = query.search_with_stats(
+                &reader,
+                Some(&live),
+                &mut resolver,
+                fixture.max_doc,
+                &mut stats,
+            );
+            assert_eq!(hits.len(), 1);
+            assert!(hits.contains(2));
+            let work = stats.occupied;
+            assert_eq!(work.leaf_prechecks, if first { 1 } else { 2 });
+            assert_eq!(work.precheck_sidecar_refs, if first { 2 } else { 3 });
+            assert_eq!(work.precheck_short_circuits, 1);
+            assert_eq!(work.sidecar_settled_leaves, u64::from(!first));
+            assert_eq!(work.leaf_decodes, 1);
+            assert_eq!(work.stored_cells_opened, 1);
+        }
+    }
+}
+
+#[test]
+fn test_occupied_bulk_match_skips_another_value_of_the_document() {
+    // Two groups on the same face force a split. The first group visited
+    // settles the document without marking any of its members seen.
+    let mut writer = SurfaceFieldWriter::<Sphere>::new();
+    for point in [[-10.0, -10.0], [10.0, 10.0]] {
+        let value = Geometry::<Plane>::MultiPoint(vec![point; 8]);
+        writer.add_set(to_geometry_set(&value.project::<Sphere>(), 0));
+    }
+    let fixture = Fixture::from_writer(writer, 1);
+    let reader = CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
+    assert_eq!(reader.cell_count(), 2);
+    let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
+    let point = Geometry::<Plane>::Point([10.0, 10.0]);
+    let query = Distance::new_with_walk(
+        to_geometry_set(&point.project::<Sphere>(), 0),
+        1.1,
+        CovererOptions::default(),
+        DistanceWalk::Occupied,
+    );
+    let mut stats = DistanceStats::default();
+    let hits = query.search_with_stats(&reader, None, &mut resolver, fixture.max_doc, &mut stats);
+    assert!(hits.contains(0));
+    assert_eq!(stats.containment.documents_added, 0);
+    let work = stats.occupied;
+    assert_eq!(work.leaf_prechecks, 2);
+    assert_eq!(work.accepted_leaves, 1);
+    assert_eq!(work.bulk_documents_added, 1);
+    assert_eq!(work.bulk_sidecar_refs, 8);
+    assert_eq!(work.precheck_sidecar_refs, 9);
+    assert_eq!(work.precheck_short_circuits, 1);
+    assert_eq!(work.sidecar_settled_leaves, 1);
+    assert_eq!(work.leaf_decodes, 0);
+    assert_eq!(work.stored_cells_opened, 0);
+}
+
+#[test]
 fn test_distance_rim_and_leaf_scale_queries() {
     for meters in [0.000001, 61.0, 2000.0] {
         let degrees = (meters / EARTH_RADIUS).to_degrees();
@@ -750,7 +854,8 @@ fn test_computed_distance_threshold_is_inclusive() {
                 CovererOptions::default(),
                 walk,
             );
-            let reader = CellIndexReader::open(&fixture.cells).unwrap();
+            let reader =
+                CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
             let mut resolver =
                 EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
             // Set the chord threshold directly so conversion to radians and back cannot change it.
