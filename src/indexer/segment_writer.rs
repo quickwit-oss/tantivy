@@ -848,6 +848,57 @@ mod tests {
     }
 
     #[test]
+    fn test_discount_overlaps() -> crate::Result<()> {
+        let indexing =
+            TextFieldIndexing::default().set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        let mut schema_builder = Schema::builder();
+        let all_tokens = schema_builder.add_text_field(
+            "all_tokens",
+            TextOptions::default().set_indexing_options(indexing.clone()),
+        );
+        let discounted = schema_builder.add_text_field(
+            "discounted",
+            TextOptions::default().set_indexing_options(indexing.set_discount_overlaps(true)),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+
+        // "st" is indexed with its synonym "sankt", at the same position.
+        let token = |position, text: &str| Token {
+            position,
+            text: text.to_string(),
+            ..Default::default()
+        };
+        let street = PreTokenizedString {
+            text: "st anna".to_string(),
+            tokens: vec![token(0, "st"), token(0, "sankt"), token(1, "anna")],
+        };
+        let mut doc = TantivyDocument::default();
+        for field in [all_tokens, discounted] {
+            // The positions restart in the second value: its first token is not an overlap.
+            doc.add_pre_tokenized_text(field, street.clone());
+            doc.add_pre_tokenized_text(field, street.clone());
+        }
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        index_writer.add_document(doc)?;
+        index_writer.commit()?;
+
+        let searcher = index.reader()?.searcher();
+        let segment_reader = searcher.segment_reader(0);
+        for (field, expected_fieldnorm) in [(all_tokens, 6), (discounted, 4)] {
+            let fieldnorm_reader = segment_reader.get_fieldnorms_reader(field)?;
+            assert_eq!(fieldnorm_reader.fieldnorm(0), expected_fieldnorm);
+            // The overlapping tokens are still indexed, and still count in the average length.
+            let inverted_index = segment_reader.inverted_index(field)?;
+            assert_eq!(inverted_index.total_num_tokens(), 6);
+            assert_eq!(
+                inverted_index.doc_freq(&Term::from_field_text(field, "sankt"))?,
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_show_error_when_tokenizer_not_registered() {
         let text_field_indexing = TextFieldIndexing::default()
             .set_tokenizer("custom_en")

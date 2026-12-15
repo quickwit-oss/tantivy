@@ -244,7 +244,7 @@ impl InvertedIndexPluginWriter {
                         );
                     }
                 }
-                FieldType::Str(_) => {
+                FieldType::Str(text_options) => {
                     let mut indexing_position = IndexingPosition::default();
                     for value in values {
                         let value = value.as_value();
@@ -269,8 +269,14 @@ impl InvertedIndexPluginWriter {
                         );
                     }
                     if field_entry.has_fieldnorms() {
-                        self.fieldnorms_writer
-                            .record(doc_id, field, indexing_position.num_tokens);
+                        let discount_overlaps = text_options
+                            .get_indexing_options()
+                            .is_some_and(|indexing| indexing.discount_overlaps());
+                        let mut fieldnorm = indexing_position.num_tokens;
+                        if discount_overlaps {
+                            fieldnorm -= indexing_position.num_overlaps;
+                        }
+                        self.fieldnorms_writer.record(doc_id, field, fieldnorm);
                     }
                 }
                 FieldType::U64(_) => {
