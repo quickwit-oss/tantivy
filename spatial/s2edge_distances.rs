@@ -67,15 +67,7 @@ pub fn get_update_min_distance_max_error(dist: S1ChordAngle) -> f64 {
     )
 }
 
-// Port of AlwaysUpdateMinInteriorDistance<always_update>.
-fn always_update_min_interior_distance<const ALWAYS_UPDATE: bool>(
-    x: &[f64; 3],
-    a: &[f64; 3],
-    b: &[f64; 3],
-    xa2: f64,
-    xb2: f64,
-    min_dist: &mut S1ChordAngle,
-) -> bool {
+fn excludes_interior(xa2: f64, xb2: f64, ab2: f64) -> bool {
     // The closest point on AB could either be one of the two vertices (the
     // "vertex case") or in the interior (the "interior case").  Let C = A x B.
     // If X is in the spherical wedge extending from A to B around the axis
@@ -94,11 +86,20 @@ fn always_update_min_interior_distance<const ALWAYS_UPDATE: bool>(
     // the law of cosines:
     //
     //            | XA^2 - XB^2 | < AB^2      (*)
-    //
-    // There are two sources of error in the expression above (*).
-    let ab2 = norm2(&sub(a, b));
     let max_error = 4.75 * f64::EPSILON * (xa2 + xb2 + ab2) + 8.0 * f64::EPSILON * f64::EPSILON;
-    if (xa2 - xb2).abs() >= ab2 + max_error {
+    (xa2 - xb2).abs() >= ab2 + max_error
+}
+
+// Port of AlwaysUpdateMinInteriorDistance<always_update>.
+fn always_update_min_interior_distance<const ALWAYS_UPDATE: bool>(
+    x: &[f64; 3],
+    a: &[f64; 3],
+    b: &[f64; 3],
+    xa2: f64,
+    xb2: f64,
+    min_dist: &mut S1ChordAngle,
+) -> bool {
+    if excludes_interior(xa2, xb2, norm2(&sub(a, b))) {
         return false;
     }
 
@@ -180,6 +181,58 @@ pub fn update_edge_pair_min_distance(
     let c = update_min_distance(b0, a0, a1, min_dist);
     let d = update_min_distance(b1, a0, a1, min_dist);
     a | b | c | d
+}
+
+// Compare the fixed edge AB with CD using the same inclusive threshold as
+// the search. Restart even for adjacent edges to start with the same sign
+// as a fresh crosser.
+pub(super) fn edge_pair_within(
+    edge: &mut S2EdgeCrosser,
+    c: &[f64; 3],
+    d: &[f64; 3],
+    limit: S1ChordAngle,
+) -> bool {
+    let mut distance = S1ChordAngle::infinity();
+    if edge.a() == edge.b() {
+        assert!((norm2(c) - 1.0).abs() < 5.0 * f64::EPSILON);
+        assert!((norm2(d) - 1.0).abs() < 5.0 * f64::EPSILON);
+        // AB is a point. The two updates against AB can only contribute
+        // endpoint distances, even if the projection onto CD rounds up.
+        let p = edge.a();
+        let pc = norm2(&sub(p, c));
+        let pd = norm2(&sub(p, d));
+        if S1ChordAngle::from_length2(pc.min(pd)) <= limit {
+            return true;
+        }
+        return always_update_min_interior_distance::<false>(p, c, d, pc, pd, &mut distance)
+            && distance <= limit;
+    }
+    edge.restart_at(c);
+    if edge.crossing_sign(d) >= 0 {
+        return S1ChordAngle::zero() <= limit;
+    }
+
+    let a = edge.a();
+    let b = edge.b();
+    let ab = norm2(&sub(a, b));
+    let cd = norm2(&sub(c, d));
+    let ac = norm2(&sub(a, c));
+    let ad = norm2(&sub(a, d));
+    let bc = norm2(&sub(b, c));
+    let bd = norm2(&sub(b, d));
+    if excludes_interior(ac, ad, cd)
+        && excludes_interior(bc, bd, cd)
+        && excludes_interior(ac, bc, ab)
+        && excludes_interior(ad, bd, ab)
+    {
+        return S1ChordAngle::from_length2(ac.min(ad).min(bc.min(bd))) <= limit;
+    }
+
+    // Keep the running minimum, not the limit, in the projection tests.
+    let mut within = |x: &[f64; 3], u: &[f64; 3], v: &[f64; 3]| {
+        update_min_distance(x, u, v, &mut distance) && distance <= limit
+    };
+    within(a, c, d) || within(b, c, d) || within(c, a, b) || within(d, a, b)
 }
 
 /// Returns true if the minimum distance between two edges is less than distance.

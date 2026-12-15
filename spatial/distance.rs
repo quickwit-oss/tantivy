@@ -13,6 +13,7 @@ use super::cell_index_reader::CellIndexReader;
 use super::clip_options::ClipOptions;
 use super::clipper::Clipper;
 use super::covering::{split_edges, CoveringCell};
+use super::crossings::S2EdgeCrosser;
 use super::distance_boundary::DistanceBoundary;
 use super::distance_bounds::{xyz, Bounds};
 use super::distance_tree::{Decision, QueryTree};
@@ -26,7 +27,7 @@ use super::query_edge_provider::QueryEdgeProvider;
 use super::region_coverer::CovererOptions;
 use super::s1chord_angle::S1ChordAngle;
 use super::s2cell_id::S2CellId;
-use super::s2edge_distances::update_edge_pair_min_distance;
+use super::s2edge_distances::edge_pair_within;
 use super::s2padded_cell::S2PaddedCell;
 use super::shape_index::{ShapeCell, ShapeIndex};
 use super::shape_index_region::index_contains_point;
@@ -998,21 +999,16 @@ impl<S: Surface> Distance<S> {
                         stats.stored_edge_fetches += 1;
                     }
                     let (a, b) = located.edge(candidate_edge);
+                    let mut pair = self
+                        .max_distance
+                        .map(|limit| (S2EdgeCrosser::new(&xyz(&a), &xyz(&b)), limit));
                     for &query_edge in query_edges {
                         if RECORD {
                             stats.edge_pairs += 1;
                         }
                         let (c, d) = self.edge(query_edge);
-                        if let Some(max_distance) = self.max_distance {
-                            let mut distance = S1ChordAngle::infinity();
-                            update_edge_pair_min_distance(
-                                &xyz(&a),
-                                &xyz(&b),
-                                &xyz(&c),
-                                &xyz(&d),
-                                &mut distance,
-                            );
-                            found = distance <= max_distance;
+                        if let Some((edge, limit)) = &mut pair {
+                            found = edge_pair_within(edge, &xyz(&c), &xyz(&d), *limit);
                         } else {
                             found = S::EdgeCrosser::new(&a, &b).crossing_sign_two(&c, &d) > 0;
                         }

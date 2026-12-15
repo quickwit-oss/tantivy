@@ -9,6 +9,7 @@ use crate::spatial::geometry_set::EdgeSet;
 use crate::spatial::intersects::Intersects;
 use crate::spatial::merge_field::{merge_field, MergeSource};
 use crate::spatial::plane::Plane;
+use crate::spatial::s2edge_distances::update_edge_pair_min_distance;
 use crate::spatial::sphere::Sphere;
 
 const EARTH_RADIUS: f64 = 6_371_000.0;
@@ -883,6 +884,49 @@ fn test_distance_rim_and_leaf_scale_queries() {
             Geometry::Point([-degrees * 0.99999999, 0.0]),
         ]);
         fixture.check(&Geometry::Point([0.0, 0.0]), meters, &[0, 2]);
+    }
+}
+
+#[test]
+fn test_edge_pair_within() {
+    use crate::spatial::math::normalize;
+
+    let x = [1.0, 0.0, 0.0];
+    let y = [0.0, 1.0, 0.0];
+    let z = [0.0, 0.0, 1.0];
+    let tiny = 2.0f64.powi(-60);
+    let near = [1.0, tiny, 0.0];
+    let far = [-1.0, 2.0f64.powi(-48), 0.0];
+    let high = normalize(&[1.0, 1.0, 1.0]);
+    let low = normalize(&[1.0, 1.0, -1.0]);
+    let p = [1.0 + f64::EPSILON, 0.0, 0.0];
+    let q = [-1.0 - f64::EPSILON, 0.0, 0.0];
+    let edges = [
+        (p, p),
+        (q, q),
+        (x, x),
+        (near, near),
+        (far, far),
+        (x, near),
+        (x, far),
+        (x, y),
+        (high, low),
+        (low, z),
+        (y, z),
+        (z, z),
+    ];
+    for (a, b) in edges {
+        let mut edge = S2EdgeCrosser::new(&a, &b);
+        for (c, d) in edges {
+            let mut distance = S1ChordAngle::infinity();
+            update_edge_pair_min_distance(&a, &b, &c, &d, &mut distance);
+            for limit in [distance.predecessor(), distance, distance.successor()] {
+                assert_eq!(
+                    edge_pair_within(&mut edge, &c, &d, limit),
+                    distance <= limit
+                );
+            }
+        }
     }
 }
 
