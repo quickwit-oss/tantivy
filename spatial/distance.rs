@@ -47,6 +47,7 @@ pub struct DistancePhaseStats {
     pub edge_pairs: u64,
     pub containment_edges: u64,
     pub point_lookups: u64,
+    /// In the occupied walk, count the face lookups and the three cuts per split.
     pub range_lookups: u64,
     pub kd_nearest_calls: u64,
     pub kd_within_calls: u64,
@@ -104,6 +105,7 @@ pub struct DistancePhaseStats {
     pub documents_added: u64,
     pub queue_pops: u64,
     pub queue_high_water: usize,
+    /// Count empty intervals, including an empty fourth child found without a lookup.
     pub empty_lookups: u64,
 }
 
@@ -209,6 +211,27 @@ fn range_cell(reader: &CellIndexReader<'_>, start: u32, end: u32) -> S2CellId {
     let level = first.common_ancestor_level(reader.cell_id_at(end - 1));
     assert!(level >= 0);
     first.parent(level as i32)
+}
+
+// The directory cells are disjoint descendants of cell. None can cross a
+// child boundary, so the start of one child is the end of the preceding one.
+fn child_ranges<const RECORD: bool>(
+    reader: &CellIndexReader<'_>,
+    cell: S2CellId,
+    start: u32,
+    end: u32,
+    stats: &mut DistancePhaseStats,
+) -> [(u32, u32); 4] {
+    let mut cut = |pos, lo| {
+        if RECORD {
+            stats.range_lookups += 1;
+        }
+        reader.start_for_cell(cell.child(pos), lo, end)
+    };
+    let a = cut(1, start);
+    let b = cut(2, a);
+    let c = cut(3, b);
+    [(start, a), (a, b), (b, c), (c, end)]
 }
 
 /// Prepared distance query, built once from query geometry and applied per segment.
@@ -823,28 +846,17 @@ impl<S: Surface> Distance<S> {
                 if RECORD {
                     stats.range_splits += 1;
                 }
-                // Partition only this parent's directory slice. Empty children never
-                // enter the pending stack; range_cell jumps each occupied child range
-                // to its own smallest enclosing ancestor.
-                let mut cursor = start;
-                for pos in 0..4 {
-                    if RECORD {
-                        stats.range_lookups += 1;
-                    }
-                    let (child_start, child_end) =
-                        reader.range_for_cell(cell.child(pos), start, end);
-                    assert_eq!(child_start, cursor);
+                let ranges = child_ranges::<RECORD>(reader, cell, start, end, stats);
+                for (pos, (child_start, child_end)) in ranges.into_iter().enumerate() {
                     if child_start < child_end {
                         assert!(child_end - child_start < end - start);
                         let child_cell = range_cell(reader, child_start, child_end);
-                        assert!(cell.contains(child_cell));
+                        assert!(cell.child(pos as i32).contains(child_cell));
                         pending.push((child_start, child_end, child_cell, retained.clone()));
                     } else if RECORD {
                         stats.empty_lookups += 1;
                     }
-                    cursor = child_end;
                 }
-                assert_eq!(cursor, end);
                 if RECORD {
                     stats.queue_high_water = stats.queue_high_water.max(pending.len());
                 }

@@ -14,6 +14,47 @@ use crate::spatial::sphere::Sphere;
 
 const EARTH_RADIUS: f64 = 6_371_000.0;
 
+#[test]
+fn test_child_ranges() {
+    for face in 0..6 {
+        for level in 0..30 {
+            let parent = S2CellId::from_face_pos_level(face, 0, level);
+            for mask in 0u32..16 {
+                if mask.count_ones() < 2 {
+                    continue;
+                }
+                let mut index = ShapeIndex::new();
+                for pos in 0..4 {
+                    if mask & (1 << pos) == 0 {
+                        continue;
+                    }
+                    let child = parent.child(pos);
+                    if pos % 2 == 0 && !child.is_leaf() {
+                        index.cells.push(ShapeCell::new(child.range_min()));
+                        index.cells.push(ShapeCell::new(child.range_max()));
+                    } else {
+                        index.cells.push(ShapeCell::new(child));
+                    }
+                }
+                let mut bytes = Vec::new();
+                index.write(&mut CountingWriter::wrap(&mut bytes));
+                let reader = CellIndexReader::open(&bytes).unwrap();
+                let end = reader.cell_count();
+                for start in 0..end - 1 {
+                    let cell = range_cell(&reader, start, end);
+                    let mut stats = DistancePhaseStats::default();
+                    let ranges = child_ranges::<true>(&reader, cell, start, end, &mut stats);
+                    assert_eq!(stats.range_lookups, 3);
+                    for (pos, range) in ranges.into_iter().enumerate() {
+                        let child = cell.child(pos as i32);
+                        assert_eq!(range, reader.range_for_cell(child, start, end));
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct Fixture {
     cells: Vec<u8>,
     edges: Vec<u8>,
@@ -270,7 +311,13 @@ impl Fixture {
                             + occupied.accepted_ranges
                     );
                     if occupied.queue_pops != 0 {
-                        assert_eq!(occupied.range_lookups, 6 + 4 * occupied.range_splits);
+                        assert_eq!(occupied.range_lookups, 6 + 3 * occupied.range_splits);
+                    }
+                    if !first_only && occupied.queue_pops != 0 {
+                        assert_eq!(
+                            occupied.queue_pops + occupied.empty_lookups,
+                            6 + 4 * occupied.range_splits
+                        );
                     }
                     assert_eq!(
                         stats.containment.point_lookups,
