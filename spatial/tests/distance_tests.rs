@@ -972,9 +972,25 @@ fn test_edge_pair_within() {
                     edge_pair_within(&mut edge, &c, &d, limit),
                     distance <= limit
                 );
+                if !limit.is_special() && distance <= limit {
+                    let query = EdgeBall::new(c, d).expanded(discovery_distance(limit));
+                    assert!(!EdgeBall::new(a, b).disjoint(&query));
+                }
             }
         }
     }
+}
+
+#[test]
+fn test_occupied_skips_distant_edges_in_the_same_query_leaf() {
+    let fixture = Fixture::new(&[Geometry::Point([0.0, 0.0])]);
+    let points = Geometry::MultiPoint(vec![[1.0, 0.0], [0.001, 0.0]]);
+    let (hits, stats) = fixture.occupied_stats(&points, 200.0, None);
+    assert!(hits.contains(0));
+    let work = stats.occupied;
+    assert_eq!(work.stored_edge_fetches, 1);
+    assert_eq!(work.edge_pairs + work.edge_bound_skips, 2);
+    assert_eq!(work.edge_bound_skips, 1);
 }
 
 #[test]
@@ -1165,6 +1181,7 @@ fn test_occupied_rim_at_the_computed_distance_across_faces() {
         assert_eq!(hits.len(), expected);
         assert_eq!(stats.occupied.accepted_ranges, 0);
         assert_eq!(stats.occupied.edge_pairs, 1);
+        assert_eq!(stats.occupied.edge_bound_skips, 0);
     }
 }
 
@@ -1266,6 +1283,7 @@ fn test_occupied_inside_ranges_respect_holes_filters_and_deletes() {
                     assert_eq!(stats.covering.stored_cells_opened, 0);
                     assert_eq!(stats.occupied.interior_documents_added, count as u64);
                     assert_eq!(stats.occupied.edge_pairs, 0);
+                    assert_eq!(stats.occupied.edge_bound_skips, 0);
                     if count == 0 {
                         assert!(stats.occupied.bulk_filtered_skips > 0);
                     }

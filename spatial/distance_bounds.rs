@@ -1,5 +1,6 @@
 //! Conservative center and radius bounds for spherical distance searches.
 
+use super::math::{norm2, sub};
 use super::s1chord_angle::{S1ChordAngle, RELATIVE_SUM_ERROR};
 use super::s2cell_id::S2CellId;
 use super::s2edge_distances::{get_update_min_distance_max_error, update_min_distance};
@@ -8,6 +9,40 @@ use super::surface::Surface;
 
 pub(super) fn discovery_distance(distance: S1ChordAngle) -> S1ChordAngle {
     expand(distance, discovery_error(distance))
+}
+
+// The ball with diameter AB contains the whole minor arc. At any interior
+// point P of the arc, the inscribed angle APB is at least a right angle.
+// The center is the midpoint of the chord, not a point on the sphere.
+pub(super) struct EdgeBall {
+    center: [f64; 3],
+    radius: f64,
+}
+
+impl EdgeBall {
+    pub fn new(a: [f64; 3], b: [f64; 3]) -> Self {
+        Self {
+            center: std::array::from_fn(|i| (a[i] + b[i]) * 0.5),
+            radius: norm2(&sub(&a, &b)).sqrt() * 0.5,
+        }
+    }
+
+    pub fn expanded(mut self, discovery: S1ChordAngle) -> Self {
+        // Discovery allows for the final distance test. Allow also for
+        // normalization and rounding both centers, radii and their gap.
+        if discovery == S1ChordAngle::straight() {
+            self.radius = f64::INFINITY;
+        } else {
+            self.radius += discovery.length2().sqrt().next_up() + 4096.0 * f64::EPSILON;
+        }
+        self
+    }
+
+    #[inline]
+    pub fn disjoint(&self, other: &Self) -> bool {
+        let sum = self.radius + other.radius;
+        norm2(&sub(&self.center, &other.center)) > sum * sum
+    }
 }
 
 // With normalized inputs the interior error is below 20 epsilons (see

@@ -15,7 +15,7 @@ use super::clipper::Clipper;
 use super::covering::{split_edges, CoveringCell};
 use super::crossings::S2EdgeCrosser;
 use super::distance_boundary::DistanceBoundary;
-use super::distance_bounds::{xyz, Bounds};
+use super::distance_bounds::{discovery_distance, xyz, Bounds, EdgeBall};
 use super::distance_tree::{Decision, QueryTree};
 use super::edge_crosser::EdgeCrosser;
 use super::edge_provider::EdgeProvider;
@@ -44,7 +44,10 @@ pub struct DistancePhaseStats {
     pub seen_skips: u64,
     pub settled_document_skips: u64,
     pub filtered_skips: u64,
+    /// Count pairs that reach the crossing or distance test.
     pub edge_pairs: u64,
+    /// Count pairs rejected by disjoint edge balls.
+    pub edge_bound_skips: u64,
     pub containment_edges: u64,
     pub point_lookups: u64,
     /// In the occupied walk, count the face lookups and the three cuts per split.
@@ -242,6 +245,7 @@ pub struct Distance<S: Surface> {
     // Each edge has a member number and a vertex offset within that member. Ring gaps are skipped.
     edges: Vec<(u32, u32)>,
     edge_ids: Vec<Vec<u32>>,
+    query_balls: Vec<EdgeBall>,
     boundary: Option<DistanceBoundary>,
     query_tree: Option<QueryTree>,
     max_distance: Option<S1ChordAngle>,
@@ -300,6 +304,7 @@ impl<S: Surface> Distance<S> {
             .then(|| S1ChordAngle::from_radians(max_distance.min(std::f64::consts::PI)));
         let mut boundary = None;
         let mut query_tree = None;
+        let mut query_balls = Vec::new();
         if let Some(distance) = max_distance {
             assert_eq!(
                 S::DIMENSIONS,
@@ -334,7 +339,14 @@ impl<S: Surface> Distance<S> {
                     boundary = Some(DistanceBoundary::build::<S>(distance, seeds, &get_edge));
                 }
                 DistanceWalk::Occupied => {
-                    query_tree = Some(QueryTree::build::<S>(seeds, &get_edge))
+                    query_tree = Some(QueryTree::build::<S>(seeds, &get_edge));
+                    let discovery = discovery_distance(distance);
+                    query_balls = (0..edges.len())
+                        .map(|id| {
+                            let (a, b) = get_edge(id as u32);
+                            EdgeBall::new(xyz(&a), xyz(&b)).expanded(discovery)
+                        })
+                        .collect();
                 }
             }
         }
@@ -344,6 +356,7 @@ impl<S: Surface> Distance<S> {
             query_edges,
             edges,
             edge_ids,
+            query_balls,
             boundary,
             query_tree,
             max_distance,
@@ -1011,10 +1024,20 @@ impl<S: Surface> Distance<S> {
                         stats.stored_edge_fetches += 1;
                     }
                     let (a, b) = located.edge(candidate_edge);
+                    let stored_ball =
+                        (!self.query_balls.is_empty()).then(|| EdgeBall::new(xyz(&a), xyz(&b)));
                     let mut pair = self
                         .max_distance
                         .map(|limit| (S2EdgeCrosser::new(&xyz(&a), &xyz(&b)), limit));
                     for &query_edge in query_edges {
+                        if let Some(ball) = &stored_ball {
+                            if ball.disjoint(&self.query_balls[query_edge as usize]) {
+                                if RECORD {
+                                    stats.edge_bound_skips += 1;
+                                }
+                                continue;
+                            }
+                        }
                         if RECORD {
                             stats.edge_pairs += 1;
                         }
