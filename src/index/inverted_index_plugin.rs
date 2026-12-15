@@ -244,7 +244,7 @@ impl InvertedIndexPluginWriter {
                         );
                     }
                 }
-                FieldType::Str(text_options) => {
+                FieldType::Str(_) => {
                     let mut indexing_position = IndexingPosition::default();
                     for value in values {
                         let value = value.as_value();
@@ -269,11 +269,8 @@ impl InvertedIndexPluginWriter {
                         );
                     }
                     if field_entry.has_fieldnorms() {
-                        let discount_overlaps = text_options
-                            .get_indexing_options()
-                            .is_some_and(|indexing| indexing.discount_overlaps());
                         let mut fieldnorm = indexing_position.num_tokens;
-                        if discount_overlaps {
+                        if discounts_overlaps(field_entry.field_type()) {
                             fieldnorm -= indexing_position.num_overlaps;
                         }
                         self.fieldnorms_writer.record(doc_id, field, fieldnorm);
@@ -509,6 +506,15 @@ impl DeltaComputer {
     }
 }
 
+fn discounts_overlaps(field_type: &FieldType) -> bool {
+    match field_type {
+        FieldType::Str(text_options) => text_options
+            .get_indexing_options()
+            .is_some_and(|indexing| indexing.discount_overlaps()),
+        _ => false,
+    }
+}
+
 fn estimate_total_num_tokens_in_single_segment(
     reader: &SegmentReader,
     field: Field,
@@ -517,19 +523,34 @@ fn estimate_total_num_tokens_in_single_segment(
         return Ok(reader.inverted_index(field)?.total_num_tokens());
     }
     if let Some(fieldnorm_reader) = reader.fieldnorms_readers().get_field(field)? {
-        let mut count: [usize; 256] = [0; 256];
-        for doc in reader.doc_ids_alive() {
-            let fieldnorm_id = fieldnorm_reader.fieldnorm_id(doc);
-            count[fieldnorm_id as usize] += 1;
+        let sum_fieldnorms = |docs: &mut dyn Iterator<Item = DocId>| -> u64 {
+            let mut count: [usize; 256] = [0; 256];
+            for doc in docs {
+                let fieldnorm_id = fieldnorm_reader.fieldnorm_id(doc);
+                count[fieldnorm_id as usize] += 1;
+            }
+            count
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(fieldnorm_ord, count)| {
+                    count as u64 * u64::from(FieldNormReader::id_to_fieldnorm(fieldnorm_ord as u8))
+                })
+                .sum::<u64>()
+        };
+        let alive_fieldnorms = sum_fieldnorms(&mut reader.doc_ids_alive());
+        if !discounts_overlaps(reader.schema().get_field_entry(field).field_type()) {
+            return Ok(alive_fieldnorms);
         }
-        let total_num_tokens = count
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(fieldnorm_ord, count)| {
-                count as u64 * u64::from(FieldNormReader::id_to_fieldnorm(fieldnorm_ord as u8))
-            })
-            .sum::<u64>();
+        // The fieldnorms do not count the overlapping tokens, but the total number of tokens does:
+        // we only use them to estimate the share of the tokens that belongs to the alive docs.
+        let all_fieldnorms = sum_fieldnorms(&mut (0..reader.max_doc()));
+        if all_fieldnorms == 0 {
+            return Ok(0u64);
+        }
+        let segment_num_tokens = reader.inverted_index(field)?.total_num_tokens();
+        let total_num_tokens = (u128::from(segment_num_tokens) * u128::from(alive_fieldnorms)
+            / u128::from(all_fieldnorms)) as u64;
         return Ok(total_num_tokens);
     }
     let segment_num_tokens = reader.inverted_index(field)?.total_num_tokens();

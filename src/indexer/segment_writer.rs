@@ -899,6 +899,56 @@ mod tests {
     }
 
     #[test]
+    fn test_discount_overlaps_merge_with_deletes() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let id = schema_builder.add_text_field("id", STRING);
+        let street = schema_builder.add_text_field(
+            "street",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions)
+                    .set_discount_overlaps(true),
+            ),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let token = |position, text: &str| Token {
+            position,
+            text: text.to_string(),
+            ..Default::default()
+        };
+        let st_anna = PreTokenizedString {
+            text: "st anna".to_string(),
+            tokens: vec![token(0, "st"), token(0, "sankt"), token(1, "anna")],
+        };
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        for (doc_id, num_values) in [("kept", 1), ("deleted", 2)] {
+            let mut doc = TantivyDocument::default();
+            doc.add_text(id, doc_id);
+            for _ in 0..num_values {
+                doc.add_pre_tokenized_text(street, st_anna.clone());
+            }
+            index_writer.add_document(doc)?;
+        }
+        index_writer.commit()?;
+        index_writer.delete_term(Term::from_field_text(id, "deleted"));
+        index_writer.commit()?;
+        index_writer
+            .merge(&index.searchable_segment_ids()?)
+            .wait()?;
+
+        let searcher = index.reader()?.searcher();
+        let segment_reader = searcher.segment_reader(0);
+        assert_eq!(segment_reader.max_doc(), 1);
+        assert_eq!(
+            segment_reader.get_fieldnorms_reader(street)?.fieldnorm(0),
+            2
+        );
+        // The overlapping token still counts in the total number of tokens.
+        assert_eq!(segment_reader.inverted_index(street)?.total_num_tokens(), 3);
+        Ok(())
+    }
+
+    #[test]
     fn test_show_error_when_tokenizer_not_registered() {
         let text_field_indexing = TextFieldIndexing::default()
             .set_tokenizer("custom_en")
