@@ -125,7 +125,7 @@ pub struct DistanceStats {
     pub occupied: DistancePhaseStats,
 }
 
-/// Traversal used after checking for stored polygons containing a query vertex.
+/// Traversal used to find stored geometries within the requested distance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DistanceWalk {
     Flood,
@@ -518,6 +518,39 @@ impl<S: Surface> Distance<S> {
             return matches.doc_ids;
         }
 
+        let mut walk =
+            |tree: &QueryTree, matches: &mut Matches, resolver: &mut EdgeResolver<'a, S>| {
+                let started = RECORD.then(Instant::now);
+                self.occupied_walk::<RECORD>(
+                    tree,
+                    reader,
+                    terms_filter,
+                    resolver,
+                    matches,
+                    &mut stats.occupied,
+                );
+                if let Some(started) = started {
+                    stats.occupied.elapsed = started.elapsed();
+                }
+            };
+
+        // A polygon query can accept interior ranges and settle large stored
+        // polygons without reading their rings. Keep the original order for
+        // first matches and queries that include points or lines.
+        let walk_first = self.query_tree.as_ref().filter(|_| {
+            !self.first_only
+                && self
+                    .query_edges
+                    .set
+                    .members
+                    .iter()
+                    .all(|member| member.closed)
+        });
+        if let Some(tree) = walk_first {
+            walk(tree, &mut matches, edge_resolver);
+        }
+        let walked = walk_first.is_some();
+
         let started = RECORD.then(Instant::now);
         // A candidate containing a query component need not have an edge in the query region.
         for member in &self.query_edges.set.members {
@@ -550,6 +583,14 @@ impl<S: Surface> Distance<S> {
                     if terms_filter.is_some_and(|filter| !filter.contains(doc_id)) {
                         if RECORD {
                             stats.containment.filtered_skips += 1;
+                        }
+                        matches.seen.insert(gid);
+                        continue;
+                    }
+                    // Bulk matches set the document bit without marking individual members.
+                    if walked && matches.doc_ids.contains(doc_id) {
+                        if RECORD {
+                            stats.containment.settled_document_skips += 1;
                         }
                         matches.seen.insert(gid);
                         continue;
@@ -602,17 +643,8 @@ impl<S: Surface> Distance<S> {
             stats.containment.elapsed = started.elapsed();
         }
         if let Some(tree) = &self.query_tree {
-            let started = RECORD.then(Instant::now);
-            self.occupied_walk::<RECORD>(
-                tree,
-                reader,
-                terms_filter,
-                edge_resolver,
-                &mut matches,
-                &mut stats.occupied,
-            );
-            if let Some(started) = started {
-                stats.occupied.elapsed = started.elapsed();
+            if !walked {
+                walk(tree, &mut matches, edge_resolver);
             }
             return matches.doc_ids;
         }

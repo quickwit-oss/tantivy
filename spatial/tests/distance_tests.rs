@@ -2,6 +2,7 @@ use common::CountingWriter;
 
 use super::*;
 use crate::spatial::cell_index_reader::{CellIndexSource, DocIdBlocks};
+use crate::spatial::clipped_shape::ClippedShape;
 use crate::spatial::crossings::S2EdgeCrosser;
 use crate::spatial::edge_reader::EdgeReader;
 use crate::spatial::field_writer::SurfaceFieldWriter;
@@ -252,6 +253,17 @@ impl Fixture {
                             + stats.flood.documents_added
                             + stats.occupied.documents_added,
                         hits.len() as u64,
+                    );
+                    let probe = &stats.containment;
+                    assert_eq!(
+                        probe.clipped_shape_refs,
+                        probe.seen_skips + probe.document_lookups
+                    );
+                    assert_eq!(
+                        probe.document_lookups,
+                        probe.filtered_skips
+                            + probe.settled_document_skips
+                            + probe.geometry_locates
                     );
                     assert_eq!(stats.flood.range_lookups, stats.flood.queue_pops);
                     let occupied = &stats.occupied;
@@ -719,6 +731,126 @@ fn test_occupied_walk_finds_long_stored_edges_across_faces() {
         assert_eq!(stats.occupied.interior_tests, 0);
         assert_eq!(stats.occupied.documents_added, 1);
     }
+}
+
+#[test]
+fn test_occupied_checks_unsettled_polygons_at_the_rim() {
+    // The first polygon surrounds the query. Give the distant polygon
+    // a false interior listing in the same cell, keeping its real edges.
+    let fixture = Fixture::new(&[square(10.0, 0.0, 0.1), square(100.0, 0.0, 0.1)]);
+    let polygon = square(10.0, 0.0, 0.001);
+    assert_eq!(fixture.reference_matches(&polygon, 1.0), [0]);
+    let mut index = ShapeIndex {
+        cells: CellIndexReader::open(&fixture.cells)
+            .unwrap()
+            .iter()
+            .collect(),
+    };
+    let cell = &mut index.cells[0];
+    assert!(cell.find_shape((0, 0)).is_some());
+    cell.add_shape(ClippedShape::new((0, 1), true));
+    let mut cells = Vec::new();
+    let mut docs = Vec::new();
+    index.write_with_doc_ids(
+        &mut CountingWriter::wrap(&mut cells),
+        Some(&mut CountingWriter::wrap(&mut docs)),
+        Some(&[0, 1]),
+    );
+    let reader = CellIndexReader::open_with_doc_ids(&cells, &docs).unwrap();
+    let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
+    let query = Distance::new_with_walk(
+        to_geometry_set(&polygon.project::<Sphere>(), 0),
+        1.0 / EARTH_RADIUS,
+        CovererOptions::default(),
+        DistanceWalk::Occupied,
+    );
+    let mut stats = DistanceStats::default();
+    let hits = query.search_with_stats(&reader, None, &mut resolver, fixture.max_doc, &mut stats);
+    assert!(hits.contains(0));
+    assert!(!hits.contains(1));
+    assert_eq!(stats.occupied.accepted_ranges, 0);
+    assert_eq!(stats.occupied.stored_cells_opened, 1);
+    assert_eq!(stats.occupied.query_contains_tests, 2);
+    assert_eq!(stats.occupied.documents_added, 0);
+    assert_eq!(stats.containment.complete_member_contains_tests, 2);
+    assert_eq!(stats.containment.documents_added, 1);
+}
+
+#[test]
+fn test_occupied_bulk_match_spares_the_stored_rings() {
+    let fixture = Fixture::new(&[square(10.0, 0.0, 0.1)]);
+    let reader = CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
+    let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
+    let polygon = square(10.0, 0.0, 0.001);
+    let mut query = Distance::new_with_walk(
+        to_geometry_set(&polygon.project::<Sphere>(), 0),
+        2.0,
+        CovererOptions::default(),
+        DistanceWalk::Occupied,
+    );
+    for first in [false, true] {
+        query.first_only = first;
+        let mut stats = DistanceStats::default();
+        let hits =
+            query.search_with_stats(&reader, None, &mut resolver, fixture.max_doc, &mut stats);
+        assert!(hits.contains(0));
+        assert_eq!(stats.occupied.bulk_documents_added, u64::from(!first));
+        assert_eq!(stats.containment.settled_document_skips, u64::from(!first));
+        assert_eq!(stats.containment.geometry_locates, u64::from(first));
+        assert_eq!(
+            stats.containment.complete_member_contains_tests,
+            u64::from(first)
+        );
+    }
+}
+
+#[test]
+fn test_occupied_skips_all_values_of_a_matched_document() {
+    let mut writer = SurfaceFieldWriter::<Sphere>::new();
+    let point = Geometry::<Plane>::Point([10.0, 0.0]);
+    writer.add_set(to_geometry_set(&point.project::<Sphere>(), 0));
+    for doc in 0..2 {
+        writer.add_set(to_geometry_set(
+            &square(10.0, 0.0, 0.1).project::<Sphere>(),
+            doc,
+        ));
+    }
+    let fixture = Fixture::from_writer(writer, 2);
+    let reader = CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
+    let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
+    let mut filter = BitSet::with_max_value(2);
+    filter.insert(0);
+    let polygons =
+        Geometry::GeometryCollection(vec![square(10.0, 0.0, 0.001), square(10.01, 0.0, 0.001)]);
+    let query = Distance::new_with_walk(
+        to_geometry_set(&polygons.project::<Sphere>(), 0),
+        2.0,
+        CovererOptions::default(),
+        DistanceWalk::Occupied,
+    );
+    let mut stats = DistanceStats::default();
+    let hits = query.search_with_stats(&reader, Some(&filter), &mut resolver, 2, &mut stats);
+    assert!(hits.contains(0));
+    assert!(!hits.contains(1));
+    assert_eq!(stats.occupied.bulk_documents_added, 1);
+    assert_eq!(stats.containment.filtered_skips, 1);
+    assert_eq!(stats.containment.settled_document_skips, 2);
+    assert_eq!(stats.containment.seen_skips, 3);
+    assert_eq!(stats.containment.geometry_locates, 0);
+}
+
+#[test]
+fn test_occupied_checks_containment_first_for_mixed_queries() {
+    let fixture = Fixture::new(&[square(10.0, 0.0, 0.1)]);
+    let mixed = Geometry::GeometryCollection(vec![
+        square(10.0, 0.0, 0.001),
+        Geometry::LineString(vec![[10.0, 0.0], [10.01, 0.0]]),
+    ]);
+    let (hits, stats) = fixture.occupied_stats(&mixed, 1.0, None);
+    assert!(hits.contains(0));
+    assert_eq!(stats.containment.documents_added, 1);
+    assert_eq!(stats.containment.settled_document_skips, 0);
+    assert_eq!(stats.occupied.all_seen_leaves, 1);
 }
 
 #[test]
