@@ -82,12 +82,7 @@ impl<'a> CellIndexReader<'a> {
         })
     }
 
-    /// Visit doc_ids for cells in the range [start, end). Calls the visitor for each doc_id.
-    /// The visitor returns true to continue, false to stop.
-    pub fn visit_doc_ids(&self, start: u32, end: u32, mut visitor: impl FnMut(u32) -> bool) {
-        if self.doc_ids_data.is_empty() || start >= end {
-            return;
-        }
+    fn doc_id_offsets(&self, start: u32, end: u32) -> (usize, usize) {
         let (_, _, start_offset) = self.read_dir_entry(start);
         let end_offset = if end < self.cell_count {
             let (_, _, o) = self.read_dir_entry(end);
@@ -95,8 +90,28 @@ impl<'a> CellIndexReader<'a> {
         } else {
             self.doc_ids_data.len() as u64
         };
-        let start = start_offset as usize;
-        let end = end_offset as usize;
+        (start_offset as usize, end_offset as usize)
+    }
+
+    /// A missing sidecar also gives an empty slice. Check for it before skipping a range.
+    pub(super) fn doc_id_bytes(&self, start: u32, end: u32) -> &[u8] {
+        if self.doc_ids_data.is_empty() || start >= end {
+            return &[];
+        }
+        let (start, end) = self.doc_id_offsets(start, end);
+        if start >= end {
+            return &[];
+        }
+        &self.doc_ids_data[start..end]
+    }
+
+    /// Visit doc_ids for cells in the range [start, end). Calls the visitor for each doc_id.
+    /// The visitor returns true to continue, false to stop.
+    pub fn visit_doc_ids(&self, start: u32, end: u32, mut visitor: impl FnMut(u32) -> bool) {
+        if self.doc_ids_data.is_empty() || start >= end {
+            return;
+        }
+        let (start, end) = self.doc_id_offsets(start, end);
         let mut pos = start;
         while pos + 4 <= end {
             let doc_id = u32::from_le_bytes(self.doc_ids_data[pos..pos + 4].try_into().unwrap());

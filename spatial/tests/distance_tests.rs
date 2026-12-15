@@ -732,6 +732,54 @@ fn test_occupied_prechecks_mixed_and_distant_leaves() {
 }
 
 #[test]
+fn test_occupied_admits_repeated_documents_through_the_last_cell() {
+    // Face 1 is visited first. Document 1 repeats there and on face 0.
+    let fixture = Fixture::new(&[
+        Geometry::Point([0.0, 0.0]),
+        Geometry::MultiPoint(vec![[1.0, 0.0], [90.0, 0.0], [91.0, 0.0]]),
+        Geometry::Point([92.0, 0.0]),
+    ]);
+    let reader = CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
+    assert_eq!(reader.cell_count(), 2);
+    assert_eq!(reader.doc_id_bytes(0, 2), fixture.doc_ids);
+    assert_eq!(reader.doc_id_bytes(1, 2), &fixture.doc_ids[8..]);
+    assert!(reader.doc_id_bytes(2, 2).is_empty());
+    assert!(reader.doc_id_bytes(2, 1).is_empty());
+    let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
+    let point = Geometry::<Plane>::Point([45.0, 0.0]);
+    let mut query = Distance::new_with_walk(
+        to_geometry_set(&point.project::<Sphere>(), 0),
+        2.0,
+        CovererOptions::default(),
+        DistanceWalk::Occupied,
+    );
+    let mut live = BitSet::with_max_value(fixture.max_doc);
+    live.insert(0);
+    live.insert(2);
+    for (first, filter, expected, refs, repeats, excluded) in [
+        (false, None, vec![0, 1, 2], 5, 2, 0),
+        (false, Some(&live), vec![0, 2], 5, 0, 3),
+        (true, None, vec![1], 1, 0, 0),
+        (true, Some(&live), vec![2], 3, 0, 2),
+    ] {
+        query.first_only = first;
+        let mut stats = DistanceStats::default();
+        let hits = query.search(&reader, filter, &mut resolver, fixture.max_doc);
+        let diagnostic =
+            query.search_with_stats(&reader, filter, &mut resolver, fixture.max_doc, &mut stats);
+        for result in [hits, diagnostic] {
+            assert_eq!(result.len(), expected.len());
+            assert!(expected.iter().all(|&doc| result.contains(doc)));
+        }
+        let work = stats.occupied;
+        assert_eq!(work.bulk_sidecar_refs, refs);
+        assert_eq!(work.bulk_repeat_skips, repeats);
+        assert_eq!(work.bulk_filtered_skips, excluded);
+        assert_eq!(work.bulk_documents_added, expected.len() as u64);
+    }
+}
+
+#[test]
 fn test_occupied_prechecks_the_last_document_in_the_last_cell() {
     // Face 1 is visited first. Only its last point is eligible. The point
     // on face 0 is excluded without ever meeting the query vertex.

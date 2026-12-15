@@ -157,6 +157,40 @@ struct Matches {
     doc_ids: BitSet,
 }
 
+// Keep the scan out of the tree walk so the loop can keep the slice and
+// the bitset in registers. An accepted range needs no geometry lookups.
+#[inline(never)]
+fn accept_doc_ids<const RECORD: bool>(
+    bytes: &[u8],
+    terms_filter: Option<&BitSet>,
+    doc_ids: &mut BitSet,
+    stats: &mut DistancePhaseStats,
+) {
+    for chunk in bytes.chunks_exact(4) {
+        let doc_id = u32::from_le_bytes(chunk.try_into().unwrap());
+        if RECORD {
+            stats.bulk_sidecar_refs += 1;
+        }
+        if terms_filter.is_some_and(|filter| !filter.contains(doc_id)) {
+            if RECORD {
+                stats.bulk_filtered_skips += 1;
+            }
+            continue;
+        }
+        if doc_ids.contains(doc_id) {
+            if RECORD {
+                stats.bulk_repeat_skips += 1;
+            }
+            continue;
+        }
+        doc_ids.insert(doc_id);
+        if RECORD {
+            stats.bulk_documents_added += 1;
+            stats.documents_added += 1;
+        }
+    }
+}
+
 /// Return the smallest S2 cell containing this sorted range of persisted cells.
 ///
 /// The first and last cells determine that ancestor because the cell directory is
@@ -833,6 +867,11 @@ impl<S: Surface> Distance<S> {
         // The sidecar names documents, not geometries. Leave the geometry
         // bits alone on both paths. A later visit checks the document bit
         // before locating the geometry.
+        if !self.first_only && !reader.doc_ids_data.is_empty() {
+            let bytes = reader.doc_id_bytes(range.start, range.end);
+            accept_doc_ids::<RECORD>(bytes, terms_filter, &mut matches.doc_ids, stats);
+            return false;
+        }
         let mut admit = |doc_id, stats: &mut DistancePhaseStats| {
             if terms_filter.is_some_and(|filter| !filter.contains(doc_id)) {
                 if RECORD {
