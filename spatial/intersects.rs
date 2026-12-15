@@ -176,7 +176,7 @@ impl<S: Surface> Intersects<S> {
                 && entry.contains_center
                 && entry.first_index_level > entry.pcell.level()
             {
-                if !reader.doc_ids_data.is_empty() && terms_filter.is_none() {
+                if reader.has_doc_ids() && terms_filter.is_none() {
                     reader.visit_doc_ids(entry.index_start, entry.index_end, |doc_id| {
                         doc_ids.insert(doc_id);
                         true

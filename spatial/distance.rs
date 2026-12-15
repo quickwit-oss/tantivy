@@ -78,6 +78,10 @@ pub struct DistancePhaseStats {
     /// Directory positions covered, even if the search stops at the first match.
     pub accepted_positions: u64,
     pub bulk_sidecar_refs: u64,
+    /// IDs read from distinct lists instead of the sidecar.
+    pub bulk_list_refs: u64,
+    /// Raw sidecar IDs covered by those lists.
+    pub bulk_replaced_refs: u64,
     /// Cells decoded during bulk admission, excluding any read for the precheck.
     pub bulk_cells_decoded: u64,
     pub bulk_shape_refs: u64,
@@ -194,6 +198,46 @@ fn accept_doc_ids<const RECORD: bool>(
             stats.bulk_documents_added += 1;
             stats.documents_added += 1;
         }
+    }
+}
+
+#[inline(never)]
+fn accept_doc_range<const RECORD: bool>(
+    reader: &CellIndexReader<'_>,
+    range: std::ops::Range<u32>,
+    terms_filter: Option<&BitSet>,
+    doc_ids: &mut BitSet,
+    stats: &mut DistancePhaseStats,
+) {
+    let slices = reader.doc_id_slices(range.start, range.end);
+    if !slices.head.is_empty() {
+        accept_doc_ids::<RECORD>(slices.head, terms_filter, doc_ids, stats);
+    }
+    if RECORD {
+        stats.bulk_replaced_refs += slices.replaced as u64;
+        stats.bulk_list_refs += slices.lists.len() as u64;
+    }
+    // Each ID occurs only once per block. Let insert report repeats
+    // across blocks instead of testing the bit first.
+    for &doc_id in slices.lists {
+        if terms_filter.is_some_and(|filter| !filter.contains(doc_id)) {
+            if RECORD {
+                stats.bulk_filtered_skips += 1;
+            }
+            continue;
+        }
+        let added = doc_ids.insert(doc_id);
+        if RECORD {
+            if added {
+                stats.bulk_documents_added += 1;
+                stats.documents_added += 1;
+            } else {
+                stats.bulk_repeat_skips += 1;
+            }
+        }
+    }
+    if !slices.tail.is_empty() {
+        accept_doc_ids::<RECORD>(slices.tail, terms_filter, doc_ids, stats);
     }
 }
 
@@ -750,7 +794,7 @@ impl<S: Surface> Distance<S> {
                 if RECORD {
                     stats.leaf_prechecks += 1;
                 }
-                if reader.doc_ids_data.is_empty() {
+                if !reader.has_doc_ids() {
                     let stored = reader.cell_at(start);
                     if RECORD {
                         stats.leaf_decodes += 1;
@@ -893,9 +937,8 @@ impl<S: Surface> Distance<S> {
         // The sidecar names documents, not geometries. Leave the geometry
         // bits alone on both paths. A later visit checks the document bit
         // before locating the geometry.
-        if !self.first_only && !reader.doc_ids_data.is_empty() {
-            let bytes = reader.doc_id_bytes(range.start, range.end);
-            accept_doc_ids::<RECORD>(bytes, terms_filter, &mut matches.doc_ids, stats);
+        if !self.first_only && reader.has_doc_ids() {
+            accept_doc_range::<RECORD>(reader, range, terms_filter, &mut matches.doc_ids, stats);
             return false;
         }
         let mut admit = |doc_id, stats: &mut DistancePhaseStats| {
@@ -917,7 +960,7 @@ impl<S: Surface> Distance<S> {
             }
             false
         };
-        if !reader.doc_ids_data.is_empty() {
+        if reader.has_doc_ids() {
             let mut stop = false;
             reader.visit_doc_ids(range.start, range.end, |doc_id| {
                 if RECORD {

@@ -21,10 +21,117 @@ pub enum CellRelation {
     Disjoint,
 }
 
+const DOC_IDS_PER_BLOCK: usize = 1024;
+const BLOCK_BYTES: usize = 4 * DOC_IDS_PER_BLOCK;
+
+/// An immutable cell index and its document sidecar. The same identity
+/// must always name the same two slices, even after reopening the field.
+pub trait CellIndexSource {
+    type Id: Eq;
+    fn identity(&self) -> Self::Id;
+    fn cells_bytes(&self) -> &[u8];
+    fn doc_ids_bytes(&self) -> &[u8];
+}
+
+struct Lists {
+    offsets: Box<[u32]>,
+    ids: Box<[u32]>,
+}
+
+/// Distinct document IDs in complete blocks of one field's sidecar.
+/// Neither the source bytes nor the current live documents are retained.
+pub struct DocIdBlocks<S: CellIndexSource> {
+    identity: S::Id,
+    cells_len: usize,
+    doc_ids_len: usize,
+    cell_count: u32,
+    dir_offset: u64,
+    lists: Lists,
+}
+
+impl<S: CellIndexSource> DocIdBlocks<S> {
+    /// Build once for the immutable field, outside the query.
+    pub fn build(field: &S) -> io::Result<Self> {
+        let source = field.doc_ids_bytes();
+        let reader = CellIndexReader::open_with_doc_ids(field.cells_bytes(), source)?;
+        if source.len() % 4 != 0 || reader.cell_count != 0 && source.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing or incomplete document sidecar",
+            ));
+        }
+        let mut offsets = Vec::with_capacity(source.len() / BLOCK_BYTES + 1);
+        let mut ids = Vec::new();
+        let mut block = Vec::with_capacity(DOC_IDS_PER_BLOCK);
+        offsets.push(0);
+        for bytes in source.chunks_exact(BLOCK_BYTES) {
+            block.clear();
+            block.extend(
+                bytes
+                    .chunks_exact(4)
+                    .map(|v| u32::from_le_bytes(v.try_into().unwrap())),
+            );
+            block.sort_unstable();
+            block.dedup();
+            ids.extend_from_slice(&block);
+            offsets.push(u32::try_from(ids.len()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "too many document IDs in block lists",
+                )
+            })?);
+        }
+        Ok(Self {
+            identity: field.identity(),
+            cells_len: reader.data.len(),
+            doc_ids_len: source.len(),
+            cell_count: reader.cell_count,
+            dir_offset: reader.dir_offset,
+            lists: Lists {
+                offsets: offsets.into_boxed_slice(),
+                ids: ids.into_boxed_slice(),
+            },
+        })
+    }
+
+    /// Heap bytes occupied by the lists and their offsets.
+    pub fn num_bytes(&self) -> usize {
+        4 * (self.lists.ids.len() + self.lists.offsets.len())
+    }
+
+    /// Reopen the original field without requiring the original mapping.
+    pub fn open_reader<'a>(&'a self, field: &'a S) -> io::Result<CellIndexReader<'a>> {
+        let mut reader =
+            CellIndexReader::open_with_doc_ids(field.cells_bytes(), field.doc_ids_bytes())?;
+        if self.identity != field.identity()
+            || self.cells_len != reader.data.len()
+            || self.doc_ids_len != reader.doc_ids_data.len()
+            || self.cell_count != reader.cell_count
+            || self.dir_offset != reader.dir_offset
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "document blocks do not belong to this field",
+            ));
+        }
+        reader.lists = Some(&self.lists);
+        Ok(reader)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DocIdSlices<'a> {
+    pub head: &'a [u8],
+    pub lists: &'a [u32],
+    pub tail: &'a [u8],
+    pub replaced: usize,
+}
+
 /// Reads a serialized cell index from a byte slice.
 pub struct CellIndexReader<'a> {
     data: &'a [u8],
-    pub doc_ids_data: &'a [u8],
+    doc_ids_data: &'a [u8],
+    lists: Option<&'a Lists>,
     cell_count: u32,
     dir_offset: u64,
 }
@@ -41,6 +148,7 @@ impl<'a> CellIndexReader<'a> {
             return Ok(CellIndexReader {
                 data,
                 doc_ids_data,
+                lists: None,
                 cell_count: 0,
                 dir_offset: 0,
             });
@@ -77,9 +185,15 @@ impl<'a> CellIndexReader<'a> {
         Ok(CellIndexReader {
             data,
             doc_ids_data,
+            lists: None,
             cell_count,
             dir_offset,
         })
+    }
+
+    /// Whether this reader has a nonempty document sidecar.
+    pub fn has_doc_ids(&self) -> bool {
+        !self.doc_ids_data.is_empty()
     }
 
     fn doc_id_offsets(&self, start: u32, end: u32) -> (usize, usize) {
@@ -93,16 +207,34 @@ impl<'a> CellIndexReader<'a> {
         (start_offset as usize, end_offset as usize)
     }
 
-    /// A missing sidecar also gives an empty slice. Check for it before skipping a range.
-    pub(super) fn doc_id_bytes(&self, start: u32, end: u32) -> &[u8] {
+    /// Only complete blocks inside this one accepted range can use the lists.
+    pub(super) fn doc_id_slices(&self, start: u32, end: u32) -> DocIdSlices<'_> {
         if self.doc_ids_data.is_empty() || start >= end {
-            return &[];
+            return DocIdSlices::default();
         }
         let (start, end) = self.doc_id_offsets(start, end);
         if start >= end {
-            return &[];
+            return DocIdSlices::default();
         }
-        &self.doc_ids_data[start..end]
+        let raw = &self.doc_ids_data[start..end];
+        if let Some(blocks) = self.lists {
+            let first = start.div_ceil(BLOCK_BYTES);
+            let last = end / BLOCK_BYTES;
+            if first < last && start % 4 == 0 {
+                let from = blocks.offsets[first] as usize;
+                let to = blocks.offsets[last] as usize;
+                return DocIdSlices {
+                    head: &self.doc_ids_data[start..first * BLOCK_BYTES],
+                    lists: &blocks.ids[from..to],
+                    tail: &self.doc_ids_data[last * BLOCK_BYTES..end],
+                    replaced: (last - first) * DOC_IDS_PER_BLOCK,
+                };
+            }
+        }
+        DocIdSlices {
+            head: raw,
+            ..DocIdSlices::default()
+        }
     }
 
     /// Visit doc_ids for cells in the range [start, end). Calls the visitor for each doc_id.

@@ -1,6 +1,7 @@
 use common::CountingWriter;
 
 use super::*;
+use crate::spatial::cell_index_reader::{CellIndexSource, DocIdBlocks};
 use crate::spatial::crossings::S2EdgeCrosser;
 use crate::spatial::edge_reader::EdgeReader;
 use crate::spatial::field_writer::SurfaceFieldWriter;
@@ -10,6 +11,7 @@ use crate::spatial::intersects::Intersects;
 use crate::spatial::merge_field::{merge_field, MergeSource};
 use crate::spatial::plane::Plane;
 use crate::spatial::s2edge_distances::update_edge_pair_min_distance;
+use crate::spatial::shape_index::write_cell_footer;
 use crate::spatial::sphere::Sphere;
 
 const EARTH_RADIUS: f64 = 6_371_000.0;
@@ -779,6 +781,189 @@ fn test_occupied_prechecks_mixed_and_distant_leaves() {
     assert_eq!(occupied.documents_added, 1);
 }
 
+#[derive(Clone)]
+struct BlockField {
+    key: (u32, u32),
+    cells: Vec<u8>,
+    ids: Vec<u8>,
+}
+
+impl CellIndexSource for BlockField {
+    type Id = (u32, u32);
+
+    fn identity(&self) -> Self::Id {
+        self.key
+    }
+
+    fn cells_bytes(&self) -> &[u8] {
+        &self.cells
+    }
+
+    fn doc_ids_bytes(&self) -> &[u8] {
+        &self.ids
+    }
+}
+
+fn block_field() -> BlockField {
+    let mut cells = vec![0; 24];
+    write_cell_footer(&mut cells, 1, 0).unwrap();
+    BlockField {
+        key: (1, 2),
+        cells,
+        ids: vec![0; 4096],
+    }
+}
+
+#[test]
+fn test_doc_id_blocks_reopen_the_same_field() {
+    let original = block_field();
+    let mut reopened = original.clone();
+    let blocks = DocIdBlocks::build(&original).unwrap();
+    assert_ne!(original.ids.as_ptr(), reopened.ids.as_ptr());
+    drop(original);
+    assert!(blocks.open_reader(&reopened).unwrap().has_doc_ids());
+    for other in [(2, 2), (1, 3)] {
+        reopened.key = other;
+        assert!(blocks.open_reader(&reopened).is_err());
+    }
+}
+
+#[test]
+fn test_doc_id_blocks_check_the_directory_and_sidecar() {
+    let mut source = block_field();
+    let blocks = DocIdBlocks::build(&source).unwrap();
+    source.ids.truncate(4);
+    assert!(blocks.open_reader(&source).is_err());
+    assert_eq!(DocIdBlocks::build(&source).unwrap().num_bytes(), 4);
+    source.ids.pop();
+    assert!(DocIdBlocks::build(&source).is_err());
+    source.ids.clear();
+    assert!(DocIdBlocks::build(&source).is_err());
+
+    let mut source = block_field();
+    source.cells.truncate(24);
+    write_cell_footer(&mut source.cells, 0, 24).unwrap();
+    assert!(blocks.open_reader(&source).is_err());
+    source.cells.resize(28, 0);
+    write_cell_footer(&mut source.cells, 1, 4).unwrap();
+    assert!(blocks.open_reader(&source).is_err());
+}
+
+#[test]
+fn test_doc_id_blocks_stop_at_range_boundaries() {
+    // Document 2 occurs in the head and the lists. Document 3 occurs in
+    // the lists and the tail. A range ending inside a block cannot use it.
+    let mut ids = vec![2u32; 2048];
+    ids.extend((0..1024).map(|i| 2 + i % 2));
+    ids.extend([3, 4]);
+    let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+    let mut filter = BitSet::with_max_value(5);
+    filter.insert(2);
+    filter.insert(4);
+    for (start, end, replaced, visits) in [
+        (1024, 2048, 1024, 1),
+        (1023, 2048, 1024, 1),
+        (1025, 2048, 0, 0),
+        (1024, 2047, 0, 0),
+        (1024, 2049, 1024, 1),
+        (1, 3074, 2048, 3),
+        (2049, 3074, 0, 0),
+    ] {
+        // Bulk admission reads only the directory and sidecar.
+        let mut directory = Vec::new();
+        for (face, pos) in [0u64, start, end].into_iter().enumerate() {
+            directory.extend(S2CellId::from_face(face as i32).0.to_le_bytes());
+            directory.extend(0u64.to_le_bytes());
+            directory.extend((pos * 4).to_le_bytes());
+        }
+        write_cell_footer(&mut directory, 3, 0).unwrap();
+        let field = BlockField {
+            key: (1, 2),
+            cells: directory,
+            ids: bytes.clone(),
+        };
+        let blocks = DocIdBlocks::build(&field).unwrap();
+        let raw = CellIndexReader::open_with_doc_ids(&field.cells, &field.ids).unwrap();
+        let indexed = blocks.open_reader(&field).unwrap();
+        for eligible in [None, Some(&filter)] {
+            let mut expected = BitSet::with_max_value(5);
+            expected.insert(0);
+            let mut actual = expected.clone();
+            let mut stats = DistancePhaseStats::default();
+            accept_doc_range::<false>(&raw, 1..2, eligible, &mut expected, &mut stats);
+            accept_doc_range::<true>(&indexed, 1..2, eligible, &mut actual, &mut stats);
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual.tinyset(0), expected.tinyset(0));
+            assert_eq!(stats.bulk_replaced_refs, replaced);
+            assert_eq!(stats.bulk_sidecar_refs, end - start - replaced);
+            assert_eq!(stats.bulk_list_refs, visits);
+            assert_eq!(stats.bulk_documents_added, actual.len() as u64 - 1);
+            assert_eq!(
+                stats.bulk_list_refs + stats.bulk_sidecar_refs,
+                stats.bulk_documents_added + stats.bulk_repeat_skips + stats.bulk_filtered_skips
+            );
+        }
+    }
+}
+
+#[test]
+fn test_doc_id_blocks_require_whole_id_alignment() {
+    let mut directory = Vec::new();
+    directory.extend(S2CellId::from_face(0).0.to_le_bytes());
+    directory.extend(0u64.to_le_bytes());
+    directory.extend(1u64.to_le_bytes());
+    write_cell_footer(&mut directory, 1, 0).unwrap();
+    let field = BlockField {
+        key: (1, 2),
+        cells: directory,
+        ids: vec![0; 2 * 4096],
+    };
+    let blocks = DocIdBlocks::build(&field).unwrap();
+    let reader = blocks.open_reader(&field).unwrap();
+    let slices = reader.doc_id_slices(0, 1);
+    assert_eq!(slices.head, &field.ids[1..]);
+    assert!(slices.lists.is_empty());
+}
+
+#[test]
+fn test_occupied_first_match_keeps_sidecar_order_with_blocks() {
+    // Document 1 occurs first on disk, but not in the sorted list.
+    let point = Geometry::<Plane>::Point([1.23, 2.34]);
+    let value = Geometry::<Plane>::MultiPoint(vec![[1.23, 2.34]; 1024]);
+    let mut writer = SurfaceFieldWriter::<Sphere>::new();
+    writer.add_set(to_geometry_set(&point.project::<Sphere>(), 1));
+    writer.add_set(to_geometry_set(&value.project::<Sphere>(), 0));
+    let fixture = Fixture::from_writer(writer, 2);
+    assert_eq!(&fixture.doc_ids[..4], &1u32.to_le_bytes());
+    let field = BlockField {
+        key: (1, 2),
+        cells: fixture.cells,
+        ids: fixture.doc_ids,
+    };
+    let blocks = DocIdBlocks::build(&field).unwrap();
+    let reader = blocks.open_reader(&field).unwrap();
+    let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
+    let mut query = Distance::new_with_walk(
+        to_geometry_set(&point.project::<Sphere>(), 0),
+        2.0,
+        CovererOptions::default(),
+        DistanceWalk::Occupied,
+    );
+    for first in [false, true] {
+        query.first_only = first;
+        let mut stats = DistanceStats::default();
+        let result =
+            query.search_with_stats(&reader, None, &mut resolver, fixture.max_doc, &mut stats);
+        assert_eq!(result.len(), if first { 1 } else { 2 });
+        assert!(result.contains(1));
+        assert_eq!(
+            stats.occupied.bulk_replaced_refs,
+            if first { 0 } else { 1024 }
+        );
+        assert_eq!(stats.occupied.bulk_sidecar_refs, 1);
+    }
+}
+
 #[test]
 fn test_occupied_admits_repeated_documents_through_the_last_cell() {
     // Face 1 is visited first. Document 1 repeats there and on face 0.
@@ -789,10 +974,10 @@ fn test_occupied_admits_repeated_documents_through_the_last_cell() {
     ]);
     let reader = CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
     assert_eq!(reader.cell_count(), 2);
-    assert_eq!(reader.doc_id_bytes(0, 2), fixture.doc_ids);
-    assert_eq!(reader.doc_id_bytes(1, 2), &fixture.doc_ids[8..]);
-    assert!(reader.doc_id_bytes(2, 2).is_empty());
-    assert!(reader.doc_id_bytes(2, 1).is_empty());
+    assert_eq!(reader.doc_id_slices(0, 2).head, fixture.doc_ids);
+    assert_eq!(reader.doc_id_slices(1, 2).head, &fixture.doc_ids[8..]);
+    assert!(reader.doc_id_slices(2, 2).head.is_empty());
+    assert!(reader.doc_id_slices(2, 1).head.is_empty());
     let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
     let point = Geometry::<Plane>::Point([45.0, 0.0]);
     let mut query = Distance::new_with_walk(
