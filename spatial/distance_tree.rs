@@ -2,7 +2,7 @@
 
 use super::distance::DistancePhaseStats;
 use super::distance_bounds::{
-    Bounds, add_upper, edge_candidate, search_threshold, support_radius, xyz,
+    add_upper, edge_candidate, search_threshold, support_radius, xyz, Bounds,
 };
 use super::s1chord_angle::S1ChordAngle;
 use super::s2cell_id::S2CellId;
@@ -48,11 +48,9 @@ impl QueryTree {
         get_edge: &impl Fn(u32) -> (S::Point, S::Point),
     ) -> Self {
         cells.retain(|(_, edges)| !edges.is_empty());
-        assert!(
-            cells
-                .windows(2)
-                .all(|pair| pair[0].0.range_max() < pair[1].0.range_min())
-        );
+        assert!(cells
+            .windows(2)
+            .all(|pair| pair[0].0.range_max() < pair[1].0.range_min()));
         let mut tree = Self {
             roots: Candidates::default(),
             nodes: Vec::new(),

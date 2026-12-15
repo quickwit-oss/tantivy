@@ -4,10 +4,10 @@ use super::*;
 use crate::spatial::crossings::S2EdgeCrosser;
 use crate::spatial::edge_reader::EdgeReader;
 use crate::spatial::field_writer::SurfaceFieldWriter;
-use crate::spatial::geometry::{Geometry, to_geometry_set};
+use crate::spatial::geometry::{to_geometry_set, Geometry};
 use crate::spatial::geometry_set::EdgeSet;
 use crate::spatial::intersects::Intersects;
-use crate::spatial::merge_field::{MergeSource, merge_field};
+use crate::spatial::merge_field::{merge_field, MergeSource};
 use crate::spatial::plane::Plane;
 use crate::spatial::sphere::Sphere;
 
@@ -408,12 +408,10 @@ fn check_query_inside_candidate(query: &Geometry<Plane>, contained_member: usize
                     "query member {member_id}, indexed geometry {gid}"
                 );
             }
-            assert!(
-                indexed
-                    .vertices
-                    .iter()
-                    .all(|vertex| !inside(vertex, member))
-            );
+            assert!(indexed
+                .vertices
+                .iter()
+                .all(|vertex| !inside(vertex, member)));
             for (a, b) in member_edges(&indexed) {
                 let mut crosser = S2EdgeCrosser::new(&a, &b);
                 for (c, d) in member_edges(member) {
@@ -946,9 +944,10 @@ fn test_occupied_accepts_the_middle_of_a_long_line() {
                 for sidecar in [false, true] {
                     let docs: &[u8] = if sidecar { &fixture.doc_ids } else { &[] };
                     let reader = CellIndexReader::open_with_doc_ids(&fixture.cells, docs).unwrap();
-                    let mut resolver = EdgeResolver::new(vec![
-                        EdgeReader::<Sphere>::open(&fixture.edges).unwrap(),
-                    ]);
+                    let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(
+                        &fixture.edges,
+                    )
+                    .unwrap()]);
                     let mut stats = DistanceStats::default();
                     let hits = query.search_with_stats(
                         &reader,
@@ -961,11 +960,9 @@ fn test_occupied_accepts_the_middle_of_a_long_line() {
                         .filter(|&doc| hits.contains(doc))
                         .collect();
                     assert_eq!(actual.len(), count);
-                    assert!(
-                        actual
-                            .iter()
-                            .all(|&doc| doc < 32 && filter.is_none_or(|set| set.contains(doc)))
-                    );
+                    assert!(actual
+                        .iter()
+                        .all(|&doc| doc < 32 && filter.is_none_or(|set| set.contains(doc))));
                     let work = stats.occupied;
                     assert_eq!(work.interior_tests, 0);
                     assert!(work.edge_accepts > 0);

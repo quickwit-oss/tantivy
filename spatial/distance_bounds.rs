@@ -1,6 +1,6 @@
 //! Conservative center and radius bounds for spherical distance searches.
 
-use super::s1chord_angle::{RELATIVE_SUM_ERROR, S1ChordAngle};
+use super::s1chord_angle::{S1ChordAngle, RELATIVE_SUM_ERROR};
 use super::s2cell_id::S2CellId;
 use super::s2edge_distances::{get_update_min_distance_max_error, update_min_distance};
 use super::s2padded_cell::S2PaddedCell;
