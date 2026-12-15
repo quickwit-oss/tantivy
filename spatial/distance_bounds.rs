@@ -1,6 +1,6 @@
 //! Conservative center and radius bounds for spherical distance searches.
 
-use super::s1chord_angle::{S1ChordAngle, RELATIVE_SUM_ERROR};
+use super::s1chord_angle::{RELATIVE_SUM_ERROR, S1ChordAngle};
 use super::s2cell_id::S2CellId;
 use super::s2edge_distances::{get_update_min_distance_max_error, update_min_distance};
 use super::s2padded_cell::S2PaddedCell;
@@ -32,14 +32,6 @@ impl Bounds {
     }
 
     pub fn acceptance(self, radius: S1ChordAngle) -> Option<Acceptance> {
-        if radius.length2() > self.limit {
-            return None;
-        }
-        // The padded corners themselves are rounded. A clipped edge can
-        // also lie just outside the padding. The face map does not increase
-        // UV distances. Allow 2^-40 radians for both effects, well above
-        // the face and edge clipping errors of nine epsilons per axis.
-        let radius = add_upper(radius, S1ChordAngle::from_radians(4096.0 * f64::EPSILON));
         (radius.length2() <= self.limit).then_some(Acceptance {
             radius,
             limit: self.limit,
@@ -135,6 +127,21 @@ pub(super) fn cell_radius<S: Surface>(id: S2CellId) -> S1ChordAngle {
     radius
 }
 
+// A listed edge may lie just beyond the computed padded corners. Allow
+// 2^-40 radians for rounding the corners and clipping (less than nine
+// epsilons per UV coordinate). The face map does not increase distances.
+// Use this radius for rejection as well as acceptance. An ancestor can
+// rule out a query edge for every descendant's padded rectangle, even
+// though the spherical caps themselves need not nest. A shared side
+// uses the same grid coordinate and padding at both levels. Other
+// sides differ by at least one leaf width.
+pub(super) fn support_radius<S: Surface>(id: S2CellId) -> S1ChordAngle {
+    add_upper(
+        cell_radius::<S>(id),
+        S1ChordAngle::from_radians(4096.0 * f64::EPSILON),
+    )
+}
+
 fn expand(angle: S1ChordAngle, error: f64) -> S1ChordAngle {
     // S1ChordAngle addition requires finite inputs, including at PI.
     S1ChordAngle::from_length2((angle.length2() + error.next_up()).next_up())
@@ -171,7 +178,7 @@ mod tests {
         let center = Sphere::cell_center(id);
         let radius = cell_radius::<Sphere>(id);
         let test = Bounds::new(S1ChordAngle::right())
-            .acceptance(radius)
+            .acceptance(support_radius::<Sphere>(id))
             .unwrap();
         let dot = |a: [f64; 3], b: [f64; 3]| -> BigRational {
             a.into_iter()

@@ -1,8 +1,7 @@
 //! Find indexed geometries within a distance of the query geometry.
 //!
-//! A covering descent searches the query interior. A uniform flood or an experimental
-//! occupied-range walk searches around its boundary. The latter can accept a
-//! complete stored range when a single point on the query is close enough.
+//! Flood searches the query interior and the boundary separately. Occupied
+//! searches both in one walk over the stored cells.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
@@ -13,16 +12,16 @@ use common::BitSet;
 use super::cell_index_reader::CellIndexReader;
 use super::clip_options::ClipOptions;
 use super::clipper::Clipper;
-use super::covering::{split_edges, CoveringCell};
+use super::covering::{CoveringCell, split_edges};
 use super::distance_boundary::DistanceBoundary;
-use super::distance_bounds::{xyz, Bounds};
+use super::distance_bounds::{Bounds, xyz};
 use super::distance_tree::{Decision, QueryTree};
 use super::edge_crosser::EdgeCrosser;
 use super::edge_provider::EdgeProvider;
 use super::edge_resolver::EdgeResolver;
 use super::geometry_set::GeometrySet;
-use super::plane::query::PlaneQuery;
 use super::plane::Predicate;
+use super::plane::query::PlaneQuery;
 use super::query_edge_provider::QueryEdgeProvider;
 use super::region_coverer::CovererOptions;
 use super::s1chord_angle::S1ChordAngle;
@@ -63,6 +62,11 @@ pub struct DistancePhaseStats {
     pub vertex_accepts: u64,
     pub edge_tests: u64,
     pub edge_accepts: u64,
+    pub interior_tests: u64,
+    /// Included in accepted_ranges, accepted_positions and bulk_documents_added.
+    pub interior_accepts: u64,
+    pub interior_positions: u64,
+    pub interior_documents_added: u64,
     pub accepted_ranges: u64,
     pub accepted_range_levels: [u64; 31],
     pub accepted_leaves: u64,
@@ -78,6 +82,7 @@ pub struct DistancePhaseStats {
     /// Included in documents_added.
     pub bulk_documents_added: u64,
     pub boundary_rejected_ranges: u64,
+    pub rejected_positions: u64,
     pub range_splits: u64,
     /// Stored leaves decoded before testing the spatial bound.
     pub leaf_prechecks: u64,
@@ -102,7 +107,7 @@ pub struct DistanceStats {
     pub occupied: DistancePhaseStats,
 }
 
-/// Boundary traversal used after containment and covering.
+/// Traversal used after checking for stored polygons containing a query vertex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DistanceWalk {
     Flood,
@@ -185,8 +190,8 @@ impl<S: Surface> Distance<S> {
         Self::new_with_walk(set, max_distance, options, DistanceWalk::Flood)
     }
 
-    /// Select the boundary walk. The occupied walk can accept a whole
-    /// range with or without the optional document id file.
+    /// Select the distance walk. The occupied walk can accept a whole
+    /// range through the document id file.
     pub fn new_with_walk(
         set: GeometrySet<S>,
         max_distance: f64,
@@ -473,8 +478,23 @@ impl<S: Surface> Distance<S> {
         if let Some(started) = started {
             stats.containment.elapsed = started.elapsed();
         }
-        let started = RECORD.then(Instant::now);
+        if let Some(tree) = &self.query_tree {
+            let started = RECORD.then(Instant::now);
+            self.occupied_walk::<RECORD>(
+                tree,
+                reader,
+                terms_filter,
+                edge_resolver,
+                &mut matches,
+                &mut stats.occupied,
+            );
+            if let Some(started) = started {
+                stats.occupied.elapsed = started.elapsed();
+            }
+            return matches.doc_ids;
+        }
 
+        let started = RECORD.then(Instant::now);
         // Keep covering entries separate for each member. Counting crossings across members
         // together would exclude points inside two overlapping polygons.
         let mut heap = BinaryHeap::new();
@@ -592,20 +612,6 @@ impl<S: Surface> Distance<S> {
                 stats.flood.elapsed = started.elapsed();
             }
         }
-        if let Some(tree) = &self.query_tree {
-            let started = RECORD.then(Instant::now);
-            self.occupied_walk::<RECORD>(
-                tree,
-                reader,
-                terms_filter,
-                edge_resolver,
-                &mut matches,
-                &mut stats.occupied,
-            );
-            if let Some(started) = started {
-                stats.occupied.elapsed = started.elapsed();
-            }
-        }
         matches.doc_ids
     }
 
@@ -622,6 +628,12 @@ impl<S: Surface> Distance<S> {
             return;
         }
         let bounds = Bounds::new(self.max_distance.unwrap());
+        let has_polygons = self
+            .query_edges
+            .set
+            .members
+            .iter()
+            .any(|member| member.closed);
         let mut pending = Vec::new();
         for face in 0..6 {
             if RECORD {
@@ -671,21 +683,40 @@ impl<S: Surface> Distance<S> {
                     continue;
                 }
             }
-            let Decision::Retain(retained) = tree.retain::<S, RECORD>(
+            let decision = tree.retain::<S, RECORD>(
                 cell,
                 leaf.is_some(),
                 query_nodes,
                 bounds,
                 &get_edge,
                 stats,
-            ) else {
+            );
+            let Decision::Retain(retained) = decision else {
+                let interior = matches!(decision, Decision::BeyondBoundary);
+                if interior {
+                    // No query edge can reach the padded range. The center
+                    // tells us which side of the boundary the range is on.
+                    if RECORD && has_polygons {
+                        stats.interior_tests += 1;
+                    }
+                    if !has_polygons || !self.contains(&S::cell_center(cell)) {
+                        if RECORD {
+                            stats.boundary_rejected_ranges += 1;
+                            stats.rejected_positions += u64::from(end - start);
+                            stats.rejected_range_levels[cell.level() as usize] += 1;
+                            stats.rejected_leaves += u64::from(leaf.is_some());
+                        }
+                        continue;
+                    }
+                }
                 if RECORD {
                     stats.accepted_ranges += 1;
                     stats.accepted_range_levels[cell.level() as usize] += 1;
                     stats.accepted_positions += u64::from(end - start);
                     stats.accepted_leaves += u64::from(leaf.is_some());
                 }
-                if self.accept_range::<RECORD>(
+                let before = stats.bulk_documents_added;
+                let stop = self.accept_range::<RECORD>(
                     reader,
                     start..end,
                     leaf.as_ref(),
@@ -693,21 +724,17 @@ impl<S: Surface> Distance<S> {
                     edge_resolver,
                     matches,
                     stats,
-                ) {
+                );
+                if RECORD && interior {
+                    stats.interior_accepts += 1;
+                    stats.interior_positions += u64::from(end - start);
+                    stats.interior_documents_added += stats.bulk_documents_added - before;
+                }
+                if stop {
                     return;
                 }
                 continue;
             };
-            if retained.nodes.is_empty() {
-                if RECORD {
-                    stats.boundary_rejected_ranges += 1;
-                    stats.rejected_range_levels[cell.level() as usize] += 1;
-                    if leaf.is_some() {
-                        stats.rejected_leaves += 1;
-                    }
-                }
-                continue;
-            }
             if let Some(stored) = &leaf {
                 if RECORD {
                     stats.occupied_leaf_levels[cell.level() as usize] += 1;

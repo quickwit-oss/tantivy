@@ -2,7 +2,7 @@
 
 use super::distance::DistancePhaseStats;
 use super::distance_bounds::{
-    add_upper, cell_radius, edge_candidate, search_threshold, xyz, Bounds,
+    Bounds, add_upper, edge_candidate, search_threshold, support_radius, xyz,
 };
 use super::s1chord_angle::S1ChordAngle;
 use super::s2cell_id::S2CellId;
@@ -28,6 +28,7 @@ pub(super) struct Candidates {
 
 pub(super) enum Decision {
     Accept,
+    BeyondBoundary,
     Retain(Candidates),
 }
 
@@ -47,9 +48,11 @@ impl QueryTree {
         get_edge: &impl Fn(u32) -> (S::Point, S::Point),
     ) -> Self {
         cells.retain(|(_, edges)| !edges.is_empty());
-        assert!(cells
-            .windows(2)
-            .all(|pair| pair[0].0.range_max() < pair[1].0.range_min()));
+        assert!(
+            cells
+                .windows(2)
+                .all(|pair| pair[0].0.range_max() < pair[1].0.range_min())
+        );
         let mut tree = Self {
             roots: Candidates::default(),
             nodes: Vec::new(),
@@ -122,7 +125,7 @@ impl QueryTree {
         let index = self.nodes.len();
         self.nodes.push(Node {
             center,
-            radius: cell_radius::<S>(id),
+            radius: support_radius::<S>(id),
             sample,
             contents,
         });
@@ -141,7 +144,7 @@ impl QueryTree {
         stats: &mut DistancePhaseStats,
     ) -> Decision {
         let center = xyz(&S::cell_center(stored_cell));
-        let radius = cell_radius::<S>(stored_cell);
+        let radius = support_radius::<S>(stored_cell);
         let acceptance = bounds.acceptance(radius);
         let mut nearest = S1ChordAngle::infinity();
         let mut hint = candidates.hint;
@@ -229,6 +232,9 @@ impl QueryTree {
                 }
             }
         }
+        if retained.is_empty() {
+            return Decision::BeyondBoundary;
+        }
         Decision::Retain(Candidates {
             nodes: retained,
             hint,
@@ -268,10 +274,11 @@ mod tests {
 
     impl Decision {
         fn retained(self) -> Candidates {
-            let Self::Retain(candidates) = self else {
-                panic!("unexpected acceptance")
-            };
-            candidates
+            match self {
+                Self::Retain(candidates) => candidates,
+                Self::BeyondBoundary => Candidates::default(),
+                Self::Accept => panic!("unexpected acceptance"),
+            }
         }
     }
 
@@ -292,7 +299,7 @@ mod tests {
         };
         let tree = QueryTree::build::<Sphere>(vec![(near, vec![0]), (other, vec![1])], &get_edge);
         let bounds = Bounds::new(S1ChordAngle::from_radians(
-            1.05 * cell_radius::<Sphere>(parent).to_radians(),
+            1.05 * support_radius::<Sphere>(parent).to_radians(),
         ));
         let mut stats = DistancePhaseStats::default();
         let mut classify = |cell, candidates| {
@@ -302,7 +309,7 @@ mod tests {
         assert!(candidates.hint.is_some());
         assert!(matches!(
             classify(far, candidates.clone()),
-            Decision::Retain(_)
+            Decision::BeyondBoundary
         ));
         assert!(matches!(classify(near, candidates), Decision::Accept));
         assert!(matches!(
@@ -393,6 +400,100 @@ mod tests {
         assert_eq!(edges, vec![0]);
         assert!(stats.query_nodes_rejected > 0);
         assert!(stats.query_edge_bounds > 0);
+    }
+
+    #[test]
+    fn test_query_branch_bound_includes_the_clipping_allowance() {
+        use crate::spatial::distance_bounds::cell_radius;
+        use crate::spatial::s2edge_clipping::{EDGE_CLIP_ERROR_UV_COORD, FACE_CLIP_ERROR_UV_COORD};
+        use crate::spatial::s2padded_cell::S2PaddedCell;
+
+        let mid = 1 << 29;
+        let near = S2CellId::from_face_ij(0, mid + 1024, mid + 1024).parent(24);
+        let far = S2CellId::from_face_ij(0, mid + 2047, mid + 2047).parent(24);
+        let parent = near.parent(20);
+        let stored = S2CellId::from_face_ij(0, mid - 4096, mid - 4096).parent(19);
+        let padding = Sphere::CELL_PADDING + (FACE_CLIP_ERROR_UV_COORD + EDGE_CLIP_ERROR_UV_COORD);
+        let [u, v] = S2PaddedCell::<Sphere>::new(near, padding)
+            .bound()
+            .get_vertex(0);
+        let get_edge = |id| {
+            let point = if id == 0 {
+                Sphere::face_uv_to_point(0, u, v)
+            } else {
+                Sphere::cell_center(far)
+            };
+            (point, point)
+        };
+        let mut cells = vec![(near, vec![0]), (far, vec![1])];
+        cells.sort_by_key(|pair| pair.0);
+        let tree = QueryTree::build::<Sphere>(cells, &get_edge);
+
+        // Put the branch just beyond the unadjusted bound. It should
+        // survive for refinement, not necessarily produce a match.
+        let separation =
+            S1ChordAngle::from_points(&Sphere::cell_center(stored), &Sphere::cell_center(parent));
+        let radius = support_radius::<Sphere>(stored);
+        let raw = cell_radius::<Sphere>(parent);
+        let distance = separation.to_radians()
+            - radius.to_radians()
+            - raw.to_radians()
+            - 2048.0 * f64::EPSILON;
+        let bounds = Bounds::new(S1ChordAngle::from_radians(distance));
+        assert!(separation.length2() > search_threshold(bounds.discovery, radius, raw));
+        let result = tree.retain::<Sphere, false>(
+            stored,
+            false,
+            tree.roots.clone(),
+            bounds,
+            &get_edge,
+            &mut DistancePhaseStats::default(),
+        );
+        assert!(matches!(result, Decision::Retain(_)));
+    }
+
+    #[test]
+    fn test_inherited_rejection_keeps_a_padded_corner() {
+        use crate::spatial::distance_bounds::cell_radius;
+        use crate::spatial::s2edge_clipping::{EDGE_CLIP_ERROR_UV_COORD, FACE_CLIP_ERROR_UV_COORD};
+        use crate::spatial::s2padded_cell::S2PaddedCell;
+
+        // The lower corner is common to a range and a much smaller child.
+        // Put a query point at the limit of the clipping allowance there.
+        let parent = S2CellId(0x6fe55f3f30000000);
+        let (face, i, j, _) = parent.to_face_ij_orientation();
+        let mask = -parent.size_ij();
+        let child = S2CellId::from_face_ij(face, i & mask, j & mask).parent(24);
+        let padding = Sphere::CELL_PADDING + (FACE_CLIP_ERROR_UV_COORD + EDGE_CLIP_ERROR_UV_COORD);
+        let corner = |id| {
+            S2PaddedCell::<Sphere>::new(id, padding)
+                .bound()
+                .get_vertex(0)
+        };
+        assert_eq!(corner(parent), corner(child));
+        let [u, v] = corner(parent);
+        let point = Sphere::face_uv_to_point(face, u, v);
+        let bounds = Bounds::new(S1ChordAngle::from_radians(2.0_f64.powi(-60)));
+        let raw = add_upper(bounds.discovery, cell_radius::<Sphere>(parent));
+        assert!(edge_candidate(&Sphere::cell_center(parent), &point, &point, raw).is_none());
+
+        let get_edge = |_| (point, point);
+        let id = Sphere::cell_id_from_point(&point);
+        let tree = QueryTree::build::<Sphere>(vec![(id, vec![0])], &get_edge);
+        let mut candidates = tree.roots.clone();
+        for cell in [parent, child] {
+            candidates = tree
+                .retain::<Sphere, false>(
+                    cell,
+                    cell == child,
+                    candidates,
+                    bounds,
+                    &get_edge,
+                    &mut DistancePhaseStats::default(),
+                )
+                .retained();
+            assert_eq!(candidates.nodes.len(), 1);
+        }
     }
 
     #[test]
