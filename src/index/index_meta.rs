@@ -124,6 +124,9 @@ impl SegmentMeta {
             SegmentComponent::FastFields => ".fast".to_string(),
             SegmentComponent::FieldNorms => ".fieldnorm".to_string(),
             SegmentComponent::Delete => format!(".{}.del", self.delete_opstamp().unwrap_or(0)),
+            SegmentComponent::SpatialCells => ".cells".to_string(),
+            SegmentComponent::SpatialEdges => ".edges".to_string(),
+            SegmentComponent::SpatialDocIds => ".docids".to_string(),
             SegmentComponent::Custom(ext) => format!(".{ext}"),
         });
         PathBuf::from(path)
@@ -520,8 +523,12 @@ mod tests {
         let inventory = SegmentMetaInventory::default();
         let segment_ids = [SegmentId::generate_random(), SegmentId::generate_random()];
         let mut metadata = IndexMeta::with_schema(Schema::builder().build());
+        // Spatial files are listed only through their persisted custom extensions.
         metadata.persisted_custom_extensions =
-            vec!["custom".to_string(), "custom.data".to_string()];
+            ["custom", "custom.data", "cells", "edges", "docids"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
         let mut expected = HashSet::default();
         for segment_id in segment_ids {
             let segment_meta = inventory.new_segment_meta(segment_id, 10);

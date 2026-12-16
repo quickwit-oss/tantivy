@@ -31,6 +31,7 @@ use crate::plugin::SegmentPlugin;
 use crate::reader::{IndexReader, IndexReaderBuilder};
 use crate::schema::document::Document;
 use crate::schema::{Field, FieldType, Schema, Type};
+use crate::spatial::plugin::validate_spatial_schema;
 use crate::store::StorePlugin;
 use crate::tokenizer::{TextAnalyzer, TokenizerManager};
 use crate::SegmentReader;
@@ -67,8 +68,8 @@ pub(crate) fn builtin_plugins() -> Vec<Arc<dyn SegmentPlugin>> {
 }
 
 /// The files owned by the given segments: one per plugin extension (the built-in
-/// extensions plus the index's required custom ones), plus each segment's delete bitset
-/// and — while it is still being written — its temp store.
+/// extensions plus the index's required custom ones), each
+/// segment's delete bitset and its temp store while it is still being written.
 ///
 /// Callers pass the segment set they care about (e.g. all tracked segments for garbage
 /// collection, or just the committed ones) and the index's persisted custom extensions.
@@ -94,11 +95,28 @@ pub(crate) fn list_segment_files(
     files
 }
 
-/// File extensions for built-in segment components that no plugin owns: the temp
-/// store (`<uuid>.store.temp`) and the delete bitset (`<uuid>.<opstamp>.del`).
-/// Both spellings of each are reserved — the bare [`SegmentComponent`] name and the
-/// on-disk extension — so a custom plugin cannot claim either and contend for the file.
+/// Extensions owned by native components. Reserve both the component name and the
+/// on-disk extension so a custom plugin cannot claim the same file.
 const RESERVED_NON_PLUGIN_EXTENSIONS: &[&str] = &["temp", "store.temp", "del"];
+
+fn validate_plugin_extensions(plugins: &[Arc<dyn SegmentPlugin>]) -> crate::Result<()> {
+    let mut claimed: HashSet<&str> = RESERVED_NON_PLUGIN_EXTENSIONS.iter().copied().collect();
+    let mut conflicting = BTreeSet::new();
+    let builtins = builtin_plugins();
+    for plugin in builtins.iter().chain(plugins) {
+        for &extension in plugin.extensions() {
+            if !claimed.insert(extension) {
+                conflicting.insert(extension.to_string());
+            }
+        }
+    }
+    if !conflicting.is_empty() {
+        return Err(TantivyError::ConflictingPlugins(
+            conflicting.into_iter().collect::<Vec<_>>().join(", "),
+        ));
+    }
+    Ok(())
+}
 
 /// Save the index meta file.
 /// This operation is atomic :
@@ -294,6 +312,8 @@ impl IndexBuilder {
         index.set_tokenizers(self.tokenizer_manager.clone());
         if index.schema() == self.get_expect_schema()? {
             index.custom_plugins.extend(self.custom_plugins);
+            validate_plugin_extensions(&index.custom_plugins)?;
+            index.validate_spatial_fields()?;
             Ok(index)
         } else {
             Err(TantivyError::SchemaError(
@@ -304,6 +324,8 @@ impl IndexBuilder {
 
     fn validate(&self) -> crate::Result<()> {
         if let Some(schema) = self.schema.as_ref() {
+            validate_plugin_extensions(&self.custom_plugins)?;
+            validate_spatial_schema(schema, &self.custom_plugins)?;
             if self.index_settings.manual_doc_id_mapping
                 && self.index_settings.sort_by_field.is_some()
             {
@@ -533,8 +555,12 @@ impl Index {
     ///
     /// The index records, at creation, the custom extensions it requires, so these
     /// operations fail closed with [`TantivyError::MissingPlugin`] when an owning
-    /// plugin is not registered — rather than dropping its data from a merge or
-    /// deleting its files during garbage collection.
+    /// plugin is not registered. This prevents merges and garbage collection from
+    /// discarding its data.
+    ///
+    /// Register spatial plugins before taking readers, writers, or segments. These
+    /// capture the current plugin list. Ordinary reads need no plugin, but spatial
+    /// queries resolve their implementation through the reader's captured list.
     pub fn register_plugin(&mut self, plugin: Arc<dyn SegmentPlugin>) {
         self.custom_plugins.push(plugin);
     }
@@ -784,30 +810,17 @@ impl Index {
             .chain(self.custom_plugins.iter().cloned())
     }
 
+    pub(crate) fn validate_spatial_fields(&self) -> crate::Result<()> {
+        validate_spatial_schema(&self.schema, &self.custom_plugins)
+    }
+
     /// Validates that the registered plugin set matches the index's recorded plugin set:
     /// no two plugins claim the same extension, none claim a reserved one, and the
     /// registered custom plugins exactly match the extensions the index was created with.
     /// The plugin set is part of the index's structure, like the schema, and is fixed at
     /// creation.
     pub(crate) fn validate_plugins(&self) -> crate::Result<()> {
-        // No two plugins may claim the same extension, and none may claim a reserved one.
-        let all_plugins: Vec<_> = self.all_plugins().collect();
-        let mut claimed_extensions: HashSet<&str> =
-            RESERVED_NON_PLUGIN_EXTENSIONS.iter().copied().collect();
-        let mut conflicting: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for plugin in &all_plugins {
-            for &ext in plugin.extensions() {
-                if !claimed_extensions.insert(ext) {
-                    conflicting.insert(ext.to_string());
-                }
-            }
-        }
-        if !conflicting.is_empty() {
-            return Err(crate::TantivyError::ConflictingPlugins(
-                conflicting.into_iter().collect::<Vec<_>>().join(", "),
-            ));
-        }
-
+        validate_plugin_extensions(&self.custom_plugins)?;
         // The index persists, at creation, the custom plugin extensions it requires; that
         // index-wide record is the single source of truth for the plugin set. The currently
         // registered custom plugins must match it exactly.
@@ -838,7 +851,7 @@ impl Index {
             return Err(crate::TantivyError::UnexpectedPlugin(unexpected.join(", ")));
         }
 
-        Ok(())
+        self.validate_spatial_fields()
     }
 
     /// Accessor to the index settings
