@@ -89,7 +89,8 @@ impl TermScorer {
     }
 
     pub fn max_score(&self) -> Score {
-        self.similarity_weight.max_score()
+        self.similarity_weight
+            .max_score_for_fieldnorm(&self.fieldnorm_reader)
     }
 
     pub fn last_doc_in_block(&self) -> DocId {
@@ -357,6 +358,146 @@ mod tests {
             assert_eq!(searcher.segment_readers().len(), 1);
             test_block_wand_aux(&term_query, &searcher)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_block_wand_without_fieldnorms() -> crate::Result<()> {
+        use crate::collector::TopDocs;
+        use crate::query::{BooleanQuery, Occur};
+        use crate::schema::{TextFieldIndexing, TextOptions, FAST};
+
+        for index_option in [
+            IndexRecordOption::WithFreqs,
+            IndexRecordOption::WithFreqsAndPositions,
+        ] {
+            let mut schema_builder = Schema::builder();
+            let id_field = schema_builder.add_u64_field("id", FAST);
+            let text_field = schema_builder.add_text_field(
+                "text",
+                TextOptions::default().set_indexing_options(
+                    TextFieldIndexing::default()
+                        .set_tokenizer("default")
+                        .set_index_option(index_option)
+                        .set_fieldnorms(false),
+                ),
+            );
+            let schema = schema_builder.build();
+            let index = Index::create_in_ram(schema);
+            let mut writer: IndexWriter = index.writer_for_tests()?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+            for id in 0..256u64 {
+                let reps = if id == 255 { 100 } else { 1 };
+                let text = std::iter::repeat_n("amber stone", reps)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                writer.add_document(doc!(id_field => id, text_field => text))?;
+            }
+            writer.commit()?;
+
+            let amber = Term::from_field_text(text_field, "amber");
+            let stone = Term::from_field_text(text_field, "stone");
+            let term_query = TermQuery::new(amber.clone(), index_option);
+            let should_query = BooleanQuery::new(vec![
+                (
+                    Occur::Should,
+                    Box::new(TermQuery::new(amber.clone(), index_option)),
+                ),
+                (
+                    Occur::Should,
+                    Box::new(TermQuery::new(stone.clone(), index_option)),
+                ),
+            ]);
+            let must_query = BooleanQuery::new(vec![
+                (Occur::Must, Box::new(TermQuery::new(amber, index_option))),
+                (Occur::Must, Box::new(TermQuery::new(stone, index_option))),
+            ]);
+
+            let reader = index.reader()?;
+            let searcher = reader.searcher();
+            assert_eq!(searcher.segment_readers().len(), 1);
+            test_block_wand_aux(&term_query, &searcher)?;
+            for query in [
+                &term_query as &dyn crate::query::Query,
+                &should_query,
+                &must_query,
+            ] {
+                let top = searcher.search(query, &TopDocs::with_limit(1).order_by_score())?;
+                assert_eq!(top[0].1.doc_id, 255);
+            }
+
+            // Also verify merged segments preserve Block-WAND metadata without fieldnorms.
+            writer.add_document(doc!(
+                id_field => 256u64,
+                text_field => std::iter::repeat_n("amber stone", 200).collect::<Vec<_>>().join(" "),
+            ))?;
+            writer.commit()?;
+            reader.reload()?;
+            let searcher = reader.searcher();
+            let segment_ids: Vec<SegmentId> = searcher
+                .segment_readers()
+                .iter()
+                .map(|segment| segment.segment_id())
+                .collect();
+            assert_eq!(segment_ids.len(), 2);
+            writer.merge(&segment_ids[..]).wait()?;
+            reader.reload()?;
+            let searcher = reader.searcher();
+            assert_eq!(searcher.segment_readers().len(), 1);
+            let id_reader = searcher.segment_reader(0).fast_fields().u64("id")?;
+            test_block_wand_aux(&term_query, &searcher)?;
+            for query in [
+                &term_query as &dyn crate::query::Query,
+                &should_query,
+                &must_query,
+            ] {
+                let top = searcher.search(query, &TopDocs::with_limit(1).order_by_score())?;
+                assert_eq!(id_reader.first(top[0].1.doc_id), Some(256));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_block_wand_basic_with_fieldnorms() -> crate::Result<()> {
+        use crate::collector::TopDocs;
+        use crate::schema::{TextFieldIndexing, TextOptions, FAST};
+
+        let mut schema_builder = Schema::builder();
+        let id_field = schema_builder.add_u64_field("id", FAST);
+        let text_field = schema_builder.add_text_field(
+            "text",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer("default")
+                    .set_index_option(IndexRecordOption::Basic)
+                    .set_fieldnorms(true),
+            ),
+        );
+        let schema = schema_builder.build();
+        let index = Index::create_in_ram(schema);
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        let filler: String = std::iter::repeat_n("filler", 20)
+            .collect::<Vec<_>>()
+            .join(" ");
+        for id in 0..256u64 {
+            let text = if id == 255 {
+                "amber".to_string()
+            } else {
+                format!("amber {filler}")
+            };
+            writer.add_document(doc!(id_field => id, text_field => text))?;
+        }
+        writer.commit()?;
+
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+        let term_query = TermQuery::new(
+            Term::from_field_text(text_field, "amber"),
+            IndexRecordOption::Basic,
+        );
+        let top_term = searcher.search(&term_query, &TopDocs::with_limit(1).order_by_score())?;
+        assert_eq!(top_term[0].1.doc_id, 255);
         Ok(())
     }
 }

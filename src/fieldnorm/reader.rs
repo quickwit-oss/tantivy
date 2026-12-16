@@ -135,6 +135,15 @@ impl FieldNormReader {
         }
     }
 
+    /// Returns the `fieldnorm_id` if this reader uses a constant fieldnorm.
+    #[inline]
+    pub(crate) fn constant_fieldnorm_id(&self) -> Option<u8> {
+        match &self.0 {
+            ReaderImplEnum::FromData(_) => None,
+            ReaderImplEnum::Const { fieldnorm_id, .. } => Some(*fieldnorm_id),
+        }
+    }
+
     /// Converts a `fieldnorm_id` into a fieldnorm.
     #[inline]
     pub fn id_to_fieldnorm(id: u8) -> u32 {
