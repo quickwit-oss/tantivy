@@ -24,6 +24,7 @@ pub(crate) struct NativeFunctions {
     round_int_to_i64: FuncRef,
     round_float_to_i64: FuncRef,
     regexp_extract: FuncRef,
+    regexp_extract_groups: FuncRef,
     regexp_like: FuncRef,
     string_compare: FuncRef,
     f64_i64_compare: FuncRef,
@@ -88,6 +89,10 @@ impl NativeFunctions {
 
     pub(crate) fn regexp_extract(&self) -> FuncRef {
         self.regexp_extract
+    }
+
+    pub(crate) fn regexp_extract_groups(&self) -> FuncRef {
+        self.regexp_extract_groups
     }
 
     pub(crate) fn regexp_like(&self) -> FuncRef {
@@ -155,6 +160,11 @@ pub(crate) fn declare_native_functions(
         round_int_to_i64: round.round_int_to_i64,
         round_float_to_i64: round.round_float_to_i64,
         regexp_extract: regexp_extract::declare_native_function(module, function, pointer_type)?,
+        regexp_extract_groups: regexp_extract::declare_groups_native_function(
+            module,
+            function,
+            pointer_type,
+        )?,
         regexp_like: regexp_like::declare_native_function(module, function, pointer_type)?,
         string_compare: comparison.string_compare,
         f64_i64_compare: comparison.f64_i64_compare,

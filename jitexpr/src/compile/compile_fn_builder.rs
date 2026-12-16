@@ -14,7 +14,7 @@ use super::{
     CompileError, CompiledFn, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral, TypedVariable,
 };
 use crate::ast::{InferredTypeSet, Literal, UntypedExpr};
-use crate::functions::{declare_native_functions, register_jit_symbols};
+use crate::functions::{RegexMatches, declare_native_functions, register_jit_symbols};
 use crate::types::{SafeF64, VarType};
 
 pub(crate) struct CompileFnBuilder<'types, 'names> {
@@ -233,7 +233,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
 
     fn lower_typed_expr(self, expression: TypedExpr) -> Result<LoweredFunction, CompileError> {
         let CompileFnBuilder { input_vars, .. } = self;
-        let expression = Box::new(expression);
+        let mut expression = Box::new(expression);
 
         let mut jit_builder = make_jit_builder()?;
         register_jit_symbols(&mut jit_builder);
@@ -274,6 +274,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                 string_arena_was_reset: false,
                 pointer_type,
                 native_functions: &native_functions,
+                regex_matches: RegexMatches::new(&mut expression),
             };
             let lowered = lowering_context.compile_expr(&expression, &mut builder)?;
             let value_bits = match expression.return_type {
@@ -434,6 +435,25 @@ mod tests {
     use super::*;
     use crate::ast::Function;
     use crate::functions::{AddFnCall, FnCallEnum};
+
+    #[test]
+    fn test_regexp_extract_matches_shared_haystack_and_pattern_once() {
+        let pattern = r#"^(\\d+)\\.(\\d+)$"#;
+        let untyped_expr = crate::ast::deserialize(&format!(
+            r#"(ADD (REGEXP_EXTRACT a "{pattern}" 1u64) (REGEXP_EXTRACT a "{pattern}" 2u64)
+                (REGEXP_EXTRACT b "{pattern}" 1u64))"#
+        ))
+        .unwrap();
+        let variable_types = HashMap::from([("a", VarType::Str), ("b", VarType::Str)]);
+        let mut builder = CompileFnBuilder::new(&variable_types);
+        let typed_expr = builder.build_typed_expr(&untyped_expr).unwrap();
+        let lowered = builder.lower_typed_expr(typed_expr).unwrap();
+
+        let ir = lowered.context.func.display().to_string();
+        let num_calls = ir.lines().filter(|line| line.contains("call fn")).count();
+        // One shared match of `a`, one match of `b`, and one `Str -> F64` coercion per operand.
+        assert_eq!(num_calls, 1 + 1 + 3, "{ir}");
+    }
 
     #[test]
     fn test_apply_types_to_literal() {
