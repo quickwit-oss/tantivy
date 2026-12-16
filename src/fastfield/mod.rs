@@ -27,6 +27,7 @@ pub use self::error::{FastFieldNotAvailableError, Result};
 pub use self::facet_reader::FacetReader;
 pub mod plugin;
 pub use self::plugin::{FastFieldsPlugin, FastFieldsPluginWriter};
+pub(crate) use self::readers::plain_codec_not_supported;
 pub use self::readers::FastFieldReaders;
 pub use self::writer::FastFieldsWriter;
 use crate::schema::Type;

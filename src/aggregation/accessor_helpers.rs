@@ -4,11 +4,12 @@ use std::io;
 
 use columnar::{
     Column, ColumnType, DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn, DynamicColumn,
-    DynamicColumnHandle, StrColumn,
+    DynamicColumnHandle, StrColumnCodec,
 };
 
 use crate::aggregation::value_source::ValueSource;
 use crate::aggregation::{f64_to_fastfield_u64, Key, ValueSourceRegistry};
+use crate::fastfield::plain_codec_not_supported;
 use crate::index::SegmentReader;
 
 /// Get the missing value as internal u64 representation
@@ -188,7 +189,7 @@ fn open_physical_column_value_sources(
                 continue;
             }
         }
-        if let Some(column) = open_physical_column_value_source(handle)? {
+        if let Some(column) = open_physical_column_value_source(field_name, handle)? {
             sources.push(column);
             if first_only {
                 break;
@@ -201,21 +202,136 @@ fn open_physical_column_value_sources(
 /// Opens a column as a value source.
 ///
 /// Returns `None` if the column cannot be read as `u64`.
+///
+/// Returns an `InvalidArgument` error for a plain-encoded `Str` or `Bytes` column: aggregations
+/// read text as term ords, which plain columns do not have.
 fn open_physical_column_value_source(
+    field_name: &str,
     column_handle: DynamicColumnHandle,
 ) -> crate::Result<Option<Box<dyn ValueSource>>> {
+    match column_handle.str_codec() {
+        // Not a `Str` or `Bytes` column, or a dictionary-encoded one: it has term ords.
+        None | Some(StrColumnCodec::Dictionary) => {}
+        Some(StrColumnCodec::Plain) => return Err(plain_codec_not_supported(field_name)),
+    }
     let column_type = column_handle.column_type();
     if column_type == ColumnType::Str {
-        let DynamicColumn::Str(StrColumn::DictionaryEncoded(str_column)) = column_handle.open()?
-        else {
+        let DynamicColumn::Str(str_column) = column_handle.open()? else {
             return Err(crate::TantivyError::InternalError(
                 "the text column could not be opened as a text column".to_string(),
             ));
         };
-        return Ok(Some(Box::new(str_column)));
+        // Checked above: the column is dictionary-encoded.
+        let Some(dictionary_encoded_str_column) = str_column.into_dictionary_encoded() else {
+            return Err(plain_codec_not_supported(field_name));
+        };
+        return Ok(Some(Box::new(dictionary_encoded_str_column)));
     }
     let Some(column) = column_handle.open_u64_lenient()? else {
         return Ok(None);
     };
     Ok(Some(Box::new((column, column_type))))
+}
+
+#[cfg(all(test, feature = "plain_codec"))]
+mod tests {
+    use columnar::StrColumnCodec;
+    use serde_json::json;
+
+    use crate::aggregation::agg_req::Aggregations;
+    use crate::aggregation::AggregationCollector;
+    use crate::query::AllQuery;
+    use crate::schema::{BytesOptions, Schema, TextOptions};
+    use crate::{Index, IndexWriter, TantivyError};
+
+    fn create_index() -> Index {
+        let mut schema_builder = Schema::builder();
+        let plain_text = schema_builder.add_text_field(
+            "plain_text",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dictionary_text = schema_builder.add_text_field(
+            "dictionary_text",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Dictionary),
+        );
+        let plain_bytes = schema_builder.add_bytes_field(
+            "plain_bytes",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        for value in ["a", "b", "a"] {
+            index_writer
+                .add_document(doc!(
+                    plain_text => value,
+                    dictionary_text => value,
+                    plain_bytes => value.as_bytes().to_vec(),
+                ))
+                .unwrap();
+        }
+        index_writer.commit().unwrap();
+        index
+    }
+
+    fn run_agg(index: &Index, aggs: serde_json::Value) -> crate::Result<serde_json::Value> {
+        let aggs: Aggregations = serde_json::from_value(aggs).unwrap();
+        let collector = AggregationCollector::from_aggs(aggs, Default::default());
+        let searcher = index.reader().unwrap().searcher();
+        let agg_res = searcher.search(&AllQuery, &collector)?;
+        Ok(serde_json::to_value(agg_res).unwrap())
+    }
+
+    #[test]
+    fn test_aggregations_reject_plain_codec_with_invalid_argument() {
+        let index = create_index();
+        let requests = [
+            (
+                "plain_text",
+                json!({"agg": {"terms": {"field": "plain_text"}}}),
+            ),
+            (
+                "plain_text",
+                json!({"agg": {"cardinality": {"field": "plain_text"}}}),
+            ),
+            (
+                "plain_text",
+                json!({"agg": {"value_count": {"field": "plain_text"}}}),
+            ),
+            (
+                "plain_bytes",
+                json!({"agg": {"terms": {"field": "plain_bytes"}}}),
+            ),
+        ];
+        for (field_name, aggs) in requests {
+            let error = run_agg(&index, aggs.clone()).unwrap_err();
+            let TantivyError::InvalidArgument(message) = &error else {
+                panic!("expected an invalid argument error for {aggs}, got {error:?}");
+            };
+            assert_eq!(
+                message,
+                &format!(
+                    "the fast field `{field_name}` uses the plain codec, which is not supported \
+                     by this operation"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn test_aggregations_on_dictionary_encoded_text_next_to_plain_fields() {
+        let index = create_index();
+        let res = run_agg(
+            &index,
+            json!({
+                "terms": {"terms": {"field": "dictionary_text"}},
+                "cardinality": {"cardinality": {"field": "dictionary_text"}},
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            res["terms"]["buckets"],
+            json!([{"key": "a", "doc_count": 2}, {"key": "b", "doc_count": 1}])
+        );
+        assert_eq!(res["cardinality"]["value"], 2.0);
+    }
 }

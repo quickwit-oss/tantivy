@@ -39,6 +39,9 @@ impl DictionaryEncodedBytesColumn {
 
     /// Fills the given `output` buffer with the term associated to the ordinal `ord`.
     ///
+    /// If the term is found, `output` holds exactly the term: its previous content is discarded.
+    /// Otherwise, the content of `output` is unspecified.
+    ///
     /// Returns `false` if the term does not exist (e.g. `term_ord` is greater or equal to the
     /// overll number of terms).
     pub fn ord_to_bytes(&self, ord: u64, output: &mut Vec<u8>) -> io::Result<bool> {
@@ -103,6 +106,7 @@ impl DictionaryEncodedStrColumn {
 
     /// Fills the buffer with the term associated with `term_ord`.
     ///
+    /// If the term is found, `output` holds exactly the term: its previous content is discarded.
     /// Returns `Ok(false)` if the term ordinal is out of bounds.
     /// If the term is not found or on error, `output` is left empty.
     pub fn ord_to_str(&self, term_ord: u64, output: &mut String) -> io::Result<bool> {

@@ -15,6 +15,15 @@ use crate::schema::{Field, FieldEntry, FieldType, Schema};
 use crate::space_usage::{FieldUsage, PerFieldSpaceUsage};
 use crate::TantivyError;
 
+/// Returns the error for an operation that does not support plain-encoded `str` and `bytes` fast
+/// fields, for instance because it needs term ordinals.
+pub(crate) fn plain_codec_not_supported(field_name: &str) -> TantivyError {
+    TantivyError::InvalidArgument(format!(
+        "the fast field `{field_name}` uses the plain codec, which is not supported by this \
+         operation"
+    ))
+}
+
 /// Provides access to all of the BitpackedFastFieldReader.
 ///
 /// Internally, `FastFieldReaders` have preloaded fast field readers,
@@ -194,7 +203,10 @@ impl FastFieldReaders {
 
     /// Returns the handle of a dictionary-encoded `str` or `bytes` column.
     ///
-    /// Returns an error if the column uses the plain codec: it has no dictionary.
+    /// Returns an error if the column does not use the dictionary codec, for instance if it uses
+    /// the plain codec: it has no dictionary.
+    ///
+    /// Precondition: `column_type` is `Str` or `Bytes`.
     fn dictionary_column_handle(
         &self,
         field_name: &str,
@@ -204,11 +216,8 @@ impl FastFieldReaders {
         else {
             return Ok(None);
         };
-        if dynamic_column_handle.str_codec() == Some(StrColumnCodec::Plain) {
-            return Err(TantivyError::InvalidArgument(format!(
-                "the fast field `{field_name}` uses the plain codec, which is not supported by \
-                 this operation"
-            )));
+        if dynamic_column_handle.str_codec() != Some(StrColumnCodec::Dictionary) {
+            return Err(plain_codec_not_supported(field_name));
         }
         Ok(Some(dynamic_column_handle))
     }
@@ -310,27 +319,6 @@ impl FastFieldReaders {
     )]
     pub fn bytes(&self, field_name: &str) -> crate::Result<Option<DictionaryEncodedBytesColumn>> {
         self.dictionary_encoded_bytes(field_name)
-    }
-
-    /// Returns a plain-encoded `bytes` column.
-    ///
-    /// Returns `None` if the field has no bytes column, or if its bytes column uses the
-    /// dictionary codec.
-    #[cfg(feature = "plain_codec")]
-    pub fn plain_bytes(
-        &self,
-        field_name: &str,
-    ) -> crate::Result<Option<columnar::PlainBytesColumn>> {
-        let Some(dynamic_column_handle) =
-            self.dynamic_column_handle(field_name, ColumnType::Bytes)?
-        else {
-            return Ok(None);
-        };
-        if dynamic_column_handle.str_codec() != Some(StrColumnCodec::Plain) {
-            return Ok(None);
-        }
-        let dynamic_column = dynamic_column_handle.open()?;
-        Ok(dynamic_column.into())
     }
 
     /// Returns a `dynamic_column_handle`.
@@ -652,14 +640,12 @@ mod tests {
             "bytes",
             BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
         );
-        let dictionary_bytes_field = schema_builder.add_bytes_field("dictionary_bytes", FAST);
         let index = Index::create_in_ram(schema_builder.build());
         let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
         index_writer
             .add_document(crate::doc!(
                 text_field => "hello",
                 bytes_field => b"world".to_vec(),
-                dictionary_bytes_field => b"world".to_vec(),
             ))
             .unwrap();
         index_writer.commit().unwrap();
@@ -673,13 +659,6 @@ mod tests {
             bytes_error.to_string().contains("plain codec"),
             "{bytes_error}"
         );
-
-        assert!(fast_fields.plain_bytes("bytes").unwrap().is_some());
-        assert!(fast_fields
-            .plain_bytes("dictionary_bytes")
-            .unwrap()
-            .is_none());
-        assert!(fast_fields.plain_bytes("missing").unwrap().is_none());
     }
 
     #[cfg(feature = "plain_codec")]

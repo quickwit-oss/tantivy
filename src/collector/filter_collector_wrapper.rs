@@ -327,7 +327,6 @@ enum BytesFilterColumn {
     #[cfg(feature = "plain_codec")]
     Plain {
         plain_value_reader: columnar::PlainValueReader,
-        value_buffer: Vec<u8>,
     },
 }
 
@@ -337,16 +336,21 @@ fn open_bytes_filter_column(
     field: &str,
     predicate: &impl Fn(&[u8]) -> bool,
 ) -> crate::Result<Option<BytesFilterColumn>> {
-    let fast_field_readers = segment_reader.fast_fields();
-    #[cfg(feature = "plain_codec")]
-    if let Some(plain_bytes_column) = fast_field_readers.plain_bytes(field)? {
-        return Ok(Some(BytesFilterColumn::Plain {
-            plain_value_reader: plain_bytes_column.reader(),
-            value_buffer: Vec::new(),
-        }));
-    }
-    let Some(bytes_column) = fast_field_readers.dictionary_encoded_bytes(field)? else {
+    let Some(bytes_column) = segment_reader.fast_fields().bytes_column(field)? else {
         return Ok(None);
+    };
+    #[cfg(feature = "plain_codec")]
+    let bytes_column = match bytes_column {
+        columnar::BytesColumn::DictionaryEncoded(bytes_column) => bytes_column,
+        columnar::BytesColumn::Plain(plain_bytes_column) => {
+            return Ok(Some(BytesFilterColumn::Plain {
+                plain_value_reader: plain_bytes_column.reader(),
+            }));
+        }
+    };
+    #[cfg(not(feature = "plain_codec"))]
+    let Some(bytes_column) = bytes_column.into_dictionary_encoded() else {
+        return Err(crate::fastfield::plain_codec_not_supported(field));
     };
     let matching_term_ords = matching_term_ords(&bytes_column, predicate)?;
     Ok(Some(BytesFilterColumn::Dictionary {
@@ -410,20 +414,17 @@ where
                 }
             }
             #[cfg(feature = "plain_codec")]
-            BytesFilterColumn::Plain {
-                plain_value_reader,
-                value_buffer,
-            } => {
+            BytesFilterColumn::Plain { plain_value_reader } => {
                 let value_range = plain_value_reader
                     .column()
                     .column_index()
                     .value_row_ids(doc_id);
                 for value_idx in value_range {
-                    value_buffer.clear();
-                    let found = plain_value_reader
-                        .append_value(value_idx, value_buffer)
-                        .is_ok();
-                    if found && (self.predicate)(value_buffer) {
+                    // A value that fails to be read does not match.
+                    let Ok(value) = plain_value_reader.read_value(value_idx) else {
+                        continue;
+                    };
+                    if (self.predicate)(value) {
                         return true;
                     }
                 }

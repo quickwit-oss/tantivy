@@ -1027,4 +1027,64 @@ mod tests {
 
         Ok(())
     }
+    /// Runs numeric metrics on a text field using `codec`, and on a numeric field.
+    ///
+    /// Numeric metrics skip text columns: on the text field, they see no value.
+    fn numeric_metrics_on_text_field(codec: columnar::StrColumnCodec) -> Value {
+        use crate::schema::TextOptions;
+
+        let mut schema_builder = Schema::builder();
+        let text_field =
+            schema_builder.add_text_field("text", TextOptions::default().set_fast_codec(codec));
+        let score_field = schema_builder.add_u64_field("score", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        for (text, score) in [("1", 1u64), ("2", 2u64), ("abc", 3u64)] {
+            index_writer
+                .add_document(doc!(text_field => text, score_field => score))
+                .unwrap();
+        }
+        index_writer
+            .add_document(doc!(score_field => 6u64))
+            .unwrap();
+        index_writer.commit().unwrap();
+
+        let agg_req: Aggregations = serde_json::from_value(json!({
+            "text_avg": { "avg": { "field": "text" } },
+            "text_sum": { "sum": { "field": "text" } },
+            "text_min": { "min": { "field": "text" } },
+            "text_max": { "max": { "field": "text" } },
+            "text_stats": { "stats": { "field": "text" } },
+            "score_avg": { "avg": { "field": "score" } },
+        }))
+        .unwrap();
+        let collector = AggregationCollector::from_aggs(agg_req, Default::default());
+        let searcher = index.reader().unwrap().searcher();
+        let agg_res: AggregationResults = searcher.search(&AllQuery, &collector).unwrap();
+        serde_json::to_value(agg_res).unwrap()
+    }
+
+    fn expected_numeric_metrics_on_text_field() -> Value {
+        json!({
+            "text_avg": { "value": null },
+            "text_sum": { "value": 0.0 },
+            "text_min": { "value": null },
+            "text_max": { "value": null },
+            "text_stats": { "count": 0, "sum": 0.0, "min": null, "max": null, "avg": null },
+            "score_avg": { "value": 3.0 },
+        })
+    }
+
+    #[test]
+    fn test_numeric_metrics_on_dictionary_encoded_text_field() {
+        let res = numeric_metrics_on_text_field(columnar::StrColumnCodec::Dictionary);
+        assert_eq!(res, expected_numeric_metrics_on_text_field());
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_numeric_metrics_on_plain_text_field() {
+        let res = numeric_metrics_on_text_field(columnar::StrColumnCodec::Plain);
+        assert_eq!(res, expected_numeric_metrics_on_text_field());
+    }
 }

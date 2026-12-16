@@ -522,4 +522,78 @@ mod tests {
         assert!(one_scorer.is::<TermScorer>());
         assert!(empty_scorer.is::<EmptyScorer>());
     }
+    /// A term query on a fast-only field falls back to a fast-field range query. On a
+    /// plain-encoded field, it returns an error, for text and bytes. The same query works on a
+    /// dictionary-encoded field.
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_term_query_fast_only_plain_codec_returns_error() {
+        use columnar::StrColumnCodec;
+
+        use crate::collector::Count;
+        use crate::schema::{BytesOptions, TextOptions};
+        use crate::TantivyError;
+
+        let mut schema_builder = Schema::builder();
+        let plain_text = schema_builder.add_text_field(
+            "plain_text",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let plain_bytes = schema_builder.add_bytes_field(
+            "plain_bytes",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dictionary_text = schema_builder.add_text_field(
+            "dictionary_text",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Dictionary),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        for value in ["hello", "world", "hello"] {
+            index_writer
+                .add_document(doc!(
+                    plain_text => value,
+                    plain_bytes => value.as_bytes().to_vec(),
+                    dictionary_text => value,
+                ))
+                .unwrap();
+        }
+        index_writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+
+        let plain_queries = [
+            (
+                "plain_text",
+                TermQuery::new(
+                    Term::from_field_text(plain_text, "hello"),
+                    IndexRecordOption::Basic,
+                ),
+            ),
+            (
+                "plain_bytes",
+                TermQuery::new(
+                    Term::from_field_bytes(plain_bytes, b"hello"),
+                    IndexRecordOption::Basic,
+                ),
+            ),
+        ];
+        for (field_name, query) in plain_queries {
+            let error = searcher.search(&query, &Count).unwrap_err();
+            let TantivyError::InvalidArgument(message) = &error else {
+                panic!("expected an invalid argument error for {field_name}, got {error:?}");
+            };
+            assert_eq!(
+                message,
+                &format!(
+                    "the fast field `{field_name}` uses the plain codec, which is not supported \
+                     by this operation"
+                )
+            );
+        }
+        let dictionary_query = TermQuery::new(
+            Term::from_field_text(dictionary_text, "hello"),
+            IndexRecordOption::Basic,
+        );
+        assert_eq!(searcher.search(&dictionary_query, &Count).unwrap(), 2);
+    }
 }
