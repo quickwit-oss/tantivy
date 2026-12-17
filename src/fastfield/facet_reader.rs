@@ -1,4 +1,4 @@
-use columnar::StrColumn;
+use columnar::DictionaryEncodedStrColumn;
 
 use crate::schema::Facet;
 use crate::termdict::TermOrdinal;
@@ -18,7 +18,7 @@ use crate::DocId;
 /// list of facets. This ordinal is segment local and
 /// only makes sense for a given segment.
 pub struct FacetReader {
-    facet_column: StrColumn,
+    facet_column: DictionaryEncodedStrColumn,
 }
 
 impl FacetReader {
@@ -28,7 +28,7 @@ impl FacetReader {
     /// - a `MultiValuedFastFieldReader` that makes it possible to access the list of facet ords for
     ///   a given document.
     /// - a `TermDictionary` that helps associating a facet to an ordinal and vice versa.
-    pub fn new(facet_column: StrColumn) -> FacetReader {
+    pub fn new(facet_column: DictionaryEncodedStrColumn) -> FacetReader {
         FacetReader { facet_column }
     }
 

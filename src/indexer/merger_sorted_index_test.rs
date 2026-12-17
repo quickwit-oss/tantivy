@@ -472,7 +472,11 @@ mod tests {
         let searcher = reader.searcher();
         assert_eq!(searcher.segment_readers().len(), 1);
         let segment_reader = searcher.segment_readers().last().unwrap();
-        let str_col = segment_reader.fast_fields().str("str").unwrap().unwrap();
+        let str_col = segment_reader
+            .fast_fields()
+            .dictionary_encoded_str("str")
+            .unwrap()
+            .unwrap();
         let mut values = Vec::new();
         for doc in 0..segment_reader.max_doc() {
             if let Some(ord) = str_col.ords().first(doc) {
@@ -493,7 +497,7 @@ mod tests {
         let segment_reader = searcher.segment_readers().last().unwrap();
         let bytes_col = segment_reader
             .fast_fields()
-            .bytes("bytes")
+            .dictionary_encoded_bytes("bytes")
             .unwrap()
             .unwrap();
         let mut values = Vec::new();

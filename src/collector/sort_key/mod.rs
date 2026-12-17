@@ -429,7 +429,7 @@ pub(crate) mod tests {
                 .order_by_string_fast_field("city", order))?;
             let all_results = searcher.search(&AllQuery, &DocSetCollector)?.into_iter().map(|doc_address| {
                 // Get the term for this address.
-                let column = searcher.segment_readers()[doc_address.segment_ord as usize].fast_fields().str("city").unwrap().unwrap();
+                let column = searcher.segment_readers()[doc_address.segment_ord as usize].fast_fields().dictionary_encoded_str("city").unwrap().unwrap();
                 let value = column.term_ords(doc_address.doc_id).next().map(|term_ord| {
                     let mut city = Vec::new();
                     column.dictionary().ord_to_term(term_ord, &mut city).unwrap();

@@ -5,7 +5,9 @@ use common::file_slice::FileSlice;
 use common::{ByteCount, DateTime, OwnedBytes};
 use serde::{Deserialize, Serialize};
 
-use crate::column::{BytesColumn, Column, StrColumn};
+use crate::column::{
+    BytesColumn, Column, DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn, StrColumn,
+};
 #[cfg(feature = "plain_codec")]
 use crate::column::{PlainBytesColumn, PlainStrColumn};
 use crate::column_values::{StrictlyMonotonicFn, monotonic_map_column};
@@ -20,14 +22,10 @@ pub enum DynamicColumn {
     F64(Column<f64>),
     IpAddr(Column<Ipv6Addr>),
     DateTime(Column<DateTime>),
+    /// A `Bytes` column, in either codec.
     Bytes(BytesColumn),
+    /// A `Str` column, in either codec.
     Str(StrColumn),
-    /// A `Bytes` column using the plain codec.
-    #[cfg(feature = "plain_codec")]
-    PlainBytes(PlainBytesColumn),
-    /// A `Str` column using the plain codec.
-    #[cfg(feature = "plain_codec")]
-    PlainStr(PlainStrColumn),
 }
 
 impl fmt::Debug for DynamicColumn {
@@ -42,10 +40,6 @@ impl fmt::Debug for DynamicColumn {
             DynamicColumn::DateTime(col) => write!(f, "{col:?}")?,
             DynamicColumn::Bytes(col) => write!(f, "{col:?}")?,
             DynamicColumn::Str(col) => write!(f, "{col:?}")?,
-            #[cfg(feature = "plain_codec")]
-            DynamicColumn::PlainBytes(col) => write!(f, "{col:?}")?,
-            #[cfg(feature = "plain_codec")]
-            DynamicColumn::PlainStr(col) => write!(f, "{col:?}")?,
         }
         write!(f, "]")
     }
@@ -60,12 +54,8 @@ impl DynamicColumn {
             DynamicColumn::F64(c) => &c.index,
             DynamicColumn::IpAddr(c) => &c.index,
             DynamicColumn::DateTime(c) => &c.index,
-            DynamicColumn::Bytes(c) => &c.ords().index,
-            DynamicColumn::Str(c) => &c.ords().index,
-            #[cfg(feature = "plain_codec")]
-            DynamicColumn::PlainBytes(c) => c.column_index(),
-            #[cfg(feature = "plain_codec")]
-            DynamicColumn::PlainStr(c) => c.column_index(),
+            DynamicColumn::Bytes(c) => c.column_index(),
+            DynamicColumn::Str(c) => c.column_index(),
         }
     }
 
@@ -80,10 +70,6 @@ impl DynamicColumn {
             DynamicColumn::DateTime(c) => c.index,
             DynamicColumn::Bytes(c) => c.into_column_index(),
             DynamicColumn::Str(c) => c.into_column_index(),
-            #[cfg(feature = "plain_codec")]
-            DynamicColumn::PlainBytes(c) => c.into_column_index(),
-            #[cfg(feature = "plain_codec")]
-            DynamicColumn::PlainStr(c) => PlainBytesColumn::from(c).into_column_index(),
         }
     }
 
@@ -99,12 +85,8 @@ impl DynamicColumn {
             DynamicColumn::F64(c) => c.values.num_vals(),
             DynamicColumn::IpAddr(c) => c.values.num_vals(),
             DynamicColumn::DateTime(c) => c.values.num_vals(),
-            DynamicColumn::Bytes(c) => c.ords().values.num_vals(),
-            DynamicColumn::Str(c) => c.ords().values.num_vals(),
-            #[cfg(feature = "plain_codec")]
-            DynamicColumn::PlainBytes(c) => c.num_values(),
-            #[cfg(feature = "plain_codec")]
-            DynamicColumn::PlainStr(c) => c.num_values(),
+            DynamicColumn::Bytes(c) => c.num_values(),
+            DynamicColumn::Str(c) => c.num_values(),
         }
     }
 
@@ -118,21 +100,14 @@ impl DynamicColumn {
             DynamicColumn::DateTime(_) => ColumnType::DateTime,
             DynamicColumn::Bytes(_) => ColumnType::Bytes,
             DynamicColumn::Str(_) => ColumnType::Str,
-            #[cfg(feature = "plain_codec")]
-            DynamicColumn::PlainBytes(_) => ColumnType::Bytes,
-            #[cfg(feature = "plain_codec")]
-            DynamicColumn::PlainStr(_) => ColumnType::Str,
         }
     }
 
     /// Returns the codec of `Str` and `Bytes` columns, and `None` for other column types.
     pub fn str_codec(&self) -> Option<StrColumnCodec> {
         match self {
-            DynamicColumn::Bytes(_) | DynamicColumn::Str(_) => Some(StrColumnCodec::Dictionary),
-            #[cfg(feature = "plain_codec")]
-            DynamicColumn::PlainBytes(_) | DynamicColumn::PlainStr(_) => {
-                Some(StrColumnCodec::Plain)
-            }
+            DynamicColumn::Bytes(column) => Some(column.codec()),
+            DynamicColumn::Str(column) => Some(column.codec()),
             DynamicColumn::Bool(_)
             | DynamicColumn::I64(_)
             | DynamicColumn::U64(_)
@@ -286,10 +261,48 @@ static_dynamic_conversions!(Column<DateTime>, DateTime);
 static_dynamic_conversions!(StrColumn, Str);
 static_dynamic_conversions!(BytesColumn, Bytes);
 static_dynamic_conversions!(Column<Ipv6Addr>, IpAddr);
+
+/// Conversions between `DynamicColumn` and the column type of one codec of `Str` or `Bytes`.
+///
+/// The conversion to `Option<$typ>` returns `None` for a column with the same column type and
+/// the other codec.
+macro_rules! codec_dynamic_conversions {
+    ($typ:ty, $enum_name:ident, $codec_enum:ident, $codec_variant:ident) => {
+        impl From<DynamicColumn> for Option<$typ> {
+            fn from(dynamic_column: DynamicColumn) -> Option<$typ> {
+                if let DynamicColumn::$enum_name($codec_enum::$codec_variant(col)) = dynamic_column
+                {
+                    Some(col)
+                } else {
+                    None
+                }
+            }
+        }
+
+        impl From<$typ> for DynamicColumn {
+            fn from(typed_column: $typ) -> Self {
+                DynamicColumn::$enum_name($codec_enum::$codec_variant(typed_column))
+            }
+        }
+    };
+}
+
+codec_dynamic_conversions!(
+    DictionaryEncodedStrColumn,
+    Str,
+    StrColumn,
+    DictionaryEncoded
+);
+codec_dynamic_conversions!(
+    DictionaryEncodedBytesColumn,
+    Bytes,
+    BytesColumn,
+    DictionaryEncoded
+);
 #[cfg(feature = "plain_codec")]
-static_dynamic_conversions!(PlainStrColumn, PlainStr);
+codec_dynamic_conversions!(PlainStrColumn, Str, StrColumn, Plain);
 #[cfg(feature = "plain_codec")]
-static_dynamic_conversions!(PlainBytesColumn, PlainBytes);
+codec_dynamic_conversions!(PlainBytesColumn, Bytes, BytesColumn, Plain);
 
 #[derive(Clone, Debug)]
 pub struct DynamicColumnHandle {
@@ -314,12 +327,14 @@ impl DynamicColumnHandle {
             ColumnTypeAndCodec::Str(StrColumnCodec::Plain) => {
                 let plain_column =
                     PlainBytesColumn::open(self.file_slice.clone(), self.format_version)?;
-                return Ok(DynamicColumn::PlainStr(PlainStrColumn::wrap(plain_column)));
+                return Ok(DynamicColumn::Str(StrColumn::Plain(PlainStrColumn::wrap(
+                    plain_column,
+                ))));
             }
             ColumnTypeAndCodec::Bytes(StrColumnCodec::Plain) => {
                 let plain_column =
                     PlainBytesColumn::open(self.file_slice.clone(), self.format_version)?;
-                return Ok(DynamicColumn::PlainBytes(plain_column));
+                return Ok(DynamicColumn::Bytes(BytesColumn::Plain(plain_column)));
             }
             _ => {}
         }
@@ -362,10 +377,11 @@ impl DynamicColumnHandle {
         let column_bytes = self.file_slice.read_bytes()?;
         match self.column_type() {
             ColumnType::Str | ColumnType::Bytes => {
-                let column: BytesColumn = crate::column::open_dictionary_encoded_column_bytes(
-                    column_bytes,
-                    self.format_version,
-                )?;
+                let column: DictionaryEncodedBytesColumn =
+                    crate::column::open_dictionary_encoded_column_bytes(
+                        column_bytes,
+                        self.format_version,
+                    )?;
                 Ok(Some(column.term_ord_column))
             }
             ColumnType::IpAddr => {
@@ -435,14 +451,18 @@ impl DynamicColumnHandle {
     ///
     /// For dictionary encoded columns (strings and bytes), this splits the total footprint into
     /// the dictionary and the remaining column data (including index and values).
-    /// For all other column types, the dictionary size is `None` and the column size
-    /// equals the total bytes.
+    /// For plain-encoded string and bytes columns, and for all other column types, the dictionary
+    /// size is `None` and the column size equals the total bytes.
     pub fn space_usage(&self) -> io::Result<ColumnSpaceUsage> {
         let total_num_bytes = self.num_bytes();
         let dynamic_column = self.open()?;
         let dictionary_num_bytes = match &dynamic_column {
-            DynamicColumn::Bytes(bytes_column) => bytes_column.dictionary().num_bytes(),
-            DynamicColumn::Str(str_column) => str_column.dictionary().num_bytes(),
+            DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(bytes_column)) => {
+                bytes_column.dictionary().num_bytes()
+            }
+            DynamicColumn::Str(StrColumn::DictionaryEncoded(str_column)) => {
+                str_column.dictionary().num_bytes()
+            }
             _ => {
                 return Ok(ColumnSpaceUsage::new(self.num_bytes(), None));
             }
@@ -505,6 +525,62 @@ impl ColumnSpaceUsage {
         ColumnSpaceUsage {
             column_num_bytes: self.column_num_bytes + other.column_num_bytes,
             dictionary_num_bytes,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ColumnarReader, ColumnarWriter};
+
+    /// Writes a `Str` and a `Bytes` column with `codec`, and returns their handles.
+    fn str_and_bytes_handles(codec: StrColumnCodec) -> (DynamicColumnHandle, DynamicColumnHandle) {
+        let mut columnar_writer = ColumnarWriter::default();
+        if codec == StrColumnCodec::Plain {
+            columnar_writer.set_str_column_codec("text", ColumnType::Str, codec);
+            columnar_writer.set_str_column_codec("bytes", ColumnType::Bytes, codec);
+        }
+        for doc in 0..100u32 {
+            let value = format!("value{}", doc % 10);
+            columnar_writer.record_str(doc, "text", &value);
+            columnar_writer.record_bytes(doc, "bytes", value.as_bytes());
+        }
+        let mut buffer: Vec<u8> = Vec::new();
+        columnar_writer.serialize(100, None, &mut buffer).unwrap();
+        let columnar = ColumnarReader::open(buffer).unwrap();
+        let mut text_handles = columnar.read_columns("text").unwrap();
+        let mut bytes_handles = columnar.read_columns("bytes").unwrap();
+        assert_eq!(text_handles.len(), 1);
+        assert_eq!(bytes_handles.len(), 1);
+        (text_handles.pop().unwrap(), bytes_handles.pop().unwrap())
+    }
+
+    #[test]
+    fn test_space_usage_dictionary_encoded() {
+        let (text_handle, bytes_handle) = str_and_bytes_handles(StrColumnCodec::Dictionary);
+        for handle in [text_handle, bytes_handle] {
+            let space_usage = handle.space_usage().unwrap();
+            let dictionary_num_bytes = space_usage.dictionary_num_bytes().unwrap();
+            assert!(dictionary_num_bytes.get_bytes() > 0);
+            assert!(space_usage.column_num_bytes().get_bytes() > 0);
+            assert_eq!(space_usage.total_num_bytes(), handle.num_bytes());
+        }
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_space_usage_plain() {
+        let (text_handle, bytes_handle) = str_and_bytes_handles(StrColumnCodec::Plain);
+        for handle in [text_handle, bytes_handle] {
+            assert_eq!(handle.str_codec(), Some(StrColumnCodec::Plain));
+            let space_usage = handle.space_usage().unwrap();
+            // A plain column has no dictionary: all of its bytes are column bytes, including the
+            // blocks that are only read lazily.
+            assert_eq!(space_usage.dictionary_num_bytes(), None);
+            assert_eq!(space_usage.column_num_bytes(), handle.num_bytes());
+            assert_eq!(space_usage.total_num_bytes(), handle.num_bytes());
+            assert!(handle.num_bytes().get_bytes() > 0);
         }
     }
 }

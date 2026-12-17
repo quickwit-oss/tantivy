@@ -19,7 +19,7 @@ use crate::index::{SegmentComponent, SegmentReader};
 use crate::indexer::doc_id_mapping::{DocIdMapping, MappingType, SegmentDocIdMapping};
 use crate::plugin::{PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin};
 use crate::schema::document::Document;
-use crate::schema::{value_type_to_column_type, FieldType, Schema};
+use crate::schema::{value_type_to_column_type, Schema};
 use crate::space_usage::{ComponentSpaceUsage, FAST_FIELDS};
 use crate::Segment;
 
@@ -186,12 +186,10 @@ fn extract_fast_field_required_columns(schema: &Schema) -> Vec<(String, ColumnTy
         .filter_map(|field_entry| {
             let column_name = field_entry.name().to_string();
             let column_type = value_type_to_column_type(field_entry.field_type().value_type())?;
-            let codec_opt = match field_entry.field_type() {
-                FieldType::Str(text_options) => text_options.get_fast_field_codec(),
-                FieldType::Bytes(bytes_options) => bytes_options.get_fast_field_codec(),
-                _ => None,
-            };
-            let codec = codec_opt.unwrap_or(StrColumnCodec::Dictionary);
+            let codec = field_entry
+                .field_type()
+                .get_fast_field_codec()
+                .unwrap_or(StrColumnCodec::Dictionary);
             // Only text and bytes fields have a codec, and their column type is `Str` or `Bytes`.
             let column_type_and_codec = ColumnTypeAndCodec::new(column_type, codec)
                 .expect("only str and bytes columns have a non-dictionary codec");
