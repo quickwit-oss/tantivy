@@ -23,8 +23,8 @@ use std::ops::{Deref, Range};
 use std::sync::Arc;
 use std::{fmt, io};
 
-use common::OwnedBytes;
 use common::file_slice::FileSlice;
+use common::{DropGuard, OwnedBytes};
 pub(crate) use serializer::PlainColumnSerializer;
 
 #[doc(hidden)]
@@ -289,6 +289,7 @@ impl PlainValueReader {
     /// Read bytes of the value for value_idx and append them to `output`.
     ///
     /// Output is NOT cleared beforehand.
+    /// The bytes present in output beforehand are guaranteed to be unmodified.
     pub fn append_value(&mut self, value_idx: RowId, output: &mut Vec<u8>) -> io::Result<()> {
         assert!(
             value_idx < self.column.num_values(),
@@ -340,30 +341,20 @@ impl PlainValueReader {
     /// Appends the value `value_idx` to `output`.
     /// This function does NOT clear output for you.
     ///
-    /// Returns an `InvalidData` error if the value is not valid UTF-8. `output` is then left
-    /// unchanged.
+    /// Returns an `InvalidData` error if the value is not valid UTF-8.
+    /// On any error, `output` is left unchanged.
     pub fn append_str_value(&mut self, value_idx: RowId, output: &mut String) -> io::Result<()> {
-        struct TruncateOnDrop<'a> {
-            vec: &'a mut Vec<u8>,
-            orig_len: usize,
-        }
-        impl Drop for TruncateOnDrop<'_> {
-            fn drop(&mut self) {
-                self.vec.truncate(self.orig_len);
-            }
-        }
-
         let orig_len = output.len();
-        // SAFETY: `guard` truncates back to `orig_len` on any error or panic, and we only
-        // disarm it after verifying `&guard.vec[orig_len..]` is valid UTF-8.
-        let guard = TruncateOnDrop {
-            vec: unsafe { output.as_mut_vec() },
-            orig_len,
-        };
-        self.append_value(value_idx, guard.vec)?;
-        std::str::from_utf8(&guard.vec[orig_len..])
+        // SAFETY: on any error or panic, `guard` truncates back to `orig_len`, where `output`
+        // was valid UTF-8. We only dismiss it after checking that the appended bytes are valid
+        // UTF-8.
+        let mut guard = DropGuard::new(unsafe { output.as_mut_vec() }, |bytes: &mut Vec<u8>| {
+            bytes.truncate(orig_len)
+        });
+        self.append_value(value_idx, &mut guard)?;
+        std::str::from_utf8(&guard[orig_len..])
             .map_err(|_| invalid_data("plain str value is not valid utf-8"))?;
-        std::mem::forget(guard);
+        DropGuard::dismiss(guard);
         Ok(())
     }
 
