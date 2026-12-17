@@ -71,7 +71,7 @@ pub(crate) use self::neq::NeqFnCall;
 pub(crate) use self::not::NotFnCall;
 pub(crate) use self::or::OrFnCall;
 pub(crate) use self::pow::PowFnCall;
-pub(crate) use self::regexp_extract::RegexpExtractFnCall;
+pub(crate) use self::regexp_extract::{RegexMatches, RegexpExtractFnCall};
 pub(crate) use self::regexp_like::RegexpLikeFnCall;
 pub(crate) use self::right::RightFnCall;
 pub(crate) use self::round::RoundFnCall;
@@ -771,12 +771,10 @@ pub(crate) trait FnCall: std::fmt::Debug + Into<FnCallEnum> {
     where
         Self: Sized;
 
-    /// Returns the typed child expressions that participate in recursive AST passes.
+    /// Returns the typed child expressions that participate in recursive AST passes
+    /// (e.g. variable-slot assignment and `REGEXP_EXTRACT` match deduplication).
     ///
-    /// This is only used, to assign and deduplicate variable input slots. Compile-time
-    /// configuration stored directly on a call does not need to be returned.
-    ///
-    /// Today this is only used as a cheap visitor to allocate variable ids.
+    /// Compile-time configuration stored directly on a call does not need to be returned.
     fn args_mut(&mut self) -> &mut [TypedExpr];
 
     /// Serializes the function name and its normalized typed arguments.
