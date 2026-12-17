@@ -2,6 +2,7 @@ mod cache;
 mod compile_fn_builder;
 mod compiled_fn;
 mod error;
+mod eval_context;
 mod str_to_f64;
 mod string_arena;
 mod typed_expr;
@@ -18,12 +19,13 @@ use cranelift::codegen::ir::{
 };
 use cranelift::frontend::FunctionBuilder;
 pub use error::CompileError;
+pub use eval_context::EvalContext;
 pub(crate) use str_to_f64::{
     declare_native_function as declare_str_to_f64, register_jit_symbol as register_str_to_f64,
 };
 #[cfg(test)]
 pub(crate) use string_arena::STRING_ARENA_CAPACITY;
-pub use string_arena::StringArena;
+pub(crate) use string_arena::StringArena;
 pub use typed_expr::TypedVariable;
 pub(crate) use typed_expr::{TypedExpr, TypedExprAst, TypedLiteral};
 pub(crate) use typed_expr_serialize::{format_fn_call, format_string_literal};
@@ -64,7 +66,7 @@ pub fn compile_to_assembly(
 
 pub(crate) struct LoweringContext<'a> {
     args_ptr: CraneliftValue,
-    string_arena_ptr: CraneliftValue,
+    eval_context_ptr: CraneliftValue,
     string_arena_was_reset: bool,
     pointer_type: Type,
     native_functions: &'a NativeFunctions,
@@ -149,12 +151,12 @@ impl LoweringContext<'_> {
             builder.ins().store(
                 MemFlagsData::trusted(),
                 zero,
-                self.string_arena_ptr,
+                self.eval_context_ptr,
                 StringArena::CURSOR_OFFSET,
             );
             self.string_arena_was_reset = true;
         }
-        self.string_arena_ptr
+        self.eval_context_ptr
     }
 
     pub(crate) fn native_functions(&self) -> &NativeFunctions {
@@ -270,13 +272,13 @@ mod tests {
         let untyped_expr = UntypedExpr::variable("flag");
         let variable_types = HashMap::from([("flag", VarType::Bool)]);
         let compiled_fn = compile(&untyped_expr, &variable_types).unwrap();
-        let mut string_arena = StringArena::new();
-        assert!(string_arena.allocate(1).is_some());
+        let mut eval_context = EvalContext::new();
+        assert!(eval_context.string_arena.allocate(1).is_some());
         let input = [VariableValue::some(true)];
-        let output = unsafe { compiled_fn.call(&input, &mut string_arena) };
+        let output = unsafe { compiled_fn.call(&input, &mut eval_context) };
 
         assert_eq!(unsafe { output.as_bool() }, Some(true));
-        assert_eq!(string_arena.used_bytes(), 1);
+        assert_eq!(eval_context.string_arena.used_bytes(), 1);
     }
 
     #[test]
@@ -289,7 +291,7 @@ mod tests {
         let coerced_fn = compiled_fn.coerce_result_to_f64().unwrap();
         assert_eq!(coerced_fn.result_type(), VarType::F64);
         assert!(coerced_fn.inputs() == compiled_fn.inputs());
-        let mut string_arena = StringArena::new();
+        let mut string_arena = EvalContext::new();
         let output = unsafe { coerced_fn.call(&[VariableValue::some(-3i64)], &mut string_arena) };
         assert_eq!(unsafe { output.as_f64() }, Some(-2.0));
         // A null result stays null.
@@ -324,7 +326,7 @@ mod tests {
     fn eval_str_coerced_to_f64(compiled_fn: &Arc<CompiledFn>, input: Option<&str>) -> Option<f64> {
         let coerced_fn = compiled_fn.coerce_result_to_f64().unwrap();
         assert_eq!(coerced_fn.result_type(), VarType::F64);
-        let mut string_arena = StringArena::new();
+        let mut string_arena = EvalContext::new();
         let input = match input {
             Some(input) => VariableValue::some(input),
             None => VariableValue::none(),
@@ -400,7 +402,7 @@ mod tests {
 
     #[test]
     fn test_coerce_str_literal_result_to_f64() {
-        let mut string_arena = StringArena::new();
+        let mut string_arena = EvalContext::new();
         // Valid finite literal is constant-folded.
         let compiled_fn = compile(&UntypedExpr::literal("42"), &HashMap::new()).unwrap();
         let coerced_fn = compiled_fn.coerce_result_to_f64().unwrap();
@@ -436,7 +438,7 @@ mod tests {
             let untyped = crate::ast::deserialize(expr).unwrap();
             let compiled = compile(&untyped, &var_types).unwrap();
             assert_eq!(compiled.result_type(), VarType::F64, "{expr}");
-            let mut arena = StringArena::new();
+            let mut arena = EvalContext::new();
             let arg = match input {
                 Some(s) => VariableValue::some(s),
                 None => VariableValue::none(),
@@ -477,7 +479,7 @@ mod tests {
             crate::ast::deserialize(r#"(CEIL (REGEXP_EXTRACT msg "v=(\\S+)" 1u64))"#).unwrap();
         let ceil_fn = compile(&ceil_expr, &var_types).unwrap();
         assert_eq!(ceil_fn.result_type(), VarType::I64);
-        let mut arena = StringArena::new();
+        let mut arena = EvalContext::new();
         assert_eq!(
             unsafe {
                 ceil_fn
@@ -823,7 +825,7 @@ mod tests {
     fn test_if_u64_branch_widened_with_str_fn_in_numeric_op() {
         // A `u64` column in an `IF` branch paired with a string function inside a numeric op is
         // widened to `F64`, not dropped.
-        let mut arena = StringArena::new();
+        let mut arena = EvalContext::new();
         let if_u64_types = HashMap::from([
             ("msg", VarType::Str),
             ("flag", VarType::Bool),
@@ -876,7 +878,7 @@ mod tests {
         let variable_types = HashMap::from([("flag", VarType::Bool)]);
         for _ in 0..10_000 {
             let compiled_fn = compile(&untyped_expr, &variable_types).unwrap();
-            let mut string_arena = StringArena::new();
+            let mut string_arena = EvalContext::new();
             let input = [VariableValue::some(true)];
             let output = unsafe { compiled_fn.call(&input, &mut string_arena) };
             assert_eq!(unsafe { output.as_bool() }, Some(true));
@@ -896,12 +898,12 @@ mod tests {
 
         let first = unsafe { first_ctx.call(&[VariableValue::some("FIRST")]) };
         assert_eq!(unsafe { first.as_str() }, Some("first"));
-        assert_eq!(first_ctx.string_arena.used_bytes(), 5);
+        assert_eq!(first_ctx.string_arena().used_bytes(), 5);
 
         let second = unsafe { second_ctx.call(&[VariableValue::some("SECOND")]) };
         assert_eq!(unsafe { second.as_str() }, Some("second"));
-        assert_eq!(second_ctx.string_arena.used_bytes(), 6);
-        assert_eq!(first_ctx.string_arena.used_bytes(), 5);
+        assert_eq!(second_ctx.string_arena().used_bytes(), 6);
+        assert_eq!(first_ctx.string_arena().used_bytes(), 5);
     }
 
     #[test]

@@ -279,7 +279,7 @@ mod tests {
         let output = unsafe { compiled.call(&input) };
 
         assert_eq!(unsafe { output.as_bool() }, Some(false));
-        assert_eq!(compiled.string_arena.used_bytes(), 11);
+        assert_eq!(compiled.string_arena().used_bytes(), 11);
     }
 
     #[test]
@@ -293,7 +293,7 @@ mod tests {
         let output = unsafe { compiled.call(&input) };
 
         assert_eq!(unsafe { output.as_str() }, None);
-        assert_eq!(compiled.string_arena.used_bytes(), 0);
+        assert_eq!(compiled.string_arena().used_bytes(), 0);
     }
 
     #[test]
@@ -310,12 +310,12 @@ mod tests {
                 STRING_ARENA_CAPACITY
             );
         }
-        assert_eq!(compiled.string_arena.used_bytes(), STRING_ARENA_CAPACITY);
+        assert_eq!(compiled.string_arena().used_bytes(), STRING_ARENA_CAPACITY);
 
         {
             let output = unsafe { compiled.call(&[VariableValue::some("ABC")]) };
             assert_eq!(unsafe { output.as_str() }, Some("abc"));
         }
-        assert_eq!(compiled.string_arena.used_bytes(), 3);
+        assert_eq!(compiled.string_arena().used_bytes(), 3);
     }
 }

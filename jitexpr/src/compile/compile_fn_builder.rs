@@ -242,7 +242,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         let pointer_type = target_config.pointer_type();
 
         // The native entry point mirrors JitEntry: its arguments point to the
-        // input slots and call-scoped string arena. VariableValue is returned as
+        // input slots and evaluation context. VariableValue is returned as
         // two integer-class values according to the native C ABI.
         let mut signature = module.make_signature();
         signature.params.push(AbiParam::new(pointer_type));
@@ -267,10 +267,10 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
             builder.seal_block(entry_block);
 
             let args_ptr = builder.block_params(entry_block)[0];
-            let string_arena_ptr = builder.block_params(entry_block)[1];
+            let eval_context_ptr = builder.block_params(entry_block)[1];
             let mut lowering_context = LoweringContext {
                 args_ptr,
-                string_arena_ptr,
+                eval_context_ptr,
                 string_arena_was_reset: false,
                 pointer_type,
                 native_functions: &native_functions,
