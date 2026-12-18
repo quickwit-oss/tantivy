@@ -254,7 +254,7 @@ mod tests {
 
     use super::*;
     use crate::ast::{InferredTypeSet, deserialize, infer_types_with_target};
-    use crate::compile::{StringArena, compile};
+    use crate::compile::{EvalContext, compile};
     use crate::types::{VarType, VariableValue};
 
     fn present(variable_name: &str) -> VariablePresenceCondition {
@@ -810,7 +810,7 @@ mod tests {
             return Err(TestCaseError::reject("compilation failed"));
         };
         let condition = required(&expr);
-        let mut string_arena = StringArena::default();
+        let mut eval_context = EvalContext::default();
         for assignment in assignments {
             let variable_ord = |variable_name: &str| {
                 VARIABLES
@@ -829,7 +829,7 @@ mod tests {
                 )
                 .collect();
             // SAFETY: Each slot follows the compiled input order, and uses the input type.
-            let result = unsafe { compiled_fn.call(&args, &mut string_arena) };
+            let result = unsafe { compiled_fn.call(&args, &mut eval_context) };
             if !holds(compiled_fn.result_type(), result) {
                 continue;
             }

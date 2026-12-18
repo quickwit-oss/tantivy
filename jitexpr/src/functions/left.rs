@@ -91,6 +91,10 @@ impl FnCall for LeftFnCall {
         })
     }
 
+    fn args(&self) -> &[TypedExpr] {
+        std::slice::from_ref(&self.input)
+    }
+
     fn args_mut(&mut self) -> &mut [TypedExpr] {
         std::slice::from_mut(&mut self.input)
     }

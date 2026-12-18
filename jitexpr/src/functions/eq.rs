@@ -90,6 +90,10 @@ impl FnCall for EqFnCall {
         })
     }
 
+    fn args(&self) -> &[TypedExpr] {
+        &self.args
+    }
+
     fn args_mut(&mut self) -> &mut [TypedExpr] {
         &mut self.args
     }

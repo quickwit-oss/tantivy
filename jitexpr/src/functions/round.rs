@@ -144,6 +144,10 @@ impl FnCall for RoundFnCall {
         })
     }
 
+    fn args(&self) -> &[TypedExpr] {
+        std::slice::from_ref(&self.arg)
+    }
+
     fn args_mut(&mut self) -> &mut [TypedExpr] {
         std::slice::from_mut(&mut self.arg)
     }
