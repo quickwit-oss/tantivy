@@ -1,5 +1,6 @@
 use ahash::AHashMap;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use rand_distr::Exp;
 use tantivy_stacker::ArenaHashMap;
 
@@ -22,10 +23,12 @@ fn test_with_seed(seed: u64) {
 
         let key: Vec<u8> = (0..key_length).map(|_| rng.gen()).collect();
 
-        arena_hashmap.mutate_or_create(&key, |current_count| {
-            let count: u64 = current_count.unwrap_or(0);
-            count + 1
-        });
+        unsafe {
+            arena_hashmap.mutate_or_create(&key, |current_count| {
+                let count: u64 = current_count.unwrap_or(0);
+                count + 1
+            })
+        };
         hash_map.entry(key).and_modify(|e| *e += 1).or_insert(1);
     }
 
@@ -36,7 +39,7 @@ fn test_with_seed(seed: u64) {
     );
     // Check the contents of the ArenaHashMap
     for (key, addr) in arena_hashmap.iter() {
-        let count: u64 = arena_hashmap.read(addr);
+        let count: u64 = unsafe { arena_hashmap.read(addr) };
         let count_expected = hash_map
             .get(key)
             .unwrap_or_else(|| panic!("NOT FOUND: Key: {:?}, Count: {}", key, count));

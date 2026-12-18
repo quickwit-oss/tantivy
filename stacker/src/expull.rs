@@ -244,7 +244,7 @@ impl<'a> ExpUnrolledLinkedListChunks<'a> {
         for block_num in self.block_num + 1..self.last_block_num {
             let cap = get_block_size(block_num) as usize;
             output.extend_from_slice(self.arena.slice(addr, cap));
-            addr = self.arena.read(addr.offset(cap as u32));
+            addr = unsafe { self.arena.read(addr.offset(cap as u32)) };
         }
         // Last block
         output.extend_from_slice(self.arena.slice(addr, self.last_block_len));
@@ -281,7 +281,7 @@ impl<'a> ExpUnrolledLinkedListChunks<'a> {
         // Full block. Its last bytes hold the address of the next block.
         let cap = get_block_size(self.block_num) as usize;
         self.current = self.arena.slice(addr, cap);
-        self.next_addr = self.arena.read(addr.offset(cap as u32));
+        self.next_addr = unsafe { self.arena.read(addr.offset(cap as u32)) };
     }
 
     /// Moves to the next block. Does nothing after the last block, leaving
