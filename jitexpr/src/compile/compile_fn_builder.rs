@@ -15,7 +15,7 @@ use super::{
     CompileError, CompiledFn, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral, TypedVariable,
 };
 use crate::ast::{InferredTypeSet, Literal, UntypedExpr};
-use crate::functions::{RegexMatches, declare_native_functions, register_jit_symbols};
+use crate::functions::{SharedRegexMatches, declare_native_functions, register_jit_symbols};
 use crate::types::{SafeF64, VarType};
 
 pub(crate) struct CompileFnBuilder<'types, 'names> {
@@ -262,7 +262,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
 
     fn lower_typed_expr(self, expression: TypedExpr) -> Result<LoweredFunction, CompileError> {
         let CompileFnBuilder { input_vars, .. } = self;
-        let mut expression = Box::new(expression);
+        let expression = Box::new(expression);
 
         let mut jit_builder = make_jit_builder()?;
         register_jit_symbols(&mut jit_builder);
@@ -303,7 +303,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
                 string_arena_was_reset: false,
                 pointer_type,
                 native_functions: &native_functions,
-                regex_matches: RegexMatches::new(&mut expression),
+                shared_regex_matches: SharedRegexMatches::collect(&expression),
             };
             let lowered = lowering_context.compile_expr(&expression, &mut builder)?;
             let value_bits = match expression.return_type {

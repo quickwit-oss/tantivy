@@ -169,12 +169,16 @@ impl FnCall for RegexpExtractFnCall {
             });
         }
 
-        if let Some(plan) = context.regex_matches().plan(self) {
+        // Deduplication fast path: when multiple `REGEXP_EXTRACT` calls in this expression share
+        // the same `(haystack, regex)`, the first call runs the regex once and saves all needed
+        // capture groups into a stack slot (`SharedMatchPlan::Emit`), and subsequent calls load
+        // their capture group from that slot (`SharedMatchPlan::Reuse`). See `SharedMatchPlan`.
+        if let Some(plan) = context.shared_regex_matches().plan(self) {
             let groups = match plan {
                 SharedMatchPlan::Reuse(groups) => groups,
                 SharedMatchPlan::Emit { id, num_groups } => {
                     let groups = self.emit_match_groups(num_groups, context, builder)?;
-                    context.regex_matches().set_slot(id, groups);
+                    context.shared_regex_matches().set_slot(id, groups);
                     groups
                 }
             };
@@ -287,7 +291,7 @@ impl RegexpExtractFnCall {
     }
 }
 
-/// Identifies a shared `(haystack, regex_id)` entry in [`RegexMatches`].
+/// Identifies a shared `(haystack, regex)` entry in [`SharedRegexMatches`].
 #[derive(Clone, Copy)]
 struct SharedMatchId(usize);
 
@@ -301,54 +305,54 @@ enum SharedMatchPlan {
     Reuse(StackSlot),
 }
 
-/// Deduplication state for `REGEXP_EXTRACT` calls that share their `(haystack, regex_id)` with
+/// Deduplication state for `REGEXP_EXTRACT` calls that share their `(haystack, regex)` with
 /// another call in the same expression.
 ///
 /// The first call lowered emits the match into a stack slot; the others load their group from it.
 /// This is sound because every sub-expression is lowered on the unconditional control-flow spine
 /// (internal diamonds such as `str_to_f64` rejoin before lowering continues), so the first
 /// occurrence strictly dominates every later read.
-pub(crate) struct RegexMatches {
+pub(crate) struct SharedRegexMatches {
     shared: Vec<SharedMatch>,
 }
 
 struct SharedMatch {
     haystack: TypedExpr,
-    regex_id: usize,
+    regex: Arc<Regex>,
     /// One more than the highest capture index extracted in this group.
     num_groups: usize,
     /// The stack slot holding `0..num_groups`, once emitted by the first call.
     groups: Option<StackSlot>,
 }
 
-struct CandidateMatch {
+struct RegexCallGroup {
     haystack: TypedExpr,
-    regex_id: usize,
+    regex: Arc<Regex>,
     num_groups: usize,
     num_calls: usize,
 }
 
-impl RegexMatches {
-    /// Collects the shared matches of `expression`, which is not modified.
-    pub(crate) fn new(expression: &mut TypedExpr) -> Self {
-        let mut candidates = Vec::new();
-        collect_candidates(expression, &mut candidates);
-        let shared = candidates
+impl SharedRegexMatches {
+    /// Walks `expression` and collects every `(haystack, regex)` pair called at least twice.
+    pub(crate) fn collect(expression: &TypedExpr) -> Self {
+        let mut groups = Vec::new();
+        collect_shared_regexes(expression, &mut groups);
+        let shared = groups
             .into_iter()
-            .filter(|candidate| candidate.num_calls >= 2)
-            .map(|candidate| SharedMatch {
-                haystack: candidate.haystack,
-                regex_id: candidate.regex_id,
-                num_groups: candidate.num_groups,
+            .filter(|group| group.num_calls >= 2)
+            .map(|group| SharedMatch {
+                haystack: group.haystack,
+                regex: group.regex,
+                num_groups: group.num_groups,
                 groups: None,
             })
             .collect();
-        RegexMatches { shared }
+        SharedRegexMatches { shared }
     }
 
     fn plan(&self, call: &RegexpExtractFnCall) -> Option<SharedMatchPlan> {
         let (index, shared) = self.shared.iter().enumerate().find(|(_, shared)| {
-            shared.regex_id == call.regex_id && shared.haystack == *call.haystack
+            Arc::ptr_eq(&shared.regex, &call.regex) && shared.haystack == *call.haystack
         })?;
         if call.capture_index >= shared.num_groups as u64 {
             return None;
@@ -367,36 +371,37 @@ impl RegexMatches {
     }
 }
 
-fn collect_candidates(expression: &mut TypedExpr, candidates: &mut Vec<CandidateMatch>) {
-    match &mut expression.ast {
+fn collect_shared_regexes(expression: &TypedExpr, groups: &mut Vec<RegexCallGroup>) {
+    match &expression.ast {
         TypedExprAst::Literal(_) | TypedExprAst::Variable(_) => {}
-        TypedExprAst::Coerce { expr, .. } => collect_candidates(expr, candidates),
+        TypedExprAst::Coerce { expr, .. } => collect_shared_regexes(expr, groups),
         TypedExprAst::FnCall(fn_call) => {
-            for arg in fn_call.args_mut() {
-                collect_candidates(arg, candidates);
+            for arg in fn_call.args() {
+                collect_shared_regexes(arg, groups);
             }
             if let FnCallEnum::RegexpExtract(call) = fn_call {
-                add_candidate(call, candidates);
+                record_regex_call(call, groups);
             }
         }
     }
 }
 
-fn add_candidate(call: &RegexpExtractFnCall, candidates: &mut Vec<CandidateMatch>) {
+fn record_regex_call(call: &RegexpExtractFnCall, groups: &mut Vec<RegexCallGroup>) {
     let max_group = call.regex.captures_len().min(MAX_SHARED_GROUPS);
     if call.capture_index >= max_group as u64 {
         return;
     }
     let num_groups = call.capture_index as usize + 1;
-    if let Some(candidate) = candidates.iter_mut().find(|candidate| {
-        candidate.regex_id == call.regex_id && candidate.haystack == *call.haystack
-    }) {
-        candidate.num_groups = candidate.num_groups.max(num_groups);
-        candidate.num_calls += 1;
+    if let Some(group) = groups
+        .iter_mut()
+        .find(|group| Arc::ptr_eq(&group.regex, &call.regex) && group.haystack == *call.haystack)
+    {
+        group.num_groups = group.num_groups.max(num_groups);
+        group.num_calls += 1;
     } else {
-        candidates.push(CandidateMatch {
+        groups.push(RegexCallGroup {
             haystack: (*call.haystack).clone(),
-            regex_id: call.regex_id,
+            regex: Arc::clone(&call.regex),
             num_groups,
             num_calls: 1,
         });
@@ -507,12 +512,13 @@ unsafe extern "C" fn regexp_extract(
     let haystack = unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(haystack_ptr, haystack_len))
     };
-    regex
-        .captures_read(locations, haystack)
-        .and_then(|_| locations.get(capture_index))
-        .map_or_else(RawStr::none, |(start, end)| {
-            RawStr::some(&haystack[start..end])
-        })
+    if regex.captures_read(locations, haystack).is_none() {
+        return RawStr::none();
+    }
+    let Some((start, end)) = locations.get(capture_index) else {
+        return RawStr::none();
+    };
+    RawStr::some(&haystack[start..end])
 }
 
 /// Runtime implementation called by generated code for the match shared by several

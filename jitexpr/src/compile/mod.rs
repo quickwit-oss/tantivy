@@ -31,7 +31,7 @@ pub(crate) use typed_expr::{TypedExpr, TypedExprAst, TypedLiteral};
 pub(crate) use typed_expr_serialize::{format_fn_call, format_string_literal};
 
 use crate::ast::UntypedExpr;
-use crate::functions::{NativeFunctions, RegexMatches};
+use crate::functions::{NativeFunctions, SharedRegexMatches};
 use crate::types::{VarType, VariablePrimitiveOpt, VariableValue};
 
 /// Compiles an expression into an immutable, shareable native function.
@@ -70,7 +70,7 @@ pub(crate) struct LoweringContext<'a> {
     string_arena_was_reset: bool,
     pointer_type: Type,
     native_functions: &'a NativeFunctions,
-    regex_matches: RegexMatches,
+    shared_regex_matches: SharedRegexMatches,
 }
 
 /// The two SSA values used to represent a nullable expression result.
@@ -168,8 +168,8 @@ impl LoweringContext<'_> {
         self.native_functions
     }
 
-    pub(crate) fn regex_matches(&mut self) -> &mut RegexMatches {
-        &mut self.regex_matches
+    pub(crate) fn shared_regex_matches(&mut self) -> &mut SharedRegexMatches {
+        &mut self.shared_regex_matches
     }
 }
 
