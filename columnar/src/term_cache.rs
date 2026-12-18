@@ -76,6 +76,11 @@ impl TermCache {
         self.term_bytes.len()
     }
 
+    /// Returns the allocated size of the term buffer and offset index, in bytes.
+    pub fn heap_size(&self) -> usize {
+        self.term_bytes.capacity() + self.offsets.capacity() * std::mem::size_of::<usize>()
+    }
+
     /// Appends `term` and returns its index.
     pub fn push(&mut self, term: &[u8]) -> usize {
         let idx = self.num_terms();
