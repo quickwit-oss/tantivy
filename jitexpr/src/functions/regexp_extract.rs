@@ -134,6 +134,10 @@ impl FnCall for RegexpExtractFnCall {
         })
     }
 
+    fn args(&self) -> &[TypedExpr] {
+        std::slice::from_ref(self.haystack.as_ref())
+    }
+
     fn args_mut(&mut self) -> &mut [TypedExpr] {
         std::slice::from_mut(&mut self.haystack)
     }
