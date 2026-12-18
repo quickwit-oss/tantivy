@@ -68,11 +68,32 @@ fn test_empty_column_f64() {
         num_acceptable_codecs += 1;
         let col = load_u64_based_column_values::<f64>(OwnedBytes::new(buffer)).unwrap();
         assert_eq!(col.num_vals(), 0);
-        // FIXME. f64::MIN would be better!
-        assert!(col.min_value().is_nan());
-        assert!(col.max_value().is_nan());
+        assert_eq!(col.min_value(), f64::MIN);
+        assert_eq!(col.max_value(), f64::MIN);
+        assert_eq!(col.iter().next(), None);
+        let mut hits = Vec::new();
+        col.get_row_ids_for_value_range(f64::MIN..=f64::MAX, 0..1, &mut hits);
+        assert!(hits.is_empty());
     }
     assert!(num_acceptable_codecs > 0);
+}
+
+#[test]
+fn test_nonempty_column_f64_bounds() {
+    let vals = [-3.5, 0.0, 2.5];
+    let mut accepted_codecs = 0;
+    for codec in ALL_U64_CODEC_TYPES {
+        let mut buffer = Vec::new();
+        if serialize_u64_based_column_values(&&vals[..], &[codec], &mut buffer).is_err() {
+            continue;
+        }
+        accepted_codecs += 1;
+        let col = load_u64_based_column_values::<f64>(OwnedBytes::new(buffer)).unwrap();
+        assert_eq!(col.min_value(), -3.5);
+        assert_eq!(col.max_value(), 2.5);
+        assert_eq!(col.iter().collect::<Vec<_>>(), vals);
+    }
+    assert!(accepted_codecs > 0);
 }
 
 pub(crate) fn create_and_validate<TColumnCodec: ColumnCodec>(

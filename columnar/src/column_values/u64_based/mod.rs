@@ -17,7 +17,7 @@ pub use crate::column_values::u64_based::bitpacked::BitpackedCodec;
 pub use crate::column_values::u64_based::blockwise_linear::BlockwiseLinearCodec;
 pub use crate::column_values::u64_based::linear::LinearCodec;
 pub use crate::column_values::u64_based::stats_collector::StatsCollector;
-use crate::column_values::{ColumnStats, monotonic_map_column};
+use crate::column_values::{ColumnStats, VecColumn, monotonic_map_column};
 use crate::iterable::Iterable;
 use crate::{ColumnValues, MonotonicallyMappableToU64};
 
@@ -201,7 +201,18 @@ pub fn load_u64_based_column_values<T: MonotonicallyMappableToU64>(
         .and_then(CodecType::try_from_code)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Failed to read codec type"))?;
     bytes.advance(1);
-    codec_type.load(bytes)
+    let column = codec_type.load::<T>(bytes)?;
+    if let Some(bound) = T::EMPTY_COLUMN_BOUND
+        && column.num_vals() == 0
+    {
+        // Keep reading legacy encodings: the stored empty bound can decode to NaN.
+        return Ok(Arc::new(VecColumn {
+            values: Vec::new(),
+            min_value: bound,
+            max_value: bound,
+        }));
+    }
+    Ok(column)
 }
 
 /// Helper function to serialize a column (autodetect from all codecs) and then open it
