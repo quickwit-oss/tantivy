@@ -39,15 +39,17 @@ impl DictionaryBuilder {
     /// (This ID is simply an auto-incremented id.)
     pub fn get_or_allocate_id(&mut self, term: &[u8], arena: &mut MemoryArena) -> UnorderedId {
         let next_id = self.dict.len() as u32;
-        let unordered_id = self
-            .dict
-            .mutate_or_create(term, arena, |unordered_id: Option<u32>| {
-                if let Some(unordered_id) = unordered_id {
-                    unordered_id
-                } else {
-                    next_id
-                }
-            });
+        // SAFETY: `u32` has no padding and every bit pattern is valid.
+        let unordered_id = unsafe {
+            self.dict
+                .mutate_or_create(term, arena, |unordered_id: Option<u32>| {
+                    if let Some(unordered_id) = unordered_id {
+                        unordered_id
+                    } else {
+                        next_id
+                    }
+                })
+        };
         UnorderedId(unordered_id)
     }
 

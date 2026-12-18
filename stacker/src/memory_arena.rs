@@ -74,8 +74,14 @@ impl Addr {
     }
 }
 
+/// Writes an `Item` into bytes.
+///
+/// # Safety
+/// `dest` must be exactly `size_of::<Item>()` bytes long. Every subsequent read of
+/// `dest` must be valid for the bytes written. In particular, uninitialized padding
+/// must not be read through `dest`.
 #[inline(always)]
-pub fn store<Item: Copy + 'static>(dest: &mut [u8], val: Item) {
+pub unsafe fn store<Item: Copy + 'static>(dest: &mut [u8], val: Item) {
     debug_assert_eq!(dest.len(), std::mem::size_of::<Item>());
     unsafe {
         ptr::write_unaligned(dest.as_mut_ptr() as *mut Item, val);
@@ -121,10 +127,28 @@ impl MemoryArena {
         self.len() == 0
     }
 
+    /// Writes an `Item` at the given address.
+    ///
+    /// # Safety
+    /// `addr` must point to an allocation of `size_of::<Item>()` bytes. Every
+    /// subsequent read must be valid for the bytes in `val`. In particular,
+    /// uninitialized padding must not be read through `slice`.
+    ///
+    /// ```compile_fail
+    /// use tantivy_stacker::MemoryArena;
+    ///
+    /// #[derive(Clone, Copy)]
+    /// #[repr(C)]
+    /// struct Padded(u8, u64);
+    ///
+    /// let mut arena = MemoryArena::default();
+    /// let addr = arena.allocate_space(16);
+    /// arena.write_at(addr, Padded(1, 2));
+    /// ```
     #[inline]
-    pub fn write_at<Item: Copy + 'static>(&mut self, addr: Addr, val: Item) {
+    pub unsafe fn write_at<Item: Copy + 'static>(&mut self, addr: Addr, val: Item) {
         let dest = self.slice_mut(addr, std::mem::size_of::<Item>());
-        store(dest, val);
+        unsafe { store(dest, val) };
     }
 
     /// Read an item in the memory arena at the given `address`.
@@ -259,8 +283,12 @@ impl Page {
 #[cfg(test)]
 mod tests {
 
-    use super::MemoryArena;
+    use super::{MemoryArena, load, store};
     use crate::memory_arena::PAGE_SIZE;
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Padded(u8, u64);
 
     #[test]
     fn test_arena_allocate_slice() {
@@ -341,12 +369,33 @@ mod tests {
 
         let num_bytes = std::mem::size_of::<MyTest>();
         let addr_a = arena.allocate_space(num_bytes);
-        arena.write_at(addr_a, a);
+        // SAFETY: Both values are only read as `MyTest`, never through byte slices.
+        unsafe { arena.write_at(addr_a, a) };
 
         let addr_b = arena.allocate_space(num_bytes);
-        arena.write_at(addr_b, b);
+        unsafe { arena.write_at(addr_b, b) };
 
         assert_eq!(arena.read::<MyTest>(addr_a), a);
         assert_eq!(arena.read::<MyTest>(addr_b), b);
+    }
+
+    #[test]
+    fn test_store_and_write_at_with_padding() {
+        let value = Padded(1, 2);
+        let mut dest = [0xAA; 16];
+        // SAFETY: `dest` has the correct length and is only read as `Padded`.
+        unsafe { store(&mut dest, value) };
+        let stored: Padded = load(&dest);
+        assert_eq!((stored.0, stored.1), (1, 2));
+
+        let mut arena = MemoryArena::default();
+        let addr = arena.allocate_space(16);
+        unsafe { arena.write_at(addr, value) };
+        let stored = arena.read::<Padded>(addr);
+        assert_eq!((stored.0, stored.1), (1, 2));
+
+        let addr = arena.allocate_space(8);
+        unsafe { arena.write_at(addr, 3u64) };
+        assert_eq!(arena.slice(addr, 8), 3u64.to_ne_bytes());
     }
 }
