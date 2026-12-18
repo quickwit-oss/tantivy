@@ -12,6 +12,9 @@ pub trait MonotonicallyMappableToU64: 'static + PartialOrd + Debug + Copy + Send
     /// Whether conversion to and from u64 leaves values unchanged.
     const IS_IDENTITY: bool = false;
 
+    /// Optional override for both bounds of an empty decoded column.
+    const EMPTY_COLUMN_BOUND: Option<Self> = None;
+
     /// Converts a value to u64.
     ///
     /// Internally all fast field values are encoded as u64.
@@ -190,6 +193,8 @@ impl MonotonicallyMappableToU64 for RowId {
 // TODO remove me.
 // Tantivy should refuse NaN values and work with NotNaN internally.
 impl MonotonicallyMappableToU64 for f64 {
+    const EMPTY_COLUMN_BOUND: Option<Self> = Some(f64::MIN);
+
     #[inline(always)]
     fn to_u64(self) -> u64 {
         common::f64_to_u64(self)
