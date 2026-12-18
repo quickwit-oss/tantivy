@@ -14,7 +14,7 @@ use super::compiled_fn::JitEntry;
 use super::{
     CompileError, CompiledFn, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral, TypedVariable,
 };
-use crate::ast::{InferredTypeSet, Literal, UntypedExpr};
+use crate::ast::{InferredTypeSet, Literal, UntypedExpr, strip_unused_regexp_captures};
 use crate::functions::{SharedRegexMatches, declare_native_functions, register_jit_symbols};
 use crate::types::{SafeF64, VarType};
 
@@ -108,7 +108,8 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         &mut self,
         untyped_expr: &UntypedExpr,
     ) -> Result<TypedExpr, CompileError> {
-        let mut typed_expr = self.apply_types(untyped_expr, InferredTypeSet::ALL)?;
+        let untyped_expr = strip_unused_regexp_captures(untyped_expr);
+        let mut typed_expr = self.apply_types(&untyped_expr, InferredTypeSet::ALL)?;
         self.assign_variable_ids(&mut typed_expr);
         Ok(typed_expr)
     }
