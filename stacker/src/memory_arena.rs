@@ -283,7 +283,7 @@ impl Page {
 #[cfg(test)]
 mod tests {
 
-    use super::{MemoryArena, load, store};
+    use super::{load, store, MemoryArena};
     use crate::memory_arena::PAGE_SIZE;
 
     #[derive(Clone, Copy)]
@@ -382,14 +382,14 @@ mod tests {
     #[test]
     fn test_store_and_write_at_with_padding() {
         let value = Padded(1, 2);
-        let mut dest = [0xAA; 16];
+        let mut dest = [0xAA; std::mem::size_of::<Padded>()];
         // SAFETY: `dest` has the correct length and is only read as `Padded`.
         unsafe { store(&mut dest, value) };
         let stored: Padded = load(&dest);
         assert_eq!((stored.0, stored.1), (1, 2));
 
         let mut arena = MemoryArena::default();
-        let addr = arena.allocate_space(16);
+        let addr = arena.allocate_space(std::mem::size_of::<Padded>());
         unsafe { arena.write_at(addr, value) };
         let stored = arena.read::<Padded>(addr);
         assert_eq!((stored.0, stored.1), (1, 2));
