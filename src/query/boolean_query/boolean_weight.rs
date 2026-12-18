@@ -17,7 +17,9 @@ use crate::{DocId, Score, TERMINATED};
 
 enum SpecializedScorer {
     TermUnion(Vec<TermScorer>),
-    TermIntersection(Vec<TermScorer>),
+    // Keep the original boxes until we know we need Block-WAND. Collecting a
+    // Vec<TermScorer> back into boxes can retain its much larger allocation.
+    TermIntersection(Vec<Box<dyn Scorer>>),
     Other(Box<dyn Scorer>),
 }
 
@@ -107,13 +109,7 @@ fn into_box_scorer<TScoreCombiner: ScoreCombiner>(
                 Box::new(union_scorer)
             }
         }
-        SpecializedScorer::TermIntersection(term_scorers) => {
-            let boxed_scorers: Vec<Box<dyn Scorer>> = term_scorers
-                .into_iter()
-                .map(|s| Box::new(s) as Box<dyn Scorer>)
-                .collect();
-            intersect_scorers(boxed_scorers, num_docs)
-        }
+        SpecializedScorer::TermIntersection(scorers) => intersect_scorers(scorers, num_docs),
         SpecializedScorer::Other(scorer) => scorer,
     }
 }
@@ -411,27 +407,13 @@ impl<TScoreCombiner: ScoreCombiner> BooleanWeight<TScoreCombiner> {
                 // with frequency reading enabled.
                 if combined_all_scorer_count == 0
                     && must_scorers.len() >= 2
-                    && must_scorers.iter().all(|s| s.is::<TermScorer>())
+                    && must_scorers.iter().all(|scorer| {
+                        scorer.downcast_ref::<TermScorer>().is_some_and(|term| {
+                            term.freq_reading_option() == FreqReadingOption::ReadFreq
+                        })
+                    })
                 {
-                    let term_scorers: Vec<TermScorer> = must_scorers
-                        .into_iter()
-                        .map(|s| *(s.downcast::<TermScorer>().map_err(|_| ()).unwrap()))
-                        .collect();
-                    if term_scorers
-                        .iter()
-                        .all(|s| s.freq_reading_option() == FreqReadingOption::ReadFreq)
-                    {
-                        SpecializedScorer::TermIntersection(term_scorers)
-                    } else {
-                        let must_scorers: Vec<Box<dyn Scorer>> = term_scorers
-                            .into_iter()
-                            .map(|s| Box::new(s) as Box<dyn Scorer>)
-                            .collect();
-                        let boxed_scorer: Box<dyn Scorer> =
-                            effective_must_scorer(must_scorers, 0, reader.max_doc(), num_docs)
-                                .unwrap_or_else(|| Box::new(EmptyScorer));
-                        SpecializedScorer::Other(boxed_scorer)
-                    }
+                    SpecializedScorer::TermIntersection(must_scorers)
                 } else {
                     let boxed_scorer: Box<dyn Scorer> = effective_must_scorer(
                         must_scorers,
@@ -614,12 +596,8 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
                     for_each_scorer(&mut union_scorer, callback);
                 }
             }
-            SpecializedScorer::TermIntersection(term_scorers) => {
-                let boxed_scorers: Vec<Box<dyn Scorer>> = term_scorers
-                    .into_iter()
-                    .map(|term_scorer| Box::new(term_scorer) as Box<dyn Scorer>)
-                    .collect();
-                let mut intersection = intersect_scorers(boxed_scorers, num_docs);
+            SpecializedScorer::TermIntersection(scorers) => {
+                let mut intersection = intersect_scorers(scorers, num_docs);
                 for_each_scorer(intersection.as_mut(), callback);
             }
             SpecializedScorer::Other(mut scorer) => {
@@ -649,12 +627,8 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
                     for_each_docset_buffered(&mut union_scorer, &mut buffer, callback);
                 }
             }
-            SpecializedScorer::TermIntersection(term_scorers) => {
-                let boxed_scorers: Vec<Box<dyn Scorer>> = term_scorers
-                    .into_iter()
-                    .map(|term_scorer| Box::new(term_scorer) as Box<dyn Scorer>)
-                    .collect();
-                let mut intersection = intersect_scorers(boxed_scorers, num_docs);
+            SpecializedScorer::TermIntersection(scorers) => {
+                let mut intersection = intersect_scorers(scorers, num_docs);
                 for_each_docset_buffered(intersection.as_mut(), &mut buffer, callback);
             }
             SpecializedScorer::Other(mut scorer) => {
@@ -700,7 +674,11 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
             // routes `TermIntersection` through it, so the combiner only ever
             // shapes how *should* clauses combine. Block-WAND's summing
             // therefore matches the unpruned scorer here for every combiner.
-            SpecializedScorer::TermIntersection(term_scorers) => {
+            SpecializedScorer::TermIntersection(scorers) => {
+                let term_scorers = scorers
+                    .into_iter()
+                    .map(|s| *s.downcast::<TermScorer>().map_err(|_| ()).unwrap())
+                    .collect();
                 super::block_wand_intersection(term_scorers, threshold, callback);
             }
             SpecializedScorer::Other(mut scorer) => {
