@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::ops::BitOr;
 
+use columnar::StrColumnCodec;
 use serde::{Deserialize, Serialize};
 
 use super::flags::{CoerceFlag, FastFlag};
@@ -25,42 +26,73 @@ pub struct TextOptions {
     coerce: bool,
 }
 
-/// Options controlling how a text fast field is tokenized.
-#[derive(Clone, Debug, PartialEq)]
+/// Options controlling how the values of a text fast field are recorded.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FastFieldTextOptions {
-    pub tokenizer: String,
-}
-
-impl Default for FastFieldTextOptions {
-    fn default() -> Self {
-        FastFieldTextOptions {
-            tokenizer: RAW_TOKENIZER_NAME.to_string(),
-        }
-    }
+    /// Name of the analyzer applied to the values, looked up in the fast field tokenizer
+    /// manager.
+    ///
+    /// `None` means values are recorded as is, without any lookup. This is not the same as
+    /// `Some("raw")`: the analyzer registered under the raw name may have extra filters, such as
+    /// a token length limit.
+    pub tokenizer: Option<String>,
+    /// Codec of the column storing the values.
+    pub codec: StrColumnCodec,
 }
 
 pub(super) fn merge_fast_field_options(
     left: Option<FastFieldTextOptions>,
     right: Option<FastFieldTextOptions>,
 ) -> Option<FastFieldTextOptions> {
-    // A configured tokenizer takes precedence over the implicit raw tokenizer.
-    match (left, right) {
-        (Some(left), Some(right)) if left.tokenizer == RAW_TOKENIZER_NAME => Some(right),
-        (Some(left), _) => Some(left),
-        (None, right) => right,
+    let (left, right) = match (left, right) {
+        (None, right) => return right,
+        (left, None) => return left,
+        (Some(left), Some(right)) => (left, right),
+    };
+    // A configured tokenizer takes precedence over recording values as is.
+    Some(FastFieldTextOptions {
+        tokenizer: left.tokenizer.or(right.tokenizer),
+        codec: merge_str_column_codecs(left.codec, right.codec),
+    })
+}
+
+/// Returns the codec of two combined fast field options: the plain codec takes precedence over
+/// the default dictionary codec.
+pub(super) fn merge_str_column_codecs(
+    left: StrColumnCodec,
+    right: StrColumnCodec,
+) -> StrColumnCodec {
+    if left == StrColumnCodec::Plain || right == StrColumnCodec::Plain {
+        StrColumnCodec::Plain
+    } else {
+        StrColumnCodec::Dictionary
     }
 }
 
+/// Wire format of the fast field options of text and JSON fields:
+/// - `false`: not a fast field.
+/// - `true`: a fast field without tokenizer, with the dictionary codec.
+/// - `{"with_tokenizer": "..", "codec": "plain"}`: both keys are optional.
 pub(super) mod fast_field_text_options_serde {
+    use columnar::StrColumnCodec;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    use super::{FastFieldTextOptions, RAW_TOKENIZER_NAME};
+    use super::FastFieldTextOptions;
+
+    fn is_dictionary(codec: &StrColumnCodec) -> bool {
+        *codec == StrColumnCodec::Dictionary
+    }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(untagged)]
+    #[serde(untagged, deny_unknown_fields)]
     enum WireFormat {
         IsEnabled(bool),
-        EnabledWithTokenizer { with_tokenizer: String },
+        EnabledWithOptions {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            with_tokenizer: Option<String>,
+            #[serde(default, skip_serializing_if = "is_dictionary")]
+            codec: StrColumnCodec,
+        },
     }
 
     pub fn serialize<S>(
@@ -72,11 +104,13 @@ pub(super) mod fast_field_text_options_serde {
     {
         let wire_format = match fast_field_options {
             None => WireFormat::IsEnabled(false),
-            Some(fast_field_options) if fast_field_options.tokenizer == RAW_TOKENIZER_NAME => {
-                WireFormat::IsEnabled(true)
-            }
-            Some(fast_field_options) => WireFormat::EnabledWithTokenizer {
-                with_tokenizer: fast_field_options.tokenizer.clone(),
+            Some(FastFieldTextOptions {
+                tokenizer: None,
+                codec: StrColumnCodec::Dictionary,
+            }) => WireFormat::IsEnabled(true),
+            Some(FastFieldTextOptions { tokenizer, codec }) => WireFormat::EnabledWithOptions {
+                with_tokenizer: tokenizer.clone(),
+                codec: *codec,
             },
         };
         wire_format.serialize(serializer)
@@ -88,8 +122,12 @@ pub(super) mod fast_field_text_options_serde {
         match wire_format {
             WireFormat::IsEnabled(false) => Ok(None),
             WireFormat::IsEnabled(true) => Ok(Some(FastFieldTextOptions::default())),
-            WireFormat::EnabledWithTokenizer { with_tokenizer } => Ok(Some(FastFieldTextOptions {
+            WireFormat::EnabledWithOptions {
+                with_tokenizer,
+                codec,
+            } => Ok(Some(FastFieldTextOptions {
                 tokenizer: with_tokenizer,
+                codec,
             })),
         }
     }
@@ -120,11 +158,17 @@ impl TextOptions {
 
     /// Returns the tokenizer used for the fast field, if the text field
     /// is a fast field and a tokenizer was configured for it.
+    ///
+    /// Returns `None` for a fast field set with the `FAST` flag: its values are recorded as is.
     #[inline]
     pub fn get_fast_field_tokenizer_name(&self) -> Option<&str> {
-        self.fast
-            .as_ref()
-            .map(|fast_field_options| fast_field_options.tokenizer.as_str())
+        self.fast.as_ref()?.tokenizer.as_deref()
+    }
+
+    /// Returns the codec of the fast field, or `None` if the field is not a fast field.
+    #[inline]
+    pub fn get_fast_field_codec(&self) -> Option<StrColumnCodec> {
+        Some(self.fast.as_ref()?.codec)
     }
 
     /// Returns true if values should be coerced to strings (numbers, null).
@@ -139,7 +183,9 @@ impl TextOptions {
     /// Access time are similar to a random lookup in an array.
     /// Text fast fields will have the term ids stored in the fast field.
     ///
-    /// If you do not want the field to be tokenized, use tokenizer_name: "raw".
+    /// The tokenizer is always looked up, including the raw tokenizer: the analyzer registered
+    /// under the raw name may have extra filters. To record values as is, without any lookup,
+    /// use [`TextOptions::set_fast_no_tokenizer`] or the `FAST` flag instead.
     ///
     /// The effective cardinality depends on the tokenizer. The tokenizer can be used to apply
     /// normalization like lower case.
@@ -151,8 +197,32 @@ impl TextOptions {
     /// from the dictionary.
     #[must_use]
     pub fn set_fast(mut self, tokenizer_name: impl ToString) -> TextOptions {
-        let tokenizer = tokenizer_name.to_string();
-        self.fast = Some(FastFieldTextOptions { tokenizer });
+        let fast_options = self.fast.get_or_insert_with(FastFieldTextOptions::default);
+        fast_options.tokenizer = Some(tokenizer_name.to_string());
+        self
+    }
+
+    /// Set the field as a fast field, without any tokenizer.
+    ///
+    /// Values are recorded as is. This is the same as the `FAST` flag.
+    #[must_use]
+    pub fn set_fast_no_tokenizer(mut self) -> TextOptions {
+        let fast_options = self.fast.get_or_insert_with(FastFieldTextOptions::default);
+        fast_options.tokenizer = None;
+        self
+    }
+
+    /// Sets the codec of the fast field. The default is [`StrColumnCodec::Dictionary`].
+    ///
+    /// If the field is not a fast field yet, it becomes a fast field without tokenizer. The
+    /// tokenizer and the codec can be set in any order.
+    ///
+    /// The plain codec stores the values without term ordinals. It is better suited to fields
+    /// with a high cardinality.
+    #[must_use]
+    pub fn set_fast_codec(mut self, codec: StrColumnCodec) -> TextOptions {
+        let fast_options = self.fast.get_or_insert_with(FastFieldTextOptions::default);
+        fast_options.codec = codec;
         self
     }
 
@@ -347,6 +417,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use columnar::StrColumnCodec;
+
     use crate::schema::text_options::FastFieldTextOptions;
     use crate::schema::*;
 
@@ -380,16 +452,16 @@ mod tests {
                 .fast
                 .unwrap()
                 .tokenizer
-                .as_str(),
-            "default"
+                .as_deref(),
+            Some("default")
         );
         assert_eq!(
             (tokenized_options | raw_options)
                 .fast
                 .unwrap()
                 .tokenizer
-                .as_str(),
-            "default"
+                .as_deref(),
+            Some("default")
         );
     }
 
@@ -423,7 +495,8 @@ mod tests {
         assert_eq!(
             options.fast,
             Some(FastFieldTextOptions {
-                tokenizer: "default".to_string()
+                tokenizer: Some("default".to_string()),
+                codec: StrColumnCodec::Dictionary,
             })
         );
         let serialized = serde_json::to_value(&options).unwrap();
@@ -435,7 +508,8 @@ mod tests {
         assert_eq!(
             options.fast,
             Some(FastFieldTextOptions {
-                tokenizer: "default".to_string()
+                tokenizer: Some("default".to_string()),
+                codec: StrColumnCodec::Dictionary,
             })
         );
 
@@ -446,7 +520,8 @@ mod tests {
         assert_eq!(
             options.fast,
             Some(FastFieldTextOptions {
-                tokenizer: "raw".to_string()
+                tokenizer: None,
+                codec: StrColumnCodec::Dictionary,
             })
         );
         let serialized = serde_json::to_value(&options).unwrap();
@@ -455,7 +530,8 @@ mod tests {
         assert_eq!(
             options.fast,
             Some(FastFieldTextOptions {
-                tokenizer: "raw".to_string()
+                tokenizer: None,
+                codec: StrColumnCodec::Dictionary,
             })
         );
 
@@ -468,5 +544,98 @@ mod tests {
         assert_eq!(serialized["fast"], serde_json::json!(false));
         let options: TextOptions = serde_json::from_value(serialized).unwrap();
         assert_eq!(options.fast, None);
+    }
+
+    #[test]
+    fn serde_fast_field_explicit_raw_tokenizer_is_kept() {
+        let options = TextOptions::default().set_fast("raw");
+        assert_eq!(options.get_fast_field_tokenizer_name(), Some("raw"));
+        let serialized = serde_json::to_value(&options).unwrap();
+        assert_eq!(
+            serialized["fast"],
+            serde_json::json!({ "with_tokenizer": "raw" })
+        );
+        let options: TextOptions = serde_json::from_value(serialized).unwrap();
+        assert_eq!(options.get_fast_field_tokenizer_name(), Some("raw"));
+
+        let fast_flag_options: TextOptions = FAST.into();
+        assert!(fast_flag_options.is_fast());
+        assert_eq!(fast_flag_options.get_fast_field_tokenizer_name(), None);
+    }
+
+    #[test]
+    fn test_set_fast_no_tokenizer() {
+        let options = TextOptions::default().set_fast_no_tokenizer();
+        assert!(options.is_fast());
+        assert_eq!(options.get_fast_field_tokenizer_name(), None);
+        let fast_flag_options: TextOptions = FAST.into();
+        assert_eq!(options.fast, fast_flag_options.fast);
+        let serialized = serde_json::to_value(&options).unwrap();
+        assert_eq!(serialized["fast"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn serde_fast_field_codec() {
+        let options: TextOptions =
+            serde_json::from_value(serde_json::json!({ "fast": { "codec": "plain" } })).unwrap();
+        assert_eq!(options.get_fast_field_codec(), Some(StrColumnCodec::Plain));
+        assert_eq!(options.get_fast_field_tokenizer_name(), None);
+        let serialized = serde_json::to_value(&options).unwrap();
+        assert_eq!(serialized["fast"], serde_json::json!({ "codec": "plain" }));
+
+        let options = TextOptions::default()
+            .set_fast_codec(StrColumnCodec::Plain)
+            .set_fast("raw");
+        let serialized = serde_json::to_value(&options).unwrap();
+        assert_eq!(
+            serialized["fast"],
+            serde_json::json!({ "with_tokenizer": "raw", "codec": "plain" })
+        );
+        let deserialized: TextOptions = serde_json::from_value(serialized).unwrap();
+        assert_eq!(deserialized, options);
+
+        // The dictionary codec is the default, and is not serialized.
+        let options = TextOptions::default().set_fast_codec(StrColumnCodec::Dictionary);
+        assert_eq!(options, FAST.into());
+        assert_eq!(
+            serde_json::to_value(&options).unwrap()["fast"],
+            serde_json::json!(true)
+        );
+        let options: TextOptions = serde_json::from_value(
+            serde_json::json!({ "fast": { "with_tokenizer": "raw", "codec": "dictionary" } }),
+        )
+        .unwrap();
+        assert_eq!(
+            options.get_fast_field_codec(),
+            Some(StrColumnCodec::Dictionary)
+        );
+        assert_eq!(options.get_fast_field_tokenizer_name(), Some("raw"));
+    }
+
+    #[test]
+    fn test_fast_field_codec_composition() {
+        let plain_options = TextOptions::default().set_fast_codec(StrColumnCodec::Plain);
+        let tokenized_options = TextOptions::default().set_fast("default");
+        for options in [
+            plain_options.clone() | tokenized_options.clone(),
+            tokenized_options | plain_options,
+        ] {
+            assert_eq!(options.get_fast_field_codec(), Some(StrColumnCodec::Plain));
+            assert_eq!(options.get_fast_field_tokenizer_name(), Some("default"));
+        }
+        assert_eq!(TextOptions::default().get_fast_field_codec(), None);
+    }
+
+    #[test]
+    fn test_fast_field_options_unknown_key_rejected() {
+        for fast in [
+            serde_json::json!({ "codecc": "plain" }),
+            serde_json::json!({ "with_tokenzier": "raw" }),
+            serde_json::json!({ "with_tokenizer": "raw", "codecc": "plain" }),
+        ] {
+            let result: Result<TextOptions, _> =
+                serde_json::from_value(serde_json::json!({ "stored": false, "fast": fast }));
+            assert!(result.is_err(), "unknown key should be rejected: {fast}");
+        }
     }
 }

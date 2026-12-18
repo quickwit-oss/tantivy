@@ -25,6 +25,12 @@ impl TypedExpr {
     pub(crate) fn coerce(self, target_type: VarType) -> TypedExpr {
         if target_type == self.return_type {
             self
+        } else if self.return_type == VarType::None {
+            // Any absent expression lowers to a typed zero matching `target_type`.
+            TypedExpr {
+                return_type: target_type,
+                ast: TypedExprAst::Literal(TypedLiteral::None),
+            }
         } else {
             let TypedExpr { return_type, ast } = self;
             let ast = match (ast, target_type) {
@@ -55,6 +61,14 @@ impl TypedExpr {
                         && value.get() < -(i64::MIN as f64) =>
                 {
                     TypedExprAst::Literal(TypedLiteral::I64(value.get() as i64))
+                }
+                (TypedExprAst::Literal(TypedLiteral::String(value)), VarType::F64) => {
+                    // Fold string literals at compile time: valid finite -> F64, otherwise None.
+                    if let Some(parsed) = super::str_to_f64::parse_str_to_f64(&value) {
+                        TypedExprAst::Literal(TypedLiteral::F64(parsed))
+                    } else {
+                        TypedExprAst::Literal(TypedLiteral::None)
+                    }
                 }
                 (ast, target_type) => TypedExprAst::Coerce {
                     target_type,

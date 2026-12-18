@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use cranelift::prelude::{FunctionBuilder, InstBuilder, types};
 
-use super::add::{is_numerical, select_return_type, with_float_fallback};
+use super::add::{select_return_type, with_float_fallback};
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
 use crate::compile::{
     CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
@@ -87,7 +87,7 @@ impl FnCall for MultiplyFnCall {
             .collect::<Result<Vec<_>, _>>()?;
         if typed_args
             .iter()
-            .any(|typed_arg| !is_numerical(typed_arg.return_type))
+            .any(|typed_arg| !typed_arg.return_type.is_numerical())
         {
             return Ok(TypedExpr::none());
         }
@@ -98,6 +98,10 @@ impl FnCall for MultiplyFnCall {
                 args: typed_args.into_boxed_slice(),
             }),
         })
+    }
+
+    fn args(&self) -> &[TypedExpr] {
+        &self.args
     }
 
     fn args_mut(&mut self) -> &mut [TypedExpr] {

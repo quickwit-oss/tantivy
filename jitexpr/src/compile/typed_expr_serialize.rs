@@ -204,7 +204,7 @@ mod tests {
             ),
             (
                 r#"(REGEXP_EXTRACT message "([a-z]+)")"#,
-                r#"[string: REGEXP_EXTRACT [string: message] "([a-z]+)" 0u64]"#,
+                r#"[string: REGEXP_EXTRACT [string: message] "(?:[a-z]+)" 0u64]"#,
             ),
             (
                 r#"(REGEXP_LIKE message "[a-z]+")"#,

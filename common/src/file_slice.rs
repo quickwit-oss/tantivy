@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::{fmt, io};
 
 use async_trait::async_trait;
+#[cfg(feature = "quickwit")]
+use futures_util::stream::{self, BoxStream, StreamExt};
 use ownedbytes::{OwnedBytes, StableDeref};
 
 use crate::{ByteCount, HasLen};
@@ -31,6 +33,20 @@ pub trait FileHandle: 'static + Send + Sync + HasLen + fmt::Debug {
             io::ErrorKind::Unsupported,
             "Async read is not supported.",
         ))
+    }
+
+    /// Streams one complete buffer per range, in input order, including duplicates and empty
+    /// ranges. Backends may coalesce reads but should yield requested bytes as they arrive,
+    /// without buffering an entire merged read. Dropping the stream cancels further reads.
+    /// The default calls `read_bytes_async` for one range at a time. Invalid ranges may panic.
+    #[cfg(feature = "quickwit")]
+    fn stream_ranges(
+        &self,
+        ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
+    ) -> BoxStream<'_, io::Result<OwnedBytes>> {
+        stream::iter(ranges)
+            .then(move |range| self.read_bytes_async(range))
+            .boxed()
     }
 }
 
@@ -214,6 +230,35 @@ impl FileSlice {
         }
     }
 
+    /// Returns the smallest slice covering all of `file_slices`.
+    ///
+    /// Returns `None` if `file_slices` is empty, or if the slices do not share the same
+    /// underlying file handle. Slices share a handle when they are derived (with `slice`,
+    /// `split`, ...) from the same `FileSlice`.
+    ///
+    /// Bytes in the gaps between the slices are part of the result.
+    ///
+    /// Reading the covering slice once, instead of each slice separately, is useful when
+    /// the directory caches reads: later reads of the slices can then be served from the
+    /// cache.
+    pub fn covering_slice(file_slices: &[FileSlice]) -> Option<FileSlice> {
+        let (first_slice, other_slices) = file_slices.split_first()?;
+        let mut start = first_slice.range.start;
+        let mut end = first_slice.range.end;
+        for file_slice in other_slices {
+            // `Arc::ptr_eq` ignores the vtable part of the `dyn FileHandle` pointer.
+            if !Arc::ptr_eq(&first_slice.data, &file_slice.data) {
+                return None;
+            }
+            start = start.min(file_slice.range.start);
+            end = end.max(file_slice.range.end);
+        }
+        Some(FileSlice {
+            data: first_slice.data.clone(),
+            range: start..end,
+        })
+    }
+
     /// Creates an empty FileSlice
     pub fn empty() -> FileSlice {
         const EMPTY_SLICE: &[u8] = &[];
@@ -320,6 +365,17 @@ impl FileHandle for FileSlice {
     async fn read_bytes_async(&self, byte_range: Range<usize>) -> io::Result<OwnedBytes> {
         self.read_bytes_slice_async(byte_range).await
     }
+
+    #[cfg(feature = "quickwit")]
+    fn stream_ranges(
+        &self,
+        ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
+    ) -> BoxStream<'_, io::Result<OwnedBytes>> {
+        let offset = self.range.start;
+        self.data.stream_ranges(Box::new(
+            ranges.map(move |range| offset + range.start..offset + range.end),
+        ))
+    }
 }
 
 impl HasLen for FileSlice {
@@ -386,6 +442,76 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "quickwit")]
+    mod streaming {
+        use std::ops::Range;
+
+        use async_trait::async_trait;
+        use futures_util::FutureExt;
+        use futures_util::stream::{BoxStream, TryStreamExt};
+
+        use super::*;
+        use crate::OwnedBytes;
+
+        fn assert_stream_items(
+            mut stream: BoxStream<'_, io::Result<OwnedBytes>>,
+            expected: &[&[u8]],
+        ) {
+            let mut next = || stream.try_next().now_or_never().unwrap().unwrap();
+            for &item in expected {
+                let bytes = next().expect("missing stream item");
+                assert_eq!(bytes.as_slice(), item);
+            }
+            assert!(next().is_none());
+        }
+
+        #[test]
+        fn nested_slices() {
+            #[derive(Debug)]
+            struct StreamOnlyHandle;
+
+            impl HasLen for StreamOnlyHandle {
+                fn len(&self) -> usize {
+                    8
+                }
+            }
+
+            #[async_trait]
+            impl FileHandle for StreamOnlyHandle {
+                fn read_bytes(&self, _: Range<usize>) -> io::Result<OwnedBytes> {
+                    panic!("expected a streaming read");
+                }
+
+                fn stream_ranges(
+                    &self,
+                    ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
+                ) -> BoxStream<'_, io::Result<OwnedBytes>> {
+                    static BYTES: &[u8] = b"abcdefgh";
+                    BYTES.stream_ranges(ranges)
+                }
+            }
+
+            let inner = FileSlice::new(Arc::new(StreamOnlyHandle)).slice(1..8);
+            let outer = FileSlice::new(Arc::new(inner)).slice(1..6);
+            let ranges = [2..4, 0..1];
+            let stream = outer.stream_ranges(Box::new(ranges.into_iter()));
+            assert_stream_items(stream, &[b"ef", b"c"]);
+        }
+
+        #[test]
+        fn in_memory() {
+            let handles: [Box<dyn FileHandle>; 2] = [
+                Box::new(b"abcdef".as_slice()),
+                Box::new(OwnedBytes::new(b"abcdef".to_vec())),
+            ];
+            for handle in handles {
+                let ranges = [1..4, 6..6, 1..4];
+                let stream = handle.stream_ranges(Box::new(ranges.into_iter()));
+                assert_stream_items(stream, &[b"bcd", b"", b"bcd"]);
+            }
+        }
+    }
+
     #[test]
     fn test_file_slice_trait_slice_len() {
         let blop: &'static [u8] = b"abc";
@@ -436,5 +562,55 @@ mod tests {
     #[should_panic]
     fn test_combine_range_panics() {
         let _ = combine_ranges(3..5, 1..4);
+    }
+
+    #[test]
+    fn test_covering_slice_empty() {
+        assert!(FileSlice::covering_slice(&[]).is_none());
+    }
+
+    #[test]
+    fn test_covering_slice_single_slice() {
+        let file_slice = FileSlice::new(Arc::new(&b"abcdef"[..]));
+        let covering_slice = FileSlice::covering_slice(&[file_slice.slice(1..4)]).unwrap();
+        assert_eq!(covering_slice.read_bytes().unwrap().as_slice(), b"bcd");
+    }
+
+    #[test]
+    fn test_covering_slice_adjacent_slices() {
+        let file_slice = FileSlice::new(Arc::new(&b"abcdef"[..]));
+        let slices = [
+            file_slice.slice(1..2),
+            file_slice.slice(2..4),
+            file_slice.slice(4..5),
+        ];
+        let covering_slice = FileSlice::covering_slice(&slices).unwrap();
+        assert_eq!(covering_slice.read_bytes().unwrap().as_slice(), b"bcde");
+    }
+
+    #[test]
+    fn test_covering_slice_with_gaps_and_any_order() {
+        let file_slice = FileSlice::new(Arc::new(&b"abcdefgh"[..]));
+        let slices = [file_slice.slice(5..6), file_slice.slice(1..2)];
+        let covering_slice = FileSlice::covering_slice(&slices).unwrap();
+        assert_eq!(covering_slice.read_bytes().unwrap().as_slice(), b"bcdef");
+    }
+
+    #[test]
+    fn test_covering_slice_of_nested_slices() {
+        // Slicing a slice keeps the original handle, and offsets stay absolute.
+        let file_slice = FileSlice::new(Arc::new(&b"abcdefgh"[..]));
+        let nested_slice = file_slice.slice(2..8).slice(1..3);
+        let slices = [nested_slice, file_slice.slice(6..7)];
+        let covering_slice = FileSlice::covering_slice(&slices).unwrap();
+        assert_eq!(covering_slice.read_bytes().unwrap().as_slice(), b"defg");
+    }
+
+    #[test]
+    fn test_covering_slice_mismatched_handles() {
+        let file_slice = FileSlice::new(Arc::new(&b"abcdef"[..]));
+        let other_file_slice = FileSlice::new(Arc::new(&b"abcdef"[..]));
+        let slices = [file_slice.slice(0..2), other_file_slice.slice(2..4)];
+        assert!(FileSlice::covering_slice(&slices).is_none());
     }
 }

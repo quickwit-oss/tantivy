@@ -84,7 +84,7 @@ impl FnCall for AddFnCall {
             .collect::<Result<_, _>>()?;
         if typed_args
             .iter()
-            .any(|typed_arg| !is_numerical(typed_arg.return_type))
+            .any(|typed_arg| !typed_arg.return_type.is_numerical())
         {
             return Ok(TypedExpr::none());
         }
@@ -94,6 +94,10 @@ impl FnCall for AddFnCall {
                 args: typed_args.into_boxed_slice(),
             }),
         })
+    }
+
+    fn args(&self) -> &[TypedExpr] {
+        &self.args
     }
 
     fn args_mut(&mut self) -> &mut [TypedExpr] {
@@ -156,10 +160,6 @@ pub(super) fn select_return_type(inferred_types: InferredTypeSet) -> VarType {
         debug_assert!(inferred_types.f64);
         VarType::F64
     }
-}
-
-pub(super) fn is_numerical(var_type: VarType) -> bool {
-    matches!(var_type, VarType::I64 | VarType::U64 | VarType::F64)
 }
 
 impl From<AddFnCall> for FnCallEnum {

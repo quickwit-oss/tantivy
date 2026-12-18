@@ -3,7 +3,9 @@ use std::sync::{Arc, OnceLock};
 
 use cranelift_jit::JITModule;
 
-use super::{CompileError, CompileFnBuilder, StringArena, TypedExpr, TypedVariable};
+#[cfg(test)]
+use super::StringArena;
+use super::{CompileError, CompileFnBuilder, EvalContext, TypedExpr, TypedVariable};
 use crate::types::{VarType, VariableValue};
 
 #[cfg(not(any(
@@ -23,7 +25,7 @@ compile_error!(
 // types.rs, not an interface intended for C callers.
 #[allow(improper_ctypes_definitions)]
 pub(crate) type JitEntry =
-    for<'a> unsafe extern "C" fn(*const VariableValue<'a>, *mut StringArena) -> VariableValue<'a>;
+    for<'a> unsafe extern "C" fn(*const VariableValue<'a>, *mut EvalContext) -> VariableValue<'a>;
 
 /// An expression compiled to native machine code.
 ///
@@ -45,7 +47,7 @@ pub struct CompiledFn {
 // interior mutability. A `CompiledFn` only retains a finalized module to keep its
 // executable allocation alive and never invokes those mutable APIs. Its entry
 // point and the immutable resources referenced by the generated code can be
-// called concurrently when each caller supplies a distinct `StringArena`.
+// called concurrently when each caller supplies a distinct `EvalContext`.
 unsafe impl Sync for CompiledFn {}
 
 impl Drop for CompiledFn {
@@ -88,15 +90,19 @@ impl CompiledFn {
 
     /// Returns the same function, with its result coerced to `f64`.
     ///
-    /// Returns an error if the result type is not `I64`, `U64` or `F64`. For `F64`, returns `self`.
+    /// Returns an error if the result type is not `I64`, `U64`, `F64` or `Str`. For `F64`, returns
+    /// `self`.
+    ///
+    /// A `Str` result is parsed as `f64` (without trimming, folding `-0.0` to `0.0`). The result is
+    /// null if the string cannot be parsed or is not finite.
     ///
     /// The coerced function is compiled on the first call, and memoized.
     pub fn coerce_result_to_f64(self: &Arc<Self>) -> Result<Arc<CompiledFn>, CompileError> {
         let result_type = self.result_type();
         match result_type {
             VarType::F64 => return Ok(Arc::clone(self)),
-            VarType::I64 | VarType::U64 => {}
-            VarType::Bool | VarType::Str | VarType::None => {
+            VarType::I64 | VarType::U64 | VarType::Str => {}
+            VarType::Bool | VarType::None => {
                 return Err(CompileError::UnsupportedCoercion {
                     from_type: result_type,
                     target: VarType::F64,
@@ -111,15 +117,16 @@ impl CompiledFn {
             .clone()
     }
 
-    /// Creates an evaluation context with a private string arena.
+    /// Creates an evaluation context with a private [`EvalContext`].
     pub fn context(self: &Arc<Self>) -> CompiledFnCtx {
         CompiledFnCtx::new(Arc::clone(self))
     }
 
-    /// Evaluates the compiled expression using the supplied string arena.
+    /// Evaluates the compiled expression using the supplied evaluation context.
     ///
-    /// The mutable arena borrow prevents another evaluation from clearing the
-    /// arena while an arena-backed result from this call is still live.
+    /// The mutable context borrow prevents another evaluation from clearing the
+    /// string arena or mutating scratch buffers while a result from this call
+    /// is still live.
     ///
     /// # Safety
     ///
@@ -128,32 +135,32 @@ impl CompiledFn {
     /// slots must use [`VariableValue::none`], and any borrowed strings must
     /// remain alive for the duration of this call.
     ///
-    /// The result cannot outlive the compiled function, the string arena, or
-    /// the passed arguments' lifetime.
+    /// The result cannot outlive the compiled function, the evaluation context,
+    /// or the passed arguments' lifetime.
     #[inline(always)]
-    pub unsafe fn call<'args, 'compiled, 'arena, 'output>(
+    pub unsafe fn call<'args, 'compiled, 'ctx, 'output>(
         &'compiled self,
         args: &[VariableValue<'args>],
-        string_arena: &'arena mut StringArena,
+        eval_context: &'ctx mut EvalContext,
     ) -> VariableValue<'output>
     where
         'args: 'output,
         'compiled: 'output,
-        'arena: 'output,
+        'ctx: 'output,
     {
         debug_assert_eq!(args.len(), self.inputs.len());
         let args: &[VariableValue<'output>] = args;
-        let string_arena = &raw mut *string_arena;
+        let eval_context = &raw mut *eval_context;
         // SAFETY: Guaranteed by the caller. The input, compiled-function, and
-        // arena lifetimes outlive the lifetime selected for the returned value.
-        unsafe { (self.entry)(args.as_ptr(), string_arena) }
+        // context lifetimes outlive the lifetime selected for the returned value.
+        unsafe { (self.entry)(args.as_ptr(), eval_context) }
     }
 }
 
 /// Per-caller mutable state used to evaluate a shared [`CompiledFn`].
 pub struct CompiledFnCtx {
     compiled_fn: Arc<CompiledFn>,
-    pub(crate) string_arena: StringArena,
+    eval_context: EvalContext,
 }
 
 impl CompiledFnCtx {
@@ -161,14 +168,15 @@ impl CompiledFnCtx {
     pub fn new(compiled_fn: Arc<CompiledFn>) -> Self {
         Self {
             compiled_fn,
-            string_arena: StringArena::new(),
+            eval_context: EvalContext::new(),
         }
     }
 
-    /// Evaluates the compiled expression using this context's string arena.
+    /// Evaluates the compiled expression using this context's [`EvalContext`].
     ///
     /// The mutable borrow prevents another evaluation from clearing the string
-    /// arena while an arena-backed result from this call is still live.
+    /// arena or mutating scratch buffers while a result from this call is still
+    /// live.
     ///
     /// # Safety
     ///
@@ -189,13 +197,18 @@ impl CompiledFnCtx {
         'ctx: 'output,
     {
         // SAFETY: Guaranteed by the caller. The context owns both the compiled
-        // function and arena for the lifetime selected for the returned value.
-        unsafe { self.compiled_fn.call(args, &mut self.string_arena) }
+        // function and evaluation context for the lifetime selected for the returned value.
+        unsafe { self.compiled_fn.call(args, &mut self.eval_context) }
     }
 
     /// Returns the shared compiled expression owned by this context.
     pub fn compiled_fn(&self) -> &Arc<CompiledFn> {
         &self.compiled_fn
+    }
+
+    #[cfg(test)]
+    pub(crate) fn string_arena(&self) -> &StringArena {
+        &self.eval_context.string_arena
     }
 }
 

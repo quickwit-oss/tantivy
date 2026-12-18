@@ -6,8 +6,8 @@ use std::net::Ipv6Addr;
 use std::ops::{Bound, RangeInclusive};
 
 use columnar::{
-    BytesColumn, Cardinality, Column, ColumnType, MonotonicallyMappableToU128,
-    MonotonicallyMappableToU64, NumericalType, StrColumn,
+    Cardinality, Column, ColumnType, DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn,
+    MonotonicallyMappableToU128, MonotonicallyMappableToU64, NumericalType,
 };
 use common::bounds::{BoundsRange, TransformBound};
 
@@ -92,8 +92,8 @@ impl Weight for FastFieldRangeWeight {
 
             match typ {
                 Type::Str => {
-                    let Some(str_dict_column): Option<StrColumn> =
-                        reader.fast_fields().str(&field_name)?
+                    let Some(str_dict_column): Option<DictionaryEncodedStrColumn> =
+                        reader.fast_fields().dictionary_encoded_str(&field_name)?
                     else {
                         return Ok(Box::new(EmptyScorer));
                     };
@@ -160,7 +160,8 @@ impl Weight for FastFieldRangeWeight {
             let docset = RangeDocSet::new(value_range, ip_addr_column);
             Ok(Box::new(ConstScorer::new(docset, boost)))
         } else if field_type.is_str() {
-            let Some(str_dict_column): Option<StrColumn> = reader.fast_fields().str(&field_name)?
+            let Some(str_dict_column): Option<DictionaryEncodedStrColumn> =
+                reader.fast_fields().dictionary_encoded_str(&field_name)?
             else {
                 return Ok(Box::new(EmptyScorer));
             };
@@ -178,8 +179,8 @@ impl Weight for FastFieldRangeWeight {
             };
             search_on_u64_ff(column, boost, BoundsRange::new(lower_bound, upper_bound))
         } else if field_type.is_bytes() {
-            let Some(bytes_column): Option<BytesColumn> =
-                reader.fast_fields().bytes(&field_name)?
+            let Some(bytes_column): Option<DictionaryEncodedBytesColumn> =
+                reader.fast_fields().dictionary_encoded_bytes(&field_name)?
             else {
                 return Ok(Box::new(EmptyScorer));
             };
@@ -1517,6 +1518,120 @@ mod tests {
         assert_eq!(count, 2, "Expected 2 documents < [0x00,0x30]");
 
         Ok(())
+    }
+
+    /// A range query on an indexed field with a plain-encoded fast field uses the inverted index:
+    /// plain columns have no term ords for the fast-field range query.
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_range_query_indexed_plain_codec_uses_inverted_index() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::{BytesOptions, STRING};
+
+        let mut schema_builder = Schema::builder();
+        let text_field =
+            schema_builder.add_text_field("text", STRING.set_fast_codec(StrColumnCodec::Plain));
+        let bytes_field = schema_builder.add_bytes_field(
+            "bytes",
+            BytesOptions::default()
+                .set_indexed()
+                .set_fast_codec(StrColumnCodec::Plain),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        for (text, bytes) in [("b", 2u8), ("d", 4u8), ("a", 1u8)] {
+            index_writer
+                .add_document(doc!(text_field => text, bytes_field => vec![bytes]))
+                .unwrap();
+        }
+        index_writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+
+        let text_range_query = RangeQuery::new(
+            Bound::Included(Term::from_field_text(text_field, "a")),
+            Bound::Excluded(Term::from_field_text(text_field, "c")),
+        );
+        assert_eq!(searcher.search(&text_range_query, &Count).unwrap(), 2);
+
+        let bytes_range_query = RangeQuery::new(
+            Bound::Excluded(Term::from_field_bytes(bytes_field, &[1u8])),
+            Bound::Included(Term::from_field_bytes(bytes_field, &[4u8])),
+        );
+        assert_eq!(searcher.search(&bytes_range_query, &Count).unwrap(), 2);
+    }
+
+    /// On a fast-only field, there is no inverted index to fall back on: a range query on a
+    /// plain-encoded field returns an error, for text and bytes. The same query works on a
+    /// dictionary-encoded field.
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_range_query_fast_only_plain_codec_returns_error() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::{BytesOptions, TextOptions};
+        use crate::TantivyError;
+
+        let mut schema_builder = Schema::builder();
+        let plain_text = schema_builder.add_text_field(
+            "plain_text",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let plain_bytes = schema_builder.add_bytes_field(
+            "plain_bytes",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dictionary_text = schema_builder.add_text_field(
+            "dictionary_text",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Dictionary),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        for (text, bytes) in [("a", 1u8), ("b", 2u8), ("d", 4u8)] {
+            index_writer
+                .add_document(doc!(
+                    plain_text => text,
+                    plain_bytes => vec![bytes],
+                    dictionary_text => text,
+                ))
+                .unwrap();
+        }
+        index_writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+
+        let text_range = |field: Field| {
+            RangeQuery::new(
+                Bound::Included(Term::from_field_text(field, "a")),
+                Bound::Included(Term::from_field_text(field, "c")),
+            )
+        };
+        let bytes_range = RangeQuery::new(
+            Bound::Included(Term::from_field_bytes(plain_bytes, &[1u8])),
+            Bound::Included(Term::from_field_bytes(plain_bytes, &[3u8])),
+        );
+        let plain_queries = [
+            ("plain_text", text_range(plain_text)),
+            ("plain_bytes", bytes_range),
+        ];
+        for (field_name, query) in plain_queries {
+            let error = searcher.search(&query, &Count).unwrap_err();
+            let TantivyError::InvalidArgument(message) = &error else {
+                panic!("expected an invalid argument error for {field_name}, got {error:?}");
+            };
+            assert_eq!(
+                message,
+                &format!(
+                    "the fast field `{field_name}` uses the plain codec, which is not supported \
+                     by this operation"
+                )
+            );
+        }
+        assert_eq!(
+            searcher
+                .search(&text_range(dictionary_text), &Count)
+                .unwrap(),
+            2
+        );
     }
 }
 

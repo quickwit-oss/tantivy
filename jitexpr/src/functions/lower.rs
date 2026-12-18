@@ -39,13 +39,7 @@ impl FnCall for LowerFnCall {
         target_type: InferredTypeSet,
         inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
     ) -> Result<InferredTypeSet, TypeError> {
-        if target_type.intersect(InferredTypeSet::STRING).is_none() {
-            return Err(TypeError::WrongFunctionReturnType {
-                function: Function::Lower,
-                expected: target_type,
-                got: InferredTypeSet::STRING,
-            });
-        }
+        let return_type = super::infer_str_return_type(Function::Lower, target_type)?;
         if args.len() != 1 {
             return Err(TypeError::InvalidNumberOfArguments {
                 function: Function::Lower,
@@ -54,7 +48,7 @@ impl FnCall for LowerFnCall {
             });
         }
         crate::ast::infer_types_aux(&args[0], InferredTypeSet::STRING, inferred_types)?;
-        Ok(InferredTypeSet::STRING)
+        Ok(return_type)
     }
 
     fn call_with_types(
@@ -72,6 +66,10 @@ impl FnCall for LowerFnCall {
             return_type: VarType::Str,
             ast: TypedExprAst::from_fn_call(LowerFnCall { arg: Box::new(arg) }),
         })
+    }
+
+    fn args(&self) -> &[TypedExpr] {
+        std::slice::from_ref(&self.arg)
     }
 
     fn args_mut(&mut self) -> &mut [TypedExpr] {
@@ -285,7 +283,7 @@ mod tests {
         let output = unsafe { compiled.call(&input) };
 
         assert_eq!(unsafe { output.as_bool() }, Some(false));
-        assert_eq!(compiled.string_arena.used_bytes(), 11);
+        assert_eq!(compiled.string_arena().used_bytes(), 11);
     }
 
     #[test]
@@ -299,7 +297,7 @@ mod tests {
         let output = unsafe { compiled.call(&input) };
 
         assert_eq!(unsafe { output.as_str() }, None);
-        assert_eq!(compiled.string_arena.used_bytes(), 0);
+        assert_eq!(compiled.string_arena().used_bytes(), 0);
     }
 
     #[test]
@@ -316,12 +314,12 @@ mod tests {
                 STRING_ARENA_CAPACITY
             );
         }
-        assert_eq!(compiled.string_arena.used_bytes(), STRING_ARENA_CAPACITY);
+        assert_eq!(compiled.string_arena().used_bytes(), STRING_ARENA_CAPACITY);
 
         {
             let output = unsafe { compiled.call(&[VariableValue::some("ABC")]) };
             assert_eq!(unsafe { output.as_str() }, Some("abc"));
         }
-        assert_eq!(compiled.string_arena.used_bytes(), 3);
+        assert_eq!(compiled.string_arena().used_bytes(), 3);
     }
 }

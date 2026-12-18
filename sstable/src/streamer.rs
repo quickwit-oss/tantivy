@@ -3,7 +3,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::ops::Bound;
 
-use common::{KeyTracking, WithoutKeys};
+use common::{ByteCount, KeyTracking, WithoutKeys};
 use tantivy_fst::Automaton;
 use tantivy_fst::automaton::AlwaysMatch;
 
@@ -166,10 +166,11 @@ where
             .await
     }
 
-    fn into_stream_given_delta_reader(
+    /// Searches the supplied blocks. The stream owns the reader and does not borrow the dictionary.
+    pub fn into_stream_from_delta_reader(
         self,
         delta_reader: DeltaReader<<TSSTable as SSTable>::ValueReader>,
-    ) -> io::Result<Streamer<'a, TSSTable, A, K>> {
+    ) -> io::Result<Streamer<'static, TSSTable, A, K>> {
         let start_state = self.automaton.start();
         let start_key = bound_as_byte_slice(&self.lower);
 
@@ -216,14 +217,43 @@ where
         merge_holes_under_bytes: usize,
     ) -> io::Result<Streamer<'a, TSSTable, A, K>> {
         let delta_reader = self.delta_reader_async(merge_holes_under_bytes).await?;
-        self.into_stream_given_delta_reader(delta_reader)
+        self.into_stream_from_delta_reader(delta_reader)
     }
 
     /// Creates the stream corresponding to the range
     /// of terms defined using the `StreamerBuilder`.
     pub fn into_stream(self) -> io::Result<Streamer<'a, TSSTable, A, K>> {
         let delta_reader = self.delta_reader()?;
-        self.into_stream_given_delta_reader(delta_reader)
+        self.into_stream_from_delta_reader(delta_reader)
+    }
+
+    /// Returns the size of the terms of the stream, decoded and concatenated, capped at `limit`.
+    ///
+    /// Only the terms the stream returns are counted: the bounds and the automaton are applied.
+    ///
+    /// Returns `limit` if the size is greater than `limit`. The blocks after that point are not
+    /// read, so the cost of a call is bounded by `limit`.
+    pub fn size_uncompressed_up_to(self, limit_byte_count: ByteCount) -> io::Result<ByteCount> {
+        let limit = limit_byte_count.get_bytes();
+        // The stream applies the bounds and the automaton. It does not need to rebuild the keys:
+        // the length of a key is known from its delta.
+        let builder_without_keys: StreamerBuilder<'a, TSSTable, A, WithoutKeys> = StreamerBuilder {
+            term_dict: self.term_dict,
+            automaton: self.automaton,
+            lower: self.lower,
+            upper: self.upper,
+            limit: self.limit,
+            _key_tracking: PhantomData,
+        };
+        let mut streamer = builder_without_keys.into_stream()?;
+        let mut len: u64 = 0;
+        while streamer.advance() {
+            len += streamer.current_key_len() as u64;
+            if len > limit {
+                return Ok(limit_byte_count);
+            }
+        }
+        Ok(ByteCount::from(len))
     }
 }
 
@@ -277,6 +307,21 @@ where
     TSSTable: SSTable,
     K: KeyTracking,
 {
+    /// Returns the automaton for use with the next batch of blocks.
+    pub fn into_automaton(self) -> A {
+        self.automaton
+    }
+
+    /// Returns the length of the current key, without rebuilding it.
+    ///
+    /// Precondition: the last call to `advance` returned true. The delta reader is then
+    /// positioned on the current key, which is `common_prefix_len` bytes of the previous key
+    /// followed by the suffix.
+    #[inline]
+    fn current_key_len(&self) -> usize {
+        self.delta_reader.common_prefix_len() + self.delta_reader.suffix_len()
+    }
+
     #[inline(always)]
     fn advance_delta_reader(&mut self) -> bool {
         if !self.delta_reader.advance().unwrap() {
@@ -518,7 +563,7 @@ where
 mod tests {
     use std::io;
 
-    use common::OwnedBytes;
+    use common::{ByteCount, OwnedBytes};
 
     use crate::{Dictionary, MonotonicU64SSTable};
 
@@ -531,6 +576,67 @@ mod tests {
         let buffer = dict_builder.finish()?;
         let owned_bytes = OwnedBytes::new(buffer);
         Dictionary::from_bytes(owned_bytes)
+    }
+
+    #[test]
+    fn test_size_uncompressed_up_to() {
+        let dict = create_test_dictionary().unwrap();
+        // "abaisance" + "abalation" + "abalienate" + "abandon"
+        let expected_num_bytes: u64 = 9 + 9 + 10 + 7;
+        let exact_limit = ByteCount::from(expected_num_bytes);
+        assert_eq!(
+            dict.range().size_uncompressed_up_to(exact_limit).unwrap(),
+            exact_limit
+        );
+        let below_limit = ByteCount::from(expected_num_bytes - 1);
+        assert_eq!(
+            dict.range().size_uncompressed_up_to(below_limit).unwrap(),
+            below_limit
+        );
+        let no_limit = ByteCount::from(u64::MAX);
+        // "abalation" + "abalienate"
+        assert_eq!(
+            dict.range()
+                .ge("abalation")
+                .lt("abandon")
+                .size_uncompressed_up_to(no_limit)
+                .unwrap(),
+            ByteCount::from(9u64 + 10)
+        );
+        // "abalation" + "abandon"
+        let ends_with_on = tantivy_fst::Regex::new(".*on").unwrap();
+        assert_eq!(
+            dict.search(ends_with_on)
+                .size_uncompressed_up_to(no_limit)
+                .unwrap(),
+            ByteCount::from(9u64 + 7)
+        );
+        // Bounds and automaton together: "abalation".
+        let ends_with_on = tantivy_fst::Regex::new(".*on").unwrap();
+        assert_eq!(
+            dict.search(ends_with_on)
+                .lt("abandon")
+                .size_uncompressed_up_to(no_limit)
+                .unwrap(),
+            ByteCount::from(9u64)
+        );
+        // Capped at the limit.
+        assert_eq!(
+            dict.range()
+                .ge("abalation")
+                .size_uncompressed_up_to(ByteCount::from(5u64))
+                .unwrap(),
+            ByteCount::from(5u64)
+        );
+        // No term in the range.
+        assert_eq!(
+            dict.range()
+                .gt("abaisance")
+                .lt("abal")
+                .size_uncompressed_up_to(no_limit)
+                .unwrap(),
+            ByteCount::from(0u64)
+        );
     }
 
     #[test]

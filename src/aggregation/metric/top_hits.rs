@@ -291,32 +291,24 @@ impl TopHitsAggregationReq {
                             .values_for_doc(doc_id)
                             .map(FastFieldValue::F64)
                             .collect::<Vec<_>>(),
-                        DynamicColumn::Bytes(accessor) => accessor
-                            .term_ords(doc_id)
-                            .map(|term_ord| {
-                                let mut buffer = vec![];
-                                assert!(
-                                    accessor
-                                        .ord_to_bytes(term_ord, &mut buffer)
-                                        .expect("could not read term dictionary"),
-                                    "term corresponding to term_ord does not exist"
-                                );
-                                FastFieldValue::Bytes(buffer)
-                            })
-                            .collect::<Vec<_>>(),
-                        DynamicColumn::Str(accessor) => accessor
-                            .term_ords(doc_id)
-                            .map(|term_ord| {
-                                let mut buffer = vec![];
-                                assert!(
-                                    accessor
-                                        .ord_to_bytes(term_ord, &mut buffer)
-                                        .expect("could not read term dictionary"),
-                                    "term corresponding to term_ord does not exist"
-                                );
-                                FastFieldValue::Str(String::from_utf8(buffer).unwrap())
-                            })
-                            .collect::<Vec<_>>(),
+                        DynamicColumn::Bytes(accessor) => {
+                            let mut values = Vec::new();
+                            accessor
+                                .for_each_value(doc_id, |value| {
+                                    values.push(FastFieldValue::Bytes(value.to_vec()))
+                                })
+                                .expect("could not read bytes column");
+                            values
+                        }
+                        DynamicColumn::Str(accessor) => {
+                            let mut values = Vec::new();
+                            accessor
+                                .for_each_value(doc_id, |value| {
+                                    values.push(FastFieldValue::Str(value.to_string()))
+                                })
+                                .expect("could not read str column");
+                            values
+                        }
                         DynamicColumn::Bool(accessor) => accessor
                             .values_for_doc(doc_id)
                             .map(FastFieldValue::Bool)
@@ -329,28 +321,6 @@ impl TopHitsAggregationReq {
                             .values_for_doc(doc_id)
                             .map(FastFieldValue::Date)
                             .collect::<Vec<_>>(),
-                        DynamicColumn::PlainBytes(accessor) => {
-                            let mut values = Vec::new();
-                            accessor
-                                .reader()
-                                .for_each_value(doc_id, |value| {
-                                    values.push(FastFieldValue::Bytes(value.to_vec()))
-                                })
-                                .expect("could not read plain column");
-                            values
-                        }
-                        DynamicColumn::PlainStr(accessor) => {
-                            let mut values = Vec::new();
-                            let mut reader = accessor.reader();
-                            for value_idx in accessor.column_index().value_row_ids(doc_id) {
-                                let mut value = String::new();
-                                reader
-                                    .append_str_value(value_idx, &mut value)
-                                    .expect("could not read plain column");
-                                values.push(FastFieldValue::Str(value));
-                            }
-                            values
-                        }
                     })
                     .collect();
 
@@ -965,5 +935,100 @@ mod tests {
     #[test]
     fn test_aggregation_top_hits_multi_segment() -> crate::Result<()> {
         test_aggregation_top_hits(false)
+    }
+    /// Runs a top_hits aggregation returning the doc value fields of a text and a bytes field
+    /// that use `codec`.
+    ///
+    /// Two segments, merged into one if `merge_segments` is true. One doc has two values, one doc
+    /// has no value.
+    fn top_hits_doc_value_fields(codec: columnar::StrColumnCodec, merge_segments: bool) -> Value {
+        use crate::schema::{BytesOptions, Schema, TextOptions, FAST};
+        use crate::IndexWriter;
+
+        let mut schema_builder = Schema::builder();
+        let num_field = schema_builder.add_u64_field("num", FAST);
+        let text_field =
+            schema_builder.add_text_field("text", TextOptions::default().set_fast_codec(codec));
+        let bytes_field =
+            schema_builder.add_bytes_field("bytes", BytesOptions::default().set_fast_codec(codec));
+        let index = crate::Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer
+            .add_document(doc!(num_field => 0u64, text_field => "b", bytes_field => b"b".to_vec()))
+            .unwrap();
+        index_writer
+            .add_document(doc!(
+                num_field => 1u64,
+                text_field => "c",
+                text_field => "a",
+                bytes_field => b"c".to_vec(),
+                bytes_field => b"a".to_vec(),
+            ))
+            .unwrap();
+        index_writer.commit().unwrap();
+        index_writer.add_document(doc!(num_field => 2u64)).unwrap();
+        index_writer
+            .add_document(
+                doc!(num_field => 3u64, text_field => "", bytes_field => Vec::<u8>::new()),
+            )
+            .unwrap();
+        index_writer.commit().unwrap();
+        if merge_segments {
+            let segment_ids = index.searchable_segment_ids().unwrap();
+            index_writer.merge(&segment_ids).wait().unwrap();
+            index_writer.wait_merging_threads().unwrap();
+        }
+
+        let agg_req: Aggregations = serde_json::from_value(json!({
+            "top_hits_req": {
+                "top_hits": {
+                    "size": 4,
+                    "sort": [{ "num": "asc" }],
+                    "docvalue_fields": ["text", "bytes"],
+                }
+            }
+        }))
+        .unwrap();
+        let collector = AggregationCollector::from_aggs(agg_req, Default::default());
+        let searcher = index.reader().unwrap().searcher();
+        assert_eq!(
+            searcher.segment_readers().len(),
+            if merge_segments { 1 } else { 2 }
+        );
+        let agg_res: AggregationResults = searcher.search(&AllQuery, &collector).unwrap();
+        serde_json::to_value(agg_res).unwrap()["top_hits_req"].clone()
+    }
+
+    fn expected_top_hits_doc_value_fields() -> Value {
+        // Bytes are base64 encoded: "Yg==" is "b", "Yw==" is "c", "YQ==" is "a".
+        json!({
+            "hits": [
+                { "sort": [0], "docvalue_fields": { "text": ["b"], "bytes": ["Yg=="] } },
+                // Multivalued: the values keep their insertion order.
+                { "sort": [1], "docvalue_fields": { "text": ["c", "a"], "bytes": ["Yw==", "YQ=="] } },
+                // No value.
+                { "sort": [2], "docvalue_fields": { "text": [], "bytes": [] } },
+                // An empty value.
+                { "sort": [3], "docvalue_fields": { "text": [""], "bytes": [""] } },
+            ]
+        })
+    }
+
+    #[test]
+    fn test_top_hits_doc_value_fields_dictionary_encoded() {
+        for merge_segments in [false, true] {
+            let res =
+                top_hits_doc_value_fields(columnar::StrColumnCodec::Dictionary, merge_segments);
+            assert_eq!(res, expected_top_hits_doc_value_fields());
+        }
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_top_hits_doc_value_fields_plain() {
+        for merge_segments in [false, true] {
+            let res = top_hits_doc_value_fields(columnar::StrColumnCodec::Plain, merge_segments);
+            assert_eq!(res, expected_top_hits_doc_value_fields());
+        }
     }
 }

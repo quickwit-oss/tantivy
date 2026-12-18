@@ -78,6 +78,10 @@ impl FnCall for ConcatFnCall {
         })
     }
 
+    fn args(&self) -> &[TypedExpr] {
+        self.arguments.args()
+    }
+
     fn args_mut(&mut self) -> &mut [TypedExpr] {
         self.arguments.args_mut()
     }
@@ -112,13 +116,7 @@ pub(super) fn infer_join_types<'a>(
     target_type: InferredTypeSet,
     inferred_types: &mut HashMap<&'a str, InferredTypeSet>,
 ) -> Result<InferredTypeSet, TypeError> {
-    if target_type.intersect(InferredTypeSet::STRING).is_none() {
-        return Err(TypeError::WrongFunctionReturnType {
-            function,
-            expected: target_type,
-            got: InferredTypeSet::STRING,
-        });
-    }
+    let return_type = super::infer_str_return_type(function, target_type)?;
     if args.len() < 4 {
         return Err(TypeError::InvalidNumberOfArguments {
             function,
@@ -129,7 +127,7 @@ pub(super) fn infer_join_types<'a>(
     for arg in args {
         crate::ast::infer_types_aux(arg, InferredTypeSet::STRING, inferred_types)?;
     }
-    Ok(InferredTypeSet::STRING)
+    Ok(return_type)
 }
 
 pub(super) fn apply_join_types(
@@ -172,6 +170,10 @@ pub(super) fn apply_join_types(
 }
 
 impl JoinArguments {
+    pub(super) fn args(&self) -> &[TypedExpr] {
+        &self.values
+    }
+
     pub(super) fn args_mut(&mut self) -> &mut [TypedExpr] {
         &mut self.values
     }

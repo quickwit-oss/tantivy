@@ -71,7 +71,7 @@ pub(crate) use self::neq::NeqFnCall;
 pub(crate) use self::not::NotFnCall;
 pub(crate) use self::or::OrFnCall;
 pub(crate) use self::pow::PowFnCall;
-pub(crate) use self::regexp_extract::RegexpExtractFnCall;
+pub(crate) use self::regexp_extract::{RegexpExtractFnCall, SharedRegexMatches};
 pub(crate) use self::regexp_like::RegexpLikeFnCall;
 pub(crate) use self::right::RightFnCall;
 pub(crate) use self::round::RoundFnCall;
@@ -415,6 +415,44 @@ impl Function {
     }
 }
 
+/// Return type of a string function for `target_type`: `STRING`, or `F64` if the target accepts
+/// `f64` but not strings (`CompileFnBuilder::apply_types` then coerces the result to `f64`).
+pub(super) fn infer_str_return_type(
+    function: Function,
+    target_type: InferredTypeSet,
+) -> Result<InferredTypeSet, TypeError> {
+    if target_type.string {
+        Ok(InferredTypeSet::STRING)
+    } else if target_type.f64 {
+        Ok(InferredTypeSet::F64)
+    } else {
+        Err(TypeError::WrongFunctionReturnType {
+            function,
+            expected: target_type,
+            got: InferredTypeSet::STRING,
+        })
+    }
+}
+
+/// Return type of a function computing an `i64` for `target_type`: `I64`, or `F64` if the target
+/// accepts `f64` but not `i64` (`CompileFnBuilder::apply_types` then widens the result).
+pub(super) fn infer_i64_return_type(
+    function: Function,
+    target_type: InferredTypeSet,
+) -> Result<InferredTypeSet, TypeError> {
+    if target_type.i64 {
+        Ok(InferredTypeSet::I64)
+    } else if target_type.f64 {
+        Ok(InferredTypeSet::F64)
+    } else {
+        Err(TypeError::WrongFunctionReturnType {
+            function,
+            expected: target_type,
+            got: InferredTypeSet::I64.union(InferredTypeSet::F64),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FnCallEnum {
     Abs(AbsFnCall),
@@ -498,6 +536,49 @@ impl FnCallEnum {
             FnCallEnum::TextJoin(call) => call.serialize(formatter),
             FnCallEnum::Trim(call) => call.serialize(formatter),
             FnCallEnum::Upper(call) => call.serialize(formatter),
+        }
+    }
+
+    pub(crate) fn args(&self) -> &[TypedExpr] {
+        match self {
+            FnCallEnum::Abs(call) => call.args(),
+            FnCallEnum::And(call) => call.args(),
+            FnCallEnum::Ceil(call) => call.args(),
+            FnCallEnum::Concat(call) => call.args(),
+            FnCallEnum::Add(call) => call.args(),
+            FnCallEnum::Divide(call) => call.args(),
+            FnCallEnum::Eq(call) => call.args(),
+            FnCallEnum::Floor(call) => call.args(),
+            FnCallEnum::Gt(call) => call.args(),
+            FnCallEnum::GtEq(call) => call.args(),
+            FnCallEnum::If(call) => call.args(),
+            FnCallEnum::IntMod(call) => call.args(),
+            FnCallEnum::Left(call) => call.args(),
+            FnCallEnum::Lt(call) => call.args(),
+            FnCallEnum::LtEq(call) => call.args(),
+            FnCallEnum::IsNull(call) => call.args(),
+            FnCallEnum::IsNotNull(call) => call.args(),
+            FnCallEnum::Lower(call) => call.args(),
+            FnCallEnum::Max(call) => call.args(),
+            FnCallEnum::Min(call) => call.args(),
+            FnCallEnum::Multiply(call) => call.args(),
+            FnCallEnum::Neq(call) => call.args(),
+            FnCallEnum::Not(call) => call.args(),
+            FnCallEnum::Or(call) => call.args(),
+            FnCallEnum::Pow(call) => call.args(),
+            FnCallEnum::Sqrt(call) => call.args(),
+            FnCallEnum::RegexpExtract(call) => call.args(),
+            FnCallEnum::RegexpLike(call) => call.args(),
+            FnCallEnum::Right(call) => call.args(),
+            FnCallEnum::Round(call) => call.args(),
+            FnCallEnum::SplitAfter(call) => call.args(),
+            FnCallEnum::SplitBefore(call) => call.args(),
+            FnCallEnum::Subtract(call) => call.args(),
+            FnCallEnum::Substring(call) => call.args(),
+            FnCallEnum::SubstringCount(call) => call.args(),
+            FnCallEnum::TextJoin(call) => call.args(),
+            FnCallEnum::Trim(call) => call.args(),
+            FnCallEnum::Upper(call) => call.args(),
         }
     }
 
@@ -733,12 +814,13 @@ pub(crate) trait FnCall: std::fmt::Debug + Into<FnCallEnum> {
     where
         Self: Sized;
 
-    /// Returns the typed child expressions that participate in recursive AST passes.
+    /// Returns the typed child expressions that participate in recursive AST passes
+    /// (e.g. variable-slot assignment and `REGEXP_EXTRACT` match deduplication).
     ///
-    /// This is only used, to assign and deduplicate variable input slots. Compile-time
-    /// configuration stored directly on a call does not need to be returned.
-    ///
-    /// Today this is only used as a cheap visitor to allocate variable ids.
+    /// Compile-time configuration stored directly on a call does not need to be returned.
+    fn args(&self) -> &[TypedExpr];
+
+    /// Mutable counterpart to [`FnCall::args`] for in-place recursive AST passes.
     fn args_mut(&mut self) -> &mut [TypedExpr];
 
     /// Serializes the function name and its normalized typed arguments.
@@ -874,5 +956,29 @@ mod tests {
                 expected: VarType::Str,
             })
         ));
+    }
+
+    #[test]
+    fn test_str_fn_coerces_to_f64_for_numerical_target() {
+        let string_expr = crate::ast::deserialize(r#"(REGEXP_EXTRACT msg "(\\d+)" 1u64)"#).unwrap();
+        let vars =
+            crate::ast::infer_types_with_target(&string_expr, InferredTypeSet::NUMERICAL).unwrap();
+        assert_eq!(vars.get("msg"), Some(&InferredTypeSet::STRING));
+        // Not coerced for non-f64 targets.
+        assert!(
+            crate::ast::infer_types_with_target(&string_expr, InferredTypeSet::BOOLEAN).is_err()
+        );
+
+        // Bare variable is constrained to NUMERICAL, not STRING.
+        let variable_expr = UntypedExpr::variable("a");
+        let vars = crate::ast::infer_types_with_target(&variable_expr, InferredTypeSet::NUMERICAL)
+            .unwrap();
+        assert_eq!(vars.get("a"), Some(&InferredTypeSet::NUMERICAL));
+
+        // Mixed expression infers msg as STRING.
+        let mixed_expr =
+            crate::ast::deserialize(r#"(ADD (REGEXP_EXTRACT msg "(\\d+)" 1u64) 1i64)"#).unwrap();
+        let vars = crate::ast::infer_types(&mixed_expr).unwrap();
+        assert_eq!(vars.get("msg"), Some(&InferredTypeSet::STRING));
     }
 }

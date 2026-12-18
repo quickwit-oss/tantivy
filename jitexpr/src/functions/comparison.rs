@@ -67,13 +67,56 @@ pub(super) fn apply_types(
     args: &[UntypedExpr],
     context: &mut CompileFnBuilder<'_, '_>,
 ) -> Result<Box<[TypedExpr]>, CompileError> {
-    args.iter()
-        .map(|arg| match arg {
-            UntypedExpr::Literal(literal) => context.apply_types(arg, literal.types()),
-            _ => context.apply_types(arg, ORDERED_TYPES),
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Vec::into_boxed_slice)
+    let mut apply = |arg: &UntypedExpr| match arg {
+        UntypedExpr::Literal(literal) => context.apply_types(arg, literal.types()),
+        _ => context.apply_types(arg, ORDERED_TYPES),
+    };
+    let lhs = apply(&args[0])?;
+    let rhs = apply(&args[1])?;
+    // Coerce a string-function operand to F64 when compared against a number.
+    Ok(coerce_str_fn_against_number(args, lhs, rhs))
+}
+
+/// Returns true if the value of `expr` is computed by a function call: false for a variable or a
+/// literal, and for an `IF` only selecting variables or literals.
+pub(super) fn is_function_result(expr: &UntypedExpr) -> bool {
+    match expr {
+        UntypedExpr::FnCall {
+            function: Function::If,
+            args,
+        } => args.iter().skip(1).any(is_function_result),
+        UntypedExpr::FnCall { .. } => true,
+        UntypedExpr::Literal(_) | UntypedExpr::Variable(_) => false,
+    }
+}
+
+/// When comparing a string-returning function call against a numeric operand, coerces the string
+/// function result to `F64` so e.g. `(GT (REGEXP_EXTRACT msg ...) 20f64)` and
+/// `(EQ (REGEXP_EXTRACT msg ...) 30i64)` compare numerically.
+///
+/// String literals (`"30"`) and bare `Str` variables are left untouched so `(EQ 1i64 "1")` stays
+/// `false` and mixed-type columns are not hijacked.
+pub(super) fn coerce_str_fn_against_number(
+    untyped_args: &[UntypedExpr],
+    lhs: TypedExpr,
+    rhs: TypedExpr,
+) -> Box<[TypedExpr]> {
+    let lhs_str_fn = is_function_result(&untyped_args[0]) && lhs.return_type == VarType::Str;
+    let rhs_str_fn = is_function_result(&untyped_args[1]) && rhs.return_type == VarType::Str;
+    // Snapshot numericness before coercing so two Str operands never coerce each other.
+    let lhs_num = lhs.return_type.is_numerical();
+    let rhs_num = rhs.return_type.is_numerical();
+    let lhs = if lhs_str_fn && rhs_num {
+        lhs.coerce(VarType::F64)
+    } else {
+        lhs
+    };
+    let rhs = if rhs_str_fn && lhs_num {
+        rhs.coerce(VarType::F64)
+    } else {
+        rhs
+    };
+    Box::new([lhs, rhs])
 }
 
 pub(super) fn lower(
@@ -100,7 +143,7 @@ pub(super) fn lower(
             &[lhs_ptr, lhs.string_len, rhs_ptr, rhs.string_len],
         );
         compare_ordering(builder.inst_results(call)[0], comparison, builder)
-    } else if is_numerical(lhs_type) && is_numerical(rhs_type) {
+    } else if lhs_type.is_numerical() && rhs_type.is_numerical() {
         lower_numeric(lhs, lhs_type, rhs, rhs_type, comparison, context, builder)
     } else {
         builder.ins().iconst(types::I8, 0)
@@ -217,10 +260,6 @@ fn compare_ordering(
         .ins()
         .icmp_imm_s(comparison.ordering_cc(), ordering, 0);
     builder.ins().band(ordered, relation)
-}
-
-fn is_numerical(var_type: VarType) -> bool {
-    matches!(var_type, VarType::I64 | VarType::U64 | VarType::F64)
 }
 
 impl OrderedComparison {

@@ -12,6 +12,7 @@ agg_bench
 .DS_Store
 *.bk
 .idea
+.zed
 trace.dat
 cargo-timing*
 control

@@ -35,6 +35,10 @@ use crate::{SegmentReader, TantivyError};
 ///   always fail.
 /// - If the expression does not produce an accepted type on a given segment, the source has no
 ///   value on that segment.
+/// - If the expression can only return a string (e.g. `REGEXP_EXTRACT`), and the aggregation
+///   accepts `f64` but not strings (e.g. `stats`, `histogram`), the string is parsed as `f64`
+///   (without trimming, folding parsed `-0.0` to `0.0`). The doc has no value if the string cannot
+///   be parsed, or is not finite.
 ///
 /// # Values
 ///
@@ -52,13 +56,23 @@ use crate::{SegmentReader, TantivyError};
 #[derive(Clone, Debug)]
 pub struct JitExprValueSourceProvider {
     expression: UntypedExpr,
+    /// Fast fields read by `expression`, extracted during type inference.
+    input_fields: Vec<String>,
 }
 
 impl JitExprValueSourceProvider {
     /// Creates a provider. Returns an error if the expression is not well typed.
     pub fn new(expression: UntypedExpr) -> Result<JitExprValueSourceProvider, TypeError> {
-        infer_types(&expression)?;
-        Ok(JitExprValueSourceProvider { expression })
+        let inferred_types = infer_types(&expression)?;
+        let mut input_fields: Vec<String> = inferred_types
+            .into_keys()
+            .map(|variable_name| variable_name.to_string())
+            .collect();
+        input_fields.sort();
+        Ok(JitExprValueSourceProvider {
+            expression,
+            input_fields,
+        })
     }
 
     /// Returns the expression evaluated by this provider.
@@ -110,7 +124,7 @@ impl JitExprValueSourceProvider {
             column_handles.insert(variable_name, handle);
         }
 
-        let compiled_fn: Arc<CompiledFn> = reader
+        let mut compiled_fn: Arc<CompiledFn> = reader
             .index()
             .expr_compilation_cache()
             .compile(&self.expression, &variable_types)
@@ -120,6 +134,19 @@ impl JitExprValueSourceProvider {
                     self.expression
                 ))
             })?;
+        // `compile` uses `ALL` as target type, so a root string expression (e.g. `REGEXP_EXTRACT`)
+        // still returns `Str`. Coerce it to `f64` when the aggregation expects a number.
+        if compiled_fn.result_type() == VarType::Str && target_types.f64 && !target_types.string {
+            // Memoized on the cached compiled function.
+            compiled_fn = compiled_fn
+                .coerce_result_to_f64()
+                .map_err(|compile_error| {
+                    TantivyError::InternalError(format!(
+                        "the coercion of the expression `{}` to f64 failed: {compile_error}",
+                        self.expression
+                    ))
+                })?;
+        }
 
         let Some(column_type) = column_type_for_result_type(compiled_fn.result_type()) else {
             // The expression is null for all of the docs of the segment.
@@ -200,6 +227,10 @@ impl ValueSourceProvider for JitExprValueSourceProvider {
         };
         Ok(Some(source))
     }
+
+    fn fast_field_names(&self) -> &[String] {
+        &self.input_fields
+    }
 }
 
 /// Returns the handle of the first column of `name` with a type in `accepted_types`.
@@ -276,7 +307,8 @@ fn column_type_for_result_type(result_type: VarType) -> Option<ColumnType> {
 /// with a type the aggregation does not accept, the aggregation would use the fast field with the
 /// same name instead.
 ///
-/// A `Str` source is an empty `StrColumn`, so that it has an (empty) term dictionary.
+/// A `Str` source is an empty `DictionaryEncodedStrColumn`, so that it has an (empty) term
+/// dictionary.
 fn empty_source(
     reader: &SegmentReader,
     mut column_type: ColumnType,
@@ -539,8 +571,8 @@ mod tests {
         let index = create_index();
         let err = try_run_agg(
             &index,
-            &[("#upper", "(UPPER label)")],
-            json!({ "s": { "stats": { "field": "#upper" } } }),
+            &[("#is_null", "(IS_NULL label)")],
+            json!({ "s": { "stats": { "field": "#is_null" } } }),
         )
         .unwrap_err();
         assert!(err.to_string().contains("cannot produce"), "{err}");
@@ -552,6 +584,294 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("cannot produce"), "{err}");
+    }
+
+    /// Two segments, with a `msg` text field. Only "latency=12" and "latency=30" hold a number.
+    fn create_latency_index() -> Index {
+        let mut schema_builder = Schema::builder();
+        let msg = schema_builder.add_text_field("msg", STRING | FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer.add_document(doc!(msg => "latency=12")).unwrap();
+        writer.add_document(doc!(msg => "latency=abc")).unwrap();
+        writer.add_document(doc!()).unwrap();
+        writer.commit().unwrap();
+        writer.add_document(doc!(msg => "latency=30")).unwrap();
+        writer.add_document(doc!(msg => "no latency")).unwrap();
+        writer.commit().unwrap();
+        index
+    }
+
+    const LATENCY_FIELD: (&str, &str) =
+        ("#latency", r#"(REGEXP_EXTRACT msg "latency=(\\w+)" 1u64)"#);
+
+    #[test]
+    fn test_str_jitexpr_field_is_parsed_as_f64_in_metrics() {
+        let index = create_latency_index();
+        let result = run_agg(
+            &index,
+            &[LATENCY_FIELD],
+            json!({
+                "s": { "stats": { "field": "#latency" } },
+                "with_missing": { "stats": { "field": "#latency", "missing": 1.0 } },
+                "p": { "percentiles": { "field": "#latency", "percents": [50.0] } }
+            }),
+        );
+        assert_eq!(result["s"]["count"], 2);
+        assert_eq!(result["s"]["sum"], 42.0);
+        assert_eq!(result["s"]["min"], 12.0);
+        assert_eq!(result["s"]["max"], 30.0);
+        // The docs where the string cannot be parsed have no value, and get `missing`.
+        assert_eq!(result["with_missing"]["count"], 5);
+        assert_eq!(result["with_missing"]["sum"], 45.0);
+        assert!(result["p"]["values"]["50.0"].as_f64().is_some());
+    }
+
+    #[test]
+    fn test_str_jitexpr_field_is_parsed_as_f64_in_histogram_and_range() {
+        let index = create_latency_index();
+        let result = run_agg(
+            &index,
+            &[LATENCY_FIELD],
+            json!({
+                "h": { "histogram": { "field": "#latency", "interval": 20.0 } },
+                "r": { "range": { "field": "#latency", "ranges": [{ "to": 20.0 }, { "from": 20.0 }] } }
+            }),
+        );
+        assert_eq!(
+            sorted_bucket_counts(&result, "h"),
+            vec![("0.0".to_string(), 1), ("20.0".to_string(), 1)]
+        );
+        let range_counts: Vec<u64> = result["r"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bucket| bucket["doc_count"].as_u64().unwrap())
+            .collect();
+        assert_eq!(range_counts, vec![1, 1]);
+    }
+
+    #[test]
+    fn test_str_jitexpr_field_stays_a_str_in_terms_and_count() {
+        let index = create_latency_index();
+        let result = run_agg(
+            &index,
+            &[LATENCY_FIELD],
+            json!({
+                "t": { "terms": { "field": "#latency" } },
+                "c": { "value_count": { "field": "#latency" } },
+                "card": { "cardinality": { "field": "#latency" } }
+            }),
+        );
+        assert_eq!(
+            sorted_bucket_counts(&result, "t"),
+            vec![
+                ("\"12\"".to_string(), 1),
+                ("\"30\"".to_string(), 1),
+                ("\"abc\"".to_string(), 1)
+            ]
+        );
+        // `value_count` and `cardinality` accept strings, so `"abc"` is kept.
+        assert_eq!(result["c"]["value"], 3.0);
+        assert_eq!(result["card"]["value"], 3.0);
+    }
+
+    #[test]
+    fn test_str_jitexpr_field_in_date_histogram_is_an_error() {
+        let index = create_latency_index();
+        let err = try_run_agg(
+            &index,
+            &[LATENCY_FIELD],
+            json!({ "h": { "date_histogram": { "field": "#latency", "fixed_interval": "1d" } } }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot produce"), "{err}");
+    }
+
+    #[test]
+    fn test_str_to_f64_parsing_edge_cases_and_negative_zero() {
+        let mut schema_builder = Schema::builder();
+        let raw = schema_builder.add_text_field("raw", STRING | FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        for value in [
+            "12.5", "-3", "1e3", "-0", "-0.0", "", " 1", "1 ", "abc", "NaN", "nan", "inf", "-inf",
+            "+inf", "Infinity", "1e309", "-1e309",
+        ] {
+            writer.add_document(doc!(raw => value)).unwrap();
+        }
+        writer.commit().unwrap();
+
+        let result = run_agg(
+            &index,
+            &[("#val", r#"(TRIM raw "x" "both")"#)],
+            json!({
+                "s": { "stats": { "field": "#val" } },
+                "r": { "range": { "field": "#val", "ranges": [{ "to": 0.0 }, { "from": 0.0 }] } }
+            }),
+        );
+        // Valid finite values: 12.5, -3.0, 1000.0, 0.0, 0.0.
+        assert_eq!(result["s"]["count"], 5);
+        assert_eq!(result["s"]["sum"], 1009.5);
+        assert_eq!(result["s"]["min"], -3.0);
+        assert_eq!(result["s"]["max"], 1000.0);
+        // `-0` and `-0.0` are folded to `0.0`, so they land in `[0.0, +inf)` rather than `(-inf,
+        // 0.0)`.
+        let range_counts: Vec<u64> = result["r"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bucket| bucket["doc_count"].as_u64().unwrap())
+            .collect();
+        assert_eq!(range_counts, vec![1, 4]);
+    }
+
+    #[test]
+    fn test_constant_str_fn_and_str_literal_in_stats() {
+        let index = create_index();
+        let result = run_agg(
+            &index,
+            &[
+                ("#const_num", r#"(TRIM "42.5" "x" "both")"#),
+                ("#const_bad", r#"(TRIM "not_a_number" "x" "both")"#),
+            ],
+            json!({
+                "num": { "stats": { "field": "#const_num" } },
+                "bad": { "stats": { "field": "#const_bad" } },
+                "bad_with_missing": { "stats": { "field": "#const_bad", "missing": 1.0 } }
+            }),
+        );
+        assert_eq!(result["num"]["count"], 5);
+        assert_eq!(result["num"]["sum"], 212.5);
+        assert_eq!(result["bad"]["count"], 0);
+        assert_eq!(result["bad_with_missing"]["count"], 5);
+        assert_eq!(result["bad_with_missing"]["sum"], 5.0);
+
+        // Bare string literals are not coerced to numbers.
+        let err = try_run_agg(
+            &index,
+            &[("#lit", r#""42.5""#)],
+            json!({ "s": { "stats": { "field": "#lit" } } }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot produce"), "{err}");
+    }
+
+    #[test]
+    fn test_mixed_str_and_numeric_jitexpr_in_aggs() {
+        let index = create_latency_index();
+        let result = run_agg(
+            &index,
+            &[(
+                "#latency_sec",
+                r#"(DIVIDE (REGEXP_EXTRACT msg "latency=(\\w+)" 1u64) 1000f64)"#,
+            )],
+            json!({
+                "s": { "stats": { "field": "#latency_sec" } },
+                "with_missing": { "stats": { "field": "#latency_sec", "missing": 0.0 } }
+            }),
+        );
+        assert_eq!(result["s"]["count"], 2);
+        assert!((result["s"]["sum"].as_f64().unwrap() - 0.042).abs() < 1e-12);
+        assert!((result["s"]["min"].as_f64().unwrap() - 0.012).abs() < 1e-12);
+        assert!((result["s"]["max"].as_f64().unwrap() - 0.030).abs() < 1e-12);
+        assert_eq!(result["with_missing"]["count"], 5);
+        assert!((result["with_missing"]["sum"].as_f64().unwrap() - 0.042).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_bare_str_variable_is_not_coerced_in_stats() {
+        let mut schema_builder = Schema::builder();
+        let raw = schema_builder.add_text_field("raw", STRING | FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer.add_document(doc!(raw => "12")).unwrap();
+        writer.add_document(doc!(raw => "30")).unwrap();
+        writer.commit().unwrap();
+
+        let result = run_agg(
+            &index,
+            &[("#raw", "raw")],
+            json!({ "s": { "stats": { "field": "#raw" } } }),
+        );
+        assert_eq!(result["s"]["count"], 0);
+    }
+
+    #[test]
+    fn test_str_to_f64_with_repeated_terms_and_missing_segment() {
+        let mut schema_builder = Schema::builder();
+        let msg = schema_builder.add_text_field("msg", STRING | FAST);
+        let other = schema_builder.add_u64_field("other", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        // Segment 0: repeated valid and repeated unparseable terms (exercises term-ord memo).
+        for _ in 0..3 {
+            writer.add_document(doc!(msg => "latency=10")).unwrap();
+        }
+        for _ in 0..2 {
+            writer.add_document(doc!(msg => "latency=abc")).unwrap();
+        }
+        writer.commit().unwrap();
+        // Segment 1: `msg` column is completely absent on this segment.
+        writer.add_document(doc!(other => 1u64)).unwrap();
+        writer.add_document(doc!(other => 2u64)).unwrap();
+        writer.commit().unwrap();
+
+        let result = run_agg(
+            &index,
+            &[
+                LATENCY_FIELD,
+                (
+                    "#latency_sec",
+                    r#"(DIVIDE (REGEXP_EXTRACT msg "latency=(\\w+)" 1u64) 10f64)"#,
+                ),
+            ],
+            json!({
+                "root": { "stats": { "field": "#latency" } },
+                "root_missing": { "stats": { "field": "#latency", "missing": 1.0 } },
+                "mixed": { "stats": { "field": "#latency_sec" } },
+                "mixed_missing": { "stats": { "field": "#latency_sec", "missing": 0.5 } }
+            }),
+        );
+        assert_eq!(result["root"]["count"], 3);
+        assert_eq!(result["root"]["sum"], 30.0);
+        // 3 valid (30.0) + 2 unparseable + 2 missing-segment docs -> 4 * 1.0.
+        assert_eq!(result["root_missing"]["count"], 7);
+        assert_eq!(result["root_missing"]["sum"], 34.0);
+        assert_eq!(result["mixed"]["count"], 3);
+        assert_eq!(result["mixed"]["sum"], 3.0);
+        assert_eq!(result["mixed_missing"]["count"], 7);
+        assert_eq!(result["mixed_missing"]["sum"], 5.0);
+    }
+
+    #[test]
+    fn test_if_str_fn_with_numeric_default_in_stats() {
+        let mut schema_builder = Schema::builder();
+        let msg = schema_builder.add_text_field("msg", STRING | FAST);
+        let flag = schema_builder.add_bool_field("flag", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer
+            .add_document(doc!(msg => "latency=12", flag => true))
+            .unwrap();
+        writer
+            .add_document(doc!(msg => "latency=30", flag => true))
+            .unwrap();
+        writer
+            .add_document(doc!(msg => "latency=7", flag => false))
+            .unwrap();
+        writer.commit().unwrap();
+
+        let result = run_agg(
+            &index,
+            &[(
+                "#f",
+                r#"(IF flag (REGEXP_EXTRACT msg "latency=(\\w+)" 1u64) 0i64)"#,
+            )],
+            json!({ "s": { "stats": { "field": "#f" } } }),
+        );
+        assert_eq!(result["s"]["count"], 3);
+        assert_eq!(result["s"]["sum"], 42.0);
     }
 
     #[test]
@@ -1000,5 +1320,154 @@ mod tests {
             );
         }
         assert_eq!(expected["tripled_stats"]["count"], 398);
+    }
+
+    /// Creates an index with a `url` text field using `codec`, over two segments.
+    ///
+    /// The second segment has more docs than a collect block, and some docs have no `url` or
+    /// several values.
+    #[cfg(feature = "plain_codec")]
+    fn create_url_index(codec: columnar::StrColumnCodec) -> Index {
+        use crate::schema::TextOptions;
+
+        let mut schema_builder = Schema::builder();
+        let url =
+            schema_builder.add_text_field("url", TextOptions::default().set_fast_codec(codec));
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer.add_document(doc!(url => "https://a.com/x")).unwrap();
+        writer
+            .add_document(doc!(url => "https://b.org/y", url => "https://c.net/z"))
+            .unwrap();
+        writer.add_document(doc!()).unwrap();
+        writer.add_document(doc!(url => "not a url")).unwrap();
+        writer.commit().unwrap();
+        for i in 0..(3 * crate::COLLECT_BLOCK_BUFFER_LEN) {
+            if i % 7 == 0 {
+                writer.add_document(doc!()).unwrap();
+                continue;
+            }
+            let host = format!("host{}.com", i % 5);
+            writer
+                .add_document(doc!(url => format!("https://{host}/{i}")))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        index
+    }
+
+    #[cfg(feature = "plain_codec")]
+    const HOST_EXPRESSION: &str = r#"(REGEXP_EXTRACT url "https://([^/]+)" 1u64)"#;
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_terms_over_regexp_extract_of_plain_field() {
+        use columnar::StrColumnCodec;
+
+        let aggs = json!({"hosts": {"terms": {"field": "#host", "size": 100}}});
+        let plain_index = create_url_index(StrColumnCodec::Plain);
+        let plain_result = run_agg(&plain_index, &[("#host", HOST_EXPRESSION)], aggs.clone());
+        let dictionary_index = create_url_index(StrColumnCodec::Dictionary);
+        let dictionary_result = run_agg(&dictionary_index, &[("#host", HOST_EXPRESSION)], aggs);
+        let plain_buckets = sorted_bucket_counts(&plain_result, "hosts");
+        assert_eq!(
+            plain_buckets,
+            sorted_bucket_counts(&dictionary_result, "hosts")
+        );
+        // Multivalued docs use their first value: `c.net` is never a bucket.
+        assert!(plain_buckets.contains(&("\"a.com\"".to_string(), 1)));
+        assert!(plain_buckets.contains(&("\"b.org\"".to_string(), 1)));
+        assert!(!plain_buckets.iter().any(|(key, _)| key == "\"c.net\""));
+        let num_host_docs: u64 = plain_buckets
+            .iter()
+            .filter(|(key, _)| key.starts_with("\"host"))
+            .map(|(_, doc_count)| *doc_count)
+            .sum();
+        let expected_num_host_docs = (0..(3 * crate::COLLECT_BLOCK_BUFFER_LEN))
+            .filter(|i| i % 7 != 0)
+            .count() as u64;
+        assert_eq!(num_host_docs, expected_num_host_docs);
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_cardinality_over_regexp_extract_of_plain_field() {
+        use columnar::StrColumnCodec;
+
+        let aggs = json!({"num_hosts": {"cardinality": {"field": "#host"}}});
+        let plain_index = create_url_index(StrColumnCodec::Plain);
+        let plain_result = run_agg(&plain_index, &[("#host", HOST_EXPRESSION)], aggs);
+        // a.com, b.org and host0.com to host4.com.
+        assert_eq!(plain_result["num_hosts"]["value"], 7.0);
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_plain_text_multi_input_and_empty_string() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::TextOptions;
+
+        let mut schema_builder = Schema::builder();
+        let left = schema_builder.add_text_field(
+            "left",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let right = schema_builder.add_text_field(
+            "right",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dict_field = schema_builder.add_text_field(
+            "dict_field",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Dictionary),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer
+            .add_document(doc!(left => "hello", right => "hello", dict_field => "hello"))
+            .unwrap();
+        writer
+            .add_document(doc!(left => "hello", right => "world", dict_field => "hello"))
+            .unwrap();
+        writer
+            .add_document(doc!(left => "", right => "", dict_field => ""))
+            .unwrap();
+        writer.add_document(doc!(left => "")).unwrap();
+        writer.add_document(doc!(right => "only_right")).unwrap();
+        writer.add_document(doc!()).unwrap();
+        writer.commit().unwrap();
+
+        let result = run_agg(
+            &index,
+            &[
+                ("#eq_plain", "(EQ left right)"),
+                ("#eq_mixed", "(EQ left dict_field)"),
+                ("#upper_left", "(UPPER left)"),
+                ("#left_is_null", "(IS_NULL left)"),
+            ],
+            json!({
+                "eq_plain": {"terms": {"field": "#eq_plain"}},
+                "eq_mixed": {"terms": {"field": "#eq_mixed"}},
+                "upper_left": {"terms": {"field": "#upper_left"}},
+                "left_is_null": {"terms": {"field": "#left_is_null"}},
+            }),
+        );
+        assert_eq!(
+            sorted_bucket_counts(&result, "eq_plain"),
+            vec![("0".to_string(), 1), ("1".to_string(), 2)]
+        );
+        assert_eq!(
+            sorted_bucket_counts(&result, "eq_mixed"),
+            vec![("1".to_string(), 3)]
+        );
+        // Empty string `""` is a present value, distinct from missing docs.
+        assert_eq!(
+            sorted_bucket_counts(&result, "upper_left"),
+            vec![("\"\"".to_string(), 2), ("\"HELLO\"".to_string(), 2)]
+        );
+        assert_eq!(
+            sorted_bucket_counts(&result, "left_is_null"),
+            vec![("0".to_string(), 4), ("1".to_string(), 2)]
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "tantivy-common"
-version = "0.27.0"
+version = "0.28.0-dev"
 authors = ["Paul Masurel <paul@quickwit.io>", "Pascal Seitz <pascal@quickwit.io>"]
 license = "MIT"
 edition = "2024"
@@ -15,8 +15,12 @@ repository = "https://github.com/quickwit-oss/tantivy"
 byteorder = "1.4.3"
 ownedbytes = { version= "0.9", path="../ownedbytes" }
 async-trait = "0.1"
+futures-util = { version = "0.3.30", optional = true }
 time = { version = "0.3.47", features = ["serde-well-known"] }
 serde = { version = "1.0.136", features = ["derive"] }
+
+[features]
+quickwit = ["dep:futures-util"]
 
 [dev-dependencies]
 binggan = "0.17.0"

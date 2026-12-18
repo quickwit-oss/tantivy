@@ -5,7 +5,7 @@ use super::{
     comparison, concat, eq, int_mod, lower, pow, regexp_extract, regexp_like, round, split_after,
     split_before, substring, substring_count, trim, upper,
 };
-use crate::compile::CompileError;
+use crate::compile::{CompileError, declare_str_to_f64, register_str_to_f64};
 
 /// References to native functions imported into the current Cranelift function.
 pub(crate) struct NativeFunctions {
@@ -24,10 +24,12 @@ pub(crate) struct NativeFunctions {
     round_int_to_i64: FuncRef,
     round_float_to_i64: FuncRef,
     regexp_extract: FuncRef,
+    regexp_extract_groups: FuncRef,
     regexp_like: FuncRef,
     string_compare: FuncRef,
     f64_i64_compare: FuncRef,
     f64_u64_compare: FuncRef,
+    str_to_f64: FuncRef,
 }
 
 impl NativeFunctions {
@@ -89,6 +91,10 @@ impl NativeFunctions {
         self.regexp_extract
     }
 
+    pub(crate) fn regexp_extract_groups(&self) -> FuncRef {
+        self.regexp_extract_groups
+    }
+
     pub(crate) fn regexp_like(&self) -> FuncRef {
         self.regexp_like
     }
@@ -103,6 +109,10 @@ impl NativeFunctions {
 
     pub(crate) fn f64_u64_compare(&self) -> FuncRef {
         self.f64_u64_compare
+    }
+
+    pub(crate) fn str_to_f64(&self) -> FuncRef {
+        self.str_to_f64
     }
 }
 
@@ -123,6 +133,7 @@ pub(crate) fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     round::register_jit_symbols(jit_builder);
     regexp_extract::register_jit_symbol(jit_builder);
     regexp_like::register_jit_symbol(jit_builder);
+    register_str_to_f64(jit_builder);
 }
 
 /// Declares every native function imported by the expression being compiled.
@@ -149,9 +160,15 @@ pub(crate) fn declare_native_functions(
         round_int_to_i64: round.round_int_to_i64,
         round_float_to_i64: round.round_float_to_i64,
         regexp_extract: regexp_extract::declare_native_function(module, function, pointer_type)?,
+        regexp_extract_groups: regexp_extract::declare_groups_native_function(
+            module,
+            function,
+            pointer_type,
+        )?,
         regexp_like: regexp_like::declare_native_function(module, function, pointer_type)?,
         string_compare: comparison.string_compare,
         f64_i64_compare: comparison.f64_i64_compare,
         f64_u64_compare: comparison.f64_u64_compare,
+        str_to_f64: declare_str_to_f64(module, function, pointer_type)?,
     })
 }

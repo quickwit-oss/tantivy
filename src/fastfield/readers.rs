@@ -3,8 +3,9 @@ use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use columnar::{
-    BytesColumn, Column, ColumnType, ColumnValues, ColumnarReader, DynamicColumn,
-    DynamicColumnHandle, HasAssociatedColumnType, StrColumn,
+    BytesColumn, Column, ColumnType, ColumnValues, ColumnarReader, DictionaryEncodedBytesColumn,
+    DictionaryEncodedStrColumn, DynamicColumn, DynamicColumnHandle, HasAssociatedColumnType,
+    StrColumn, StrColumnCodec,
 };
 use common::ByteCount;
 
@@ -13,6 +14,15 @@ use crate::directory::FileSlice;
 use crate::schema::{Field, FieldEntry, FieldType, Schema};
 use crate::space_usage::{FieldUsage, PerFieldSpaceUsage};
 use crate::TantivyError;
+
+/// Returns the error for an operation that does not support plain-encoded `str` and `bytes` fast
+/// fields, for instance because it needs term ordinals.
+pub(crate) fn plain_codec_not_supported(field_name: &str) -> TantivyError {
+    TantivyError::InvalidArgument(format!(
+        "the fast field `{field_name}` uses the plain codec, which is not supported by this \
+         operation"
+    ))
+}
 
 /// Provides access to all of the BitpackedFastFieldReader.
 ///
@@ -191,8 +201,34 @@ impl FastFieldReaders {
         self.column(field)
     }
 
-    /// Returns a `str` column.
-    pub fn str(&self, field_name: &str) -> crate::Result<Option<StrColumn>> {
+    /// Returns the handle of a dictionary-encoded `str` or `bytes` column.
+    ///
+    /// Returns an error if the column does not use the dictionary codec, for instance if it uses
+    /// the plain codec: it has no dictionary.
+    ///
+    /// Precondition: `column_type` is `Str` or `Bytes`.
+    fn dictionary_column_handle(
+        &self,
+        field_name: &str,
+        column_type: ColumnType,
+    ) -> crate::Result<Option<DynamicColumnHandle>> {
+        let Some(dynamic_column_handle) = self.dynamic_column_handle(field_name, column_type)?
+        else {
+            return Ok(None);
+        };
+        if dynamic_column_handle.str_codec() != Some(StrColumnCodec::Dictionary) {
+            return Err(plain_codec_not_supported(field_name));
+        }
+        Ok(Some(dynamic_column_handle))
+    }
+
+    /// Returns the `str` column of a field, in either codec.
+    ///
+    /// Returns `Ok(None)` if the field has no `str` column in this segment.
+    ///
+    /// The codec is set in the schema, see `TextOptions::set_fast_codec`. Term ordinals and the
+    /// term dictionary only exist for `StrColumn::DictionaryEncoded`.
+    pub fn str_column(&self, field_name: &str) -> crate::Result<Option<StrColumn>> {
         let Some(dynamic_column_handle) =
             self.dynamic_column_handle(field_name, ColumnType::Str)?
         else {
@@ -202,8 +238,13 @@ impl FastFieldReaders {
         Ok(dynamic_column.into())
     }
 
-    /// Returns a `bytes` column.
-    pub fn bytes(&self, field_name: &str) -> crate::Result<Option<BytesColumn>> {
+    /// Returns the `bytes` column of a field, in either codec.
+    ///
+    /// Returns `Ok(None)` if the field has no `bytes` column in this segment.
+    ///
+    /// The codec is set in the schema, see `BytesOptions::set_fast_codec`. Term ordinals and the
+    /// term dictionary only exist for `BytesColumn::DictionaryEncoded`.
+    pub fn bytes_column(&self, field_name: &str) -> crate::Result<Option<BytesColumn>> {
         let Some(dynamic_column_handle) =
             self.dynamic_column_handle(field_name, ColumnType::Bytes)?
         else {
@@ -211,6 +252,73 @@ impl FastFieldReaders {
         };
         let dynamic_column = dynamic_column_handle.open()?;
         Ok(dynamic_column.into())
+    }
+
+    /// Returns a dictionary-encoded `str` column.
+    ///
+    /// Use this method when you need term ordinals or the term dictionary, for instance to sort
+    /// by term ordinal or to search the dictionary.
+    ///
+    /// Returns `Ok(None)` if the field has no `str` column in this segment.
+    /// Returns an error if the column uses the plain codec: plain columns have no term ordinals
+    /// and no dictionary. The codec is set in the schema, see `TextOptions::set_fast_codec`.
+    pub fn dictionary_encoded_str(
+        &self,
+        field_name: &str,
+    ) -> crate::Result<Option<DictionaryEncodedStrColumn>> {
+        let Some(dynamic_column_handle) =
+            self.dictionary_column_handle(field_name, ColumnType::Str)?
+        else {
+            return Ok(None);
+        };
+        let dynamic_column = dynamic_column_handle.open()?;
+        Ok(dynamic_column.into())
+    }
+
+    /// Returns a dictionary-encoded `bytes` column.
+    ///
+    /// Use this method when you need term ordinals or the term dictionary.
+    ///
+    /// Returns `Ok(None)` if the field has no `bytes` column in this segment.
+    /// Returns an error if the column uses the plain codec: plain columns have no term ordinals
+    /// and no dictionary. The codec is set in the schema, see `BytesOptions::set_fast_codec`.
+    pub fn dictionary_encoded_bytes(
+        &self,
+        field_name: &str,
+    ) -> crate::Result<Option<DictionaryEncodedBytesColumn>> {
+        let Some(dynamic_column_handle) =
+            self.dictionary_column_handle(field_name, ColumnType::Bytes)?
+        else {
+            return Ok(None);
+        };
+        let dynamic_column = dynamic_column_handle.open()?;
+        Ok(dynamic_column.into())
+    }
+
+    /// Returns a dictionary-encoded `str` column.
+    ///
+    /// Same as [`FastFieldReaders::dictionary_encoded_str`]. Returns an error if the column uses
+    /// the plain codec.
+    #[deprecated(
+        note = "`str` only returns dictionary-encoded columns and returns an error for \
+                plain-encoded ones. Use `dictionary_encoded_str` if you need term ordinals or the \
+                dictionary, and `str_column` to get the column in either codec."
+    )]
+    pub fn str(&self, field_name: &str) -> crate::Result<Option<DictionaryEncodedStrColumn>> {
+        self.dictionary_encoded_str(field_name)
+    }
+
+    /// Returns a dictionary-encoded `bytes` column.
+    ///
+    /// Same as [`FastFieldReaders::dictionary_encoded_bytes`]. Returns an error if the column
+    /// uses the plain codec.
+    #[deprecated(
+        note = "`bytes` only returns dictionary-encoded columns and returns an error for \
+                plain-encoded ones. Use `dictionary_encoded_bytes` if you need term ordinals or \
+                the dictionary, and `bytes_column` to get the column in either codec."
+    )]
+    pub fn bytes(&self, field_name: &str) -> crate::Result<Option<DictionaryEncodedBytesColumn>> {
+        self.dictionary_encoded_bytes(field_name)
     }
 
     /// Returns a `dynamic_column_handle`.
@@ -514,5 +622,101 @@ mod tests {
             .dynamic_subpath_column_handles("json.foo")
             .unwrap();
         assert_eq!(foo_subcolumns.len(), 0);
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_str_and_bytes_readers_reject_plain_codec() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::{BytesOptions, TextOptions};
+
+        let mut schema_builder = Schema::builder();
+        let text_field = schema_builder.add_text_field(
+            "text",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let bytes_field = schema_builder.add_bytes_field(
+            "bytes",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer
+            .add_document(crate::doc!(
+                text_field => "hello",
+                bytes_field => b"world".to_vec(),
+            ))
+            .unwrap();
+        index_writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let fast_fields = searcher.segment_reader(0).fast_fields();
+
+        let str_error = fast_fields.dictionary_encoded_str("text").unwrap_err();
+        assert!(str_error.to_string().contains("plain codec"), "{str_error}");
+        let bytes_error = fast_fields.dictionary_encoded_bytes("bytes").unwrap_err();
+        assert!(
+            bytes_error.to_string().contains("plain codec"),
+            "{bytes_error}"
+        );
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_str_column_and_bytes_column_return_both_codecs() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::{BytesOptions, TextOptions, STRING};
+
+        let mut schema_builder = Schema::builder();
+        let plain_text_field = schema_builder.add_text_field(
+            "plain_text",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dictionary_text_field = schema_builder.add_text_field("dictionary_text", STRING | FAST);
+        let plain_bytes_field = schema_builder.add_bytes_field(
+            "plain_bytes",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dictionary_bytes_field = schema_builder.add_bytes_field("dictionary_bytes", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer
+            .add_document(crate::doc!(
+                plain_text_field => "hello",
+                dictionary_text_field => "hello",
+                plain_bytes_field => b"world".to_vec(),
+                dictionary_bytes_field => b"world".to_vec(),
+            ))
+            .unwrap();
+        index_writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let fast_fields = searcher.segment_reader(0).fast_fields();
+
+        let plain_str_column = fast_fields.str_column("plain_text").unwrap().unwrap();
+        assert_eq!(plain_str_column.codec(), StrColumnCodec::Plain);
+        assert_eq!(plain_str_column.num_values(), 1);
+        let dictionary_str_column = fast_fields.str_column("dictionary_text").unwrap().unwrap();
+        assert_eq!(dictionary_str_column.codec(), StrColumnCodec::Dictionary);
+        assert_eq!(
+            dictionary_str_column
+                .as_dictionary_encoded()
+                .unwrap()
+                .num_terms(),
+            1
+        );
+
+        let plain_bytes_column = fast_fields.bytes_column("plain_bytes").unwrap().unwrap();
+        assert_eq!(plain_bytes_column.codec(), StrColumnCodec::Plain);
+        let dictionary_bytes_column = fast_fields
+            .bytes_column("dictionary_bytes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(dictionary_bytes_column.codec(), StrColumnCodec::Dictionary);
+
+        // A field of another column type, or a missing field, has no such column.
+        assert!(fast_fields.str_column("plain_bytes").unwrap().is_none());
+        assert!(fast_fields.bytes_column("plain_text").unwrap().is_none());
+        assert!(fast_fields.str_column("missing").unwrap().is_none());
     }
 }

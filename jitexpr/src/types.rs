@@ -15,6 +15,13 @@ pub enum VarType {
     None,
 }
 
+impl VarType {
+    /// Returns true for `I64`, `U64`, and `F64`.
+    pub fn is_numerical(&self) -> bool {
+        matches!(self, VarType::I64 | VarType::U64 | VarType::F64)
+    }
+}
+
 /// Wraps a f64 that is not inf, nor Nan, nor neg 0.
 #[derive(Copy, Clone)]
 pub struct SafeF64(f64);

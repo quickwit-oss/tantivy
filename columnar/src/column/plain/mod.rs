@@ -23,13 +23,12 @@ use std::ops::{Deref, Range};
 use std::sync::Arc;
 use std::{fmt, io};
 
-use common::OwnedBytes;
 use common::file_slice::FileSlice;
-// Only used by tests until the columnar writer supports the plain codec.
-#[cfg_attr(not(test), allow(unused_imports))]
+use common::{DropGuard, OwnedBytes};
 pub(crate) use serializer::PlainColumnSerializer;
 
-use self::block::PlainBlock;
+#[doc(hidden)]
+pub use self::block::{PlainBlock, encode_block};
 use self::block_index::PlainBlockIndex;
 use crate::column_index::{ColumnIndex, open_column_index};
 use crate::{Cardinality, DocId, RowId, Version};
@@ -182,7 +181,6 @@ impl PlainBytesColumn {
         PlainValueReader {
             column: self.clone(),
             current_block: None,
-            codes_buffer: Vec::new(),
             value_buffer: Vec::new(),
         }
     }
@@ -245,7 +243,6 @@ pub struct PlainValueReader {
     column: PlainBytesColumn,
     /// The id of the last block read, and the block.
     current_block: Option<(u32, PlainBlock)>,
-    codes_buffer: Vec<u16>,
     value_buffer: Vec<u8>,
 }
 
@@ -292,6 +289,7 @@ impl PlainValueReader {
     /// Read bytes of the value for value_idx and append them to `output`.
     ///
     /// Output is NOT cleared beforehand.
+    /// The bytes present in output beforehand are guaranteed to be unmodified.
     pub fn append_value(&mut self, value_idx: RowId, output: &mut Vec<u8>) -> io::Result<()> {
         assert!(
             value_idx < self.column.num_values(),
@@ -304,33 +302,71 @@ impl PlainValueReader {
             .as_ref()
             .expect("load_block_for_value sets the current block");
         let block_index = &self.column.inner.block_index;
-        let slot = value_idx - block_index.value_range(*current_block_id).start;
-        current_block.append_value(slot, &mut self.codes_buffer, output);
+        let slot: RowId = value_idx - block_index.value_range(*current_block_id).start;
+        current_block.append_value(slot, output);
         Ok(())
     }
 
-    /// Appends the value `value_idx` to `output`.
+    /// Reads the value `value_idx` into the reader's internal buffer and returns it as a `&str`.
     ///
-    /// Returns an `InvalidData` error if the value is not valid UTF-8. `output` is then left
-    /// unchanged.
-    pub fn append_str_value(&mut self, value_idx: RowId, output: &mut String) -> io::Result<()> {
+    /// Returns an `InvalidData` error if the value is not valid UTF-8.
+    fn read_str_value(&mut self, value_idx: RowId) -> io::Result<&str> {
+        let payload = self.read_value(value_idx)?;
+        std::str::from_utf8(payload)
+            .map_err(|_err| invalid_data("plain str value is not valid utf-8"))
+    }
+
+    /// Reads the first value of `doc` into the reader's internal buffer and returns it as a
+    /// `&str`, or `Ok(None)` if `doc` has no value.
+    ///
+    /// Returns an `InvalidData` error if the value is not valid UTF-8.
+    pub fn read_first_str_value_from_doc(&mut self, doc: DocId) -> io::Result<Option<&str>> {
+        let value_range = self.column.inner.column_index.value_row_ids(doc);
+        if value_range.is_empty() {
+            return Ok(None);
+        }
+        self.read_str_value(value_range.start).map(Some)
+    }
+
+    /// Reads the value `value_idx` into the reader's internal buffer and returns it as a `&[u8]`.
+    pub fn read_value(&mut self, value_idx: RowId) -> io::Result<&[u8]> {
         let mut value_buffer = std::mem::take(&mut self.value_buffer);
         value_buffer.clear();
         let append_result = self.append_value(value_idx, &mut value_buffer);
-        let str_result = append_result.and_then(|_| {
-            let value_str = std::str::from_utf8(&value_buffer)
-                .map_err(|_| invalid_data("plain str value is not valid utf-8"))?;
-            output.push_str(value_str);
-            Ok(())
-        });
         self.value_buffer = value_buffer;
-        str_result
+        append_result?;
+        Ok(&self.value_buffer[..])
+    }
+
+    /// Appends the value `value_idx` to `output`.
+    /// This function does NOT clear output for you.
+    ///
+    /// Returns an `InvalidData` error if the value is not valid UTF-8.
+    /// On any error, `output` is left unchanged.
+    pub fn append_str_value(&mut self, value_idx: RowId, output: &mut String) -> io::Result<()> {
+        let orig_len = output.len();
+        // SAFETY: on any error or panic, `guard` truncates back to `orig_len`, where `output`
+        // was valid UTF-8. We only dismiss it after checking that the appended bytes are valid
+        // UTF-8.
+        let mut guard = DropGuard::new(unsafe { output.as_mut_vec() }, |bytes: &mut Vec<u8>| {
+            bytes.truncate(orig_len)
+        });
+        self.append_value(value_idx, &mut guard)?;
+        std::str::from_utf8(&guard[orig_len..])
+            .map_err(|_| invalid_data("plain str value is not valid utf-8"))?;
+        DropGuard::dismiss(guard);
+        Ok(())
     }
 
     /// Appends the first value of `doc` to `output`.
+    /// This function does NOT clear output for you.
     ///
     /// Returns false if `doc` has no value.
-    pub fn append_first_value(&mut self, doc: DocId, output: &mut Vec<u8>) -> io::Result<bool> {
+    pub fn append_first_value_from_doc(
+        &mut self,
+        doc: DocId,
+        output: &mut Vec<u8>,
+    ) -> io::Result<bool> {
         let value_range = self.column.inner.column_index.value_row_ids(doc);
         if value_range.is_empty() {
             return Ok(false);
@@ -440,7 +476,7 @@ mod tests {
         let mut value = Vec::new();
         for doc in 0..7u32 {
             value.clear();
-            let has_value = reader.append_first_value(doc, &mut value).unwrap();
+            let has_value = reader.append_first_value_from_doc(doc, &mut value).unwrap();
             match docs_with_value
                 .iter()
                 .position(|&doc_with_value| doc_with_value == doc)
@@ -473,7 +509,12 @@ mod tests {
         assert_eq!(column.num_values(), 0);
         assert_eq!(column.num_blocks(), 0);
         let mut value = Vec::new();
-        assert!(!column.reader().append_first_value(1, &mut value).unwrap());
+        assert!(
+            !column
+                .reader()
+                .append_first_value_from_doc(1, &mut value)
+                .unwrap()
+        );
     }
 
     #[test]
