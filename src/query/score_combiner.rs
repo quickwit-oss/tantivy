@@ -4,6 +4,12 @@ use crate::Score;
 /// The `ScoreCombiner` trait defines how to compute
 /// an overall score given a list of scores.
 pub trait ScoreCombiner: Default + Clone + Send + Copy + 'static {
+    /// Whether this combiner reads child scores.
+    ///
+    /// Combiners that ignore scores (such as [`DoNothingCombiner`]) can skip score updates
+    /// and use score-free traversal such as [`crate::docset::DocSet::fill_bitset_block`].
+    const REQUIRES_SCORING: bool = true;
+
     /// Whether Block-WAND may drive this combiner.
     ///
     /// Block-WAND prunes blocks by comparing the *sum* of the per-term block
@@ -34,6 +40,8 @@ pub trait ScoreCombiner: Default + Clone + Send + Copy + 'static {
 pub struct DoNothingCombiner;
 
 impl ScoreCombiner for DoNothingCombiner {
+    const REQUIRES_SCORING: bool = false;
+
     fn update<TScorer: Scorer>(&mut self, _scorer: &mut TScorer) {}
 
     fn clear(&mut self) {}
