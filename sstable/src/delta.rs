@@ -206,6 +206,8 @@ pub struct DeltaReader<TValueReader> {
     value_reader: TValueReader,
     block_reader: BlockReader,
     idx: usize,
+    values_loaded: bool,
+    values_num_bytes: usize,
 }
 
 impl<TValueReader> DeltaReader<TValueReader>
@@ -218,6 +220,8 @@ where TValueReader: value::ValueReader
             suffix_range: 0..0,
             value_reader: TValueReader::default(),
             block_reader: BlockReader::new(reader),
+            values_loaded: true,
+            values_num_bytes: 0,
         }
     }
 
@@ -230,6 +234,8 @@ where TValueReader: value::ValueReader
             suffix_range: 0..0,
             value_reader: TValueReader::default(),
             block_reader: BlockReader::from_multiple_blocks(reader),
+            values_loaded: true,
+            values_num_bytes: 0,
         }
     }
 
@@ -249,6 +255,7 @@ where TValueReader: value::ValueReader
         self.block_reader.deserialize_u64()
     }
 
+    #[inline]
     fn read_keep_add(&mut self) -> Option<(usize, usize)> {
         let b = {
             let buf = &self.block_reader.buffer();
@@ -272,6 +279,7 @@ where TValueReader: value::ValueReader
         }
     }
 
+    #[inline]
     fn read_delta_key(&mut self) -> bool {
         let Some((keep, add)) = self.read_keep_add() else {
             return false;
@@ -284,17 +292,51 @@ where TValueReader: value::ValueReader
     }
 
     pub fn advance(&mut self) -> io::Result<bool> {
+        self.advance_inner::<false>()
+    }
+
+    #[inline(always)]
+    pub(crate) fn advance_inner<const LAZY: bool>(&mut self) -> io::Result<bool> {
         if self.block_reader.buffer().is_empty() {
             if !self.block_reader.read_block()? {
                 return Ok(false);
             }
-            let consumed_len = self.value_reader.load(self.block_reader.buffer())?;
-            self.block_reader.advance(consumed_len);
+            let buf = self.block_reader.buffer();
+            let (values_num_bytes, values_loaded) = match if LAZY {
+                self.value_reader.skip(buf)?
+            } else {
+                None
+            } {
+                Some(len) => (len, false),
+                None => (self.value_reader.load(buf)?, true),
+            };
+            self.values_num_bytes = values_num_bytes;
+            self.values_loaded = values_loaded;
+            self.block_reader.advance(values_num_bytes);
             self.idx = 0;
         } else {
             self.idx += 1;
         }
         Ok(self.read_delta_key())
+    }
+
+    #[inline]
+    pub(crate) fn ensure_values_loaded(&mut self) -> io::Result<()> {
+        if !self.values_loaded {
+            let slice = self.block_reader.buffer_from_to(0..self.values_num_bytes);
+            self.value_reader.load(slice)?;
+            self.values_loaded = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_value(mut self) -> io::Result<TValueReader::Value>
+    where TValueReader::Value: Clone {
+        if !self.values_loaded {
+            let slice = self.block_reader.buffer_from_to(0..self.values_num_bytes);
+            return self.value_reader.load_single(slice, self.idx);
+        }
+        Ok(self.value_reader.value(self.idx).clone())
     }
 
     #[inline(always)]
@@ -312,6 +354,8 @@ where TValueReader: value::ValueReader
         self.block_reader.buffer_from_to(self.suffix_range.clone())
     }
 
+    /// Returns the value at the current position.
+    /// After a lazy advance, callers must call `ensure_values_loaded()` first.
     #[inline(always)]
     pub fn value(&self) -> &TValueReader::Value {
         self.value_reader.value(self.idx)
