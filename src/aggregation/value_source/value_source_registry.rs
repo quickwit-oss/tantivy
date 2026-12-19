@@ -24,6 +24,12 @@ pub trait ValueSourceProvider: Send + Sync + 'static {
         allowed_column_types: Option<&[ColumnType]>,
     ) -> crate::Result<Option<Box<dyn ValueSource>>>;
 
+    /// Validates, without a segment, whether this provider can produce at least one of
+    /// `allowed_column_types`.
+    fn validate(&self, _allowed_column_types: Option<&[ColumnType]>) -> crate::Result<()> {
+        Ok(())
+    }
+
     /// Fast fields read by this value source, if any.
     fn fast_field_names(&self) -> &[String] {
         &[]
