@@ -184,7 +184,7 @@ impl MmapDirectoryInner {
         }
     }
 
-    fn watch(&self, callback: WatchCallback) -> WatchHandle {
+    fn watch(&self, callback: WatchCallback) -> io::Result<WatchHandle> {
         self.watcher.watch(callback)
     }
 }
@@ -501,7 +501,7 @@ impl Directory for MmapDirectory {
     }
 
     fn watch(&self, watch_callback: WatchCallback) -> crate::Result<WatchHandle> {
-        Ok(self.inner.watch(watch_callback))
+        Ok(self.inner.watch(watch_callback)?)
     }
 
     #[cfg(windows)]
