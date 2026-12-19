@@ -20,7 +20,7 @@ type UnionType = SimpleUnion<Box<dyn Postings + 'static>>;
 /// See RegexPhraseWeight::get_union_from_term_infos for some design decisions.
 pub struct RegexPhraseWeight {
     field: Field,
-    phrase_terms: Vec<(usize, Arc<Regex>)>,
+    phrase_terms: Vec<(usize, Arc<Regex>, Vec<Vec<u8>>)>,
     similarity_weight_opt: Option<Bm25Weight>,
     slop: u32,
     max_expansions: u32,
@@ -31,7 +31,7 @@ impl RegexPhraseWeight {
     /// If `similarity_weight_opt` is None, then scoring is disabled
     pub fn new(
         field: Field,
-        phrase_terms: Vec<(usize, Arc<Regex>)>,
+        phrase_terms: Vec<(usize, Arc<Regex>, Vec<Vec<u8>>)>,
         similarity_weight_opt: Option<Bm25Weight>,
         max_expansions: u32,
         slop: u32,
@@ -67,9 +67,10 @@ impl RegexPhraseWeight {
         let mut posting_lists = Vec::new();
         let inverted_index = reader.inverted_index(self.field)?;
         let mut num_terms = 0;
-        for &(offset, ref regex) in &self.phrase_terms {
+        for &(offset, ref regex, ref required_substrings) in &self.phrase_terms {
             let automaton: AutomatonWeight<Regex> =
-                AutomatonWeight::new(self.field, Arc::clone(regex));
+                AutomatonWeight::new(self.field, Arc::clone(regex))
+                    .with_required_substrings(required_substrings.clone());
             let term_infos = automaton.get_match_term_infos(reader)?;
             // If term_infos is empty, the phrase can not match any documents.
             if term_infos.is_empty() {

@@ -26,10 +26,17 @@ impl PerFieldPostingsWriter {
     pub(crate) fn get_for_field_mut(&mut self, field: Field) -> &mut dyn PostingsWriter {
         self.per_field_postings_writers[field.field_id() as usize].as_mut()
     }
+
+    pub(crate) fn mem_usage(&self) -> usize {
+        self.per_field_postings_writers
+            .iter()
+            .map(|writer| writer.mem_usage())
+            .sum()
+    }
 }
 
 fn posting_writer_from_field_entry(field_entry: &FieldEntry) -> Box<dyn PostingsWriter> {
-    match *field_entry.field_type() {
+    let mut writer: Box<dyn PostingsWriter> = match *field_entry.field_type() {
         FieldType::Str(ref text_options) => text_options
             .get_indexing_options()
             .map(|indexing_options| match indexing_options.index_option() {
@@ -74,5 +81,13 @@ fn posting_writer_from_field_entry(field_entry: &FieldEntry) -> Box<dyn Postings
         FieldType::TieBreaker | FieldType::Custom(_) => {
             Box::<SpecializedPostingsWriter<DocIdRecorder>>::default()
         }
+    };
+    if field_entry
+        .field_type()
+        .sstable_trigram_index_options()
+        .is_some()
+    {
+        writer.enable_trigram_counter();
     }
+    writer
 }

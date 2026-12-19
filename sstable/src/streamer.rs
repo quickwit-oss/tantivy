@@ -25,6 +25,7 @@ where
     lower: Bound<Vec<u8>>,
     upper: Bound<Vec<u8>>,
     limit: Option<u64>,
+    required_substrings: Vec<Vec<u8>>,
     _key_tracking: PhantomData<K>,
 }
 
@@ -81,6 +82,7 @@ where
             lower: Bound::Unbounded,
             upper: Bound::Unbounded,
             limit: None,
+            required_substrings: Vec::new(),
             _key_tracking: PhantomData,
         }
     }
@@ -93,6 +95,7 @@ where
             lower: self.lower,
             upper: self.upper,
             limit: self.limit,
+            required_substrings: self.required_substrings,
             _key_tracking: PhantomData,
         }
     }
@@ -139,13 +142,28 @@ where
         self
     }
 
+    /// Restricts scanned SSTable blocks using the trigram block index for queries where
+    /// every matching key contains `substring`.
+    ///
+    /// Multiple calls intersect all stored trigrams across the supplied substrings.
+    /// Scans the full automaton or range match set when the dictionary has no trigram index
+    /// or stores none of the substrings' trigrams.
+    pub fn filter_blocks_by_substring<T: AsRef<[u8]>>(mut self, substring: T) -> Self {
+        self.required_substrings.push(substring.as_ref().to_vec());
+        self
+    }
+
     fn delta_reader(&self) -> io::Result<DeltaReader<TSSTable::ValueReader>> {
         let key_range = (
             bound_as_byte_slice(&self.lower),
             bound_as_byte_slice(&self.upper),
         );
-        self.term_dict
-            .sstable_delta_reader_for_key_range(key_range, self.limit, &self.automaton)
+        self.term_dict.sstable_delta_reader_for_key_range(
+            key_range,
+            self.limit,
+            &self.automaton,
+            &self.required_substrings,
+        )
     }
 
     async fn delta_reader_async(
@@ -161,6 +179,7 @@ where
                 key_range,
                 self.limit,
                 &self.automaton,
+                &self.required_substrings,
                 merge_holes_under_bytes,
             )
             .await
@@ -243,6 +262,7 @@ where
             lower: self.lower,
             upper: self.upper,
             limit: self.limit,
+            required_substrings: self.required_substrings,
             _key_tracking: PhantomData,
         };
         let mut streamer = builder_without_keys.into_stream()?;
