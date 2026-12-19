@@ -13,7 +13,7 @@ use crate::query::{
     intersect_scorers, AllScorer, BufferedUnionScorer, EmptyScorer, Exclude, Explanation, Occur,
     RequiredOptionalScorer, Scorer, Weight,
 };
-use crate::{DocId, Score, TERMINATED};
+use crate::{DocId, Score, TantivyError, TERMINATED};
 
 enum SpecializedScorer {
     TermUnion(Vec<TermScorer>),
@@ -588,8 +588,10 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
         let mut explanation = Explanation::new("BooleanClause. sum of ...", scorer.score());
         for (occur, subweight) in self.per_occur_weights.iter() {
             if is_include_occur(occur) {
-                if let Ok(child_explanation) = subweight.explain(reader, doc) {
-                    explanation.add_detail(child_explanation);
+                match subweight.explain(reader, doc) {
+                    Ok(child_explanation) => explanation.add_detail(child_explanation),
+                    Err(TantivyError::DocumentDoesNotMatch(_)) => {}
+                    Err(err) => return Err(err),
                 }
             }
         }

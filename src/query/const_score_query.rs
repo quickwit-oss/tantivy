@@ -1,8 +1,9 @@
 use std::fmt;
 
 use crate::docset::{SeekDangerResult, COLLECT_BLOCK_BUFFER_LEN};
+use crate::query::explanation::does_not_match;
 use crate::query::{EnableScoring, Explanation, Query, Scorer, Weight};
-use crate::{DocId, DocSet, Score, SegmentReader, TantivyError, Term};
+use crate::{DocId, DocSet, Score, SegmentReader, Term};
 
 /// `ConstScoreQuery` is a wrapper over a query to provide a constant score.
 /// The wrapped query is evaluated with scoring disabled and only determines which documents
@@ -74,9 +75,7 @@ impl Weight for ConstWeight {
     fn explain(&self, reader: &SegmentReader, doc: u32) -> crate::Result<Explanation> {
         let mut scorer = self.scorer(reader, 1.0)?;
         if scorer.doc() > doc || scorer.seek(doc) != doc {
-            return Err(TantivyError::InvalidArgument(format!(
-                "Document #({doc}) does not match"
-            )));
+            return Err(does_not_match(doc));
         }
         // The child query only determines whether the document matches. Its score does not
         // contribute to the constant score and is intentionally omitted from the explanation.
@@ -322,11 +321,7 @@ mod tests {
         );
 
         let error = query.explain(&searcher, DocAddress::new(0, 0)).unwrap_err();
-        assert!(matches!(
-            error,
-            TantivyError::InvalidArgument(message)
-                if message == "Document #(0) does not match"
-        ));
+        assert!(matches!(error, TantivyError::DocumentDoesNotMatch(0)));
         Ok(())
     }
 }

@@ -19,11 +19,15 @@ mod tests {
     use crate::collector::{Count, TopDocs};
     use crate::query::term_query::TermScorer;
     use crate::query::{
-        AllScorer, EmptyScorer, EnableScoring, Intersection, Occur, Query, QueryParser, RangeQuery,
-        RequiredOptionalScorer, Scorer, SumCombiner, TermQuery,
+        AllQuery, AllScorer, AllWeight, ConstScoreQuery, EmptyScorer, EnableScoring, Explanation,
+        Intersection, Occur, Query, QueryParser, RangeQuery, RegexQuery, RequiredOptionalScorer,
+        Scorer, SumCombiner, TermQuery, Weight,
     };
     use crate::schema::*;
-    use crate::{assert_nearly_equals, DocAddress, DocId, Index, IndexWriter, Score};
+    use crate::{
+        assert_nearly_equals, DocAddress, DocId, Index, IndexWriter, Score, SegmentReader,
+        TantivyError,
+    };
 
     fn aux_test_helper() -> crate::Result<(Index, Field)> {
         let mut schema_builder = Schema::builder();
@@ -314,6 +318,73 @@ mod tests {
         let query = BooleanQuery::from(vec![(Occur::Should, term_a), (Occur::Should, term_b)]);
         let explanation = query.explain(&searcher, DocAddress::new(0, 0u32))?;
         assert_nearly_equals!(explanation.value(), std::f32::consts::LN_2);
+        Ok(())
+    }
+
+    /// Matches every document, but fails to explain any of them.
+    struct FailingExplainWeight;
+
+    impl Weight for FailingExplainWeight {
+        fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
+            AllWeight.scorer(reader, boost)
+        }
+
+        fn explain(&self, _: &SegmentReader, _: DocId) -> crate::Result<Explanation> {
+            Err(std::io::Error::other("explanation read failed").into())
+        }
+    }
+
+    #[test]
+    fn test_explain_propagates_matching_child_error() -> crate::Result<()> {
+        let (index, _) = aux_test_helper()?;
+        let searcher = index.reader()?.searcher();
+        for occur in [Occur::Must, Occur::Should] {
+            let weight = BooleanWeight::with_minimum_number_should_match(
+                vec![
+                    (occur, Box::new(FailingExplainWeight)),
+                    (Occur::Should, Box::new(AllWeight)),
+                ],
+                0,
+                true,
+                Box::new(SumCombiner::default),
+            );
+            let result = weight.explain(searcher.segment_reader(0), 0);
+            assert!(
+                matches!(result, Err(TantivyError::IoError(_))),
+                "{occur:?}: {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_explain_skips_non_matching_should_clauses() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let text = schema_builder.add_text_field("text", STRING);
+        let num = schema_builder.add_u64_field("num", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        index_writer.add_document(doc!(text=>"a", num=>1u64))?;
+        index_writer.add_document(doc!(text=>"b", num=>2u64))?;
+        index_writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let term_a = TermQuery::new(Term::from_field_text(text, "a"), IndexRecordOption::Basic);
+        let num_1 = Bound::Included(Term::from_field_u64(num, 1));
+        let non_matching: Vec<Box<dyn Query>> = vec![
+            Box::new(ConstScoreQuery::new(Box::new(term_a), 1.0)),
+            Box::new(RegexQuery::from_pattern("a", text)?),
+            Box::new(RangeQuery::new(num_1.clone(), num_1)),
+        ];
+        for child in non_matching {
+            let description = format!("{child:?}");
+            let query = BooleanQuery::from(vec![
+                (Occur::Should, child),
+                (Occur::Should, Box::new(AllQuery) as Box<dyn Query>),
+            ]);
+            let explanation = query.explain(&searcher, DocAddress::new(0, 1));
+            assert!(explanation.is_ok(), "{description}: {explanation:?}");
+            assert_eq!(explanation?.value(), 1.0);
+        }
         Ok(())
     }
 

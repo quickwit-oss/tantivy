@@ -104,6 +104,11 @@ pub trait Weight: Send + Sync + 'static {
     }
 
     /// Returns an [`Explanation`] for the given document.
+    ///
+    /// Implementations must return [`TantivyError::DocumentDoesNotMatch`] if the document does not
+    /// match. Composite weights treat any other error as a failure and propagate it.
+    ///
+    /// [`TantivyError::DocumentDoesNotMatch`]: crate::TantivyError::DocumentDoesNotMatch
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> crate::Result<Explanation>;
 
     /// Returns the number documents within the given [`SegmentReader`].

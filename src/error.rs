@@ -12,7 +12,7 @@ use crate::directory::error::{
 };
 use crate::fastfield::FastFieldNotAvailableError;
 use crate::schema::document::DeserializeError;
-use crate::{query, schema};
+use crate::{query, schema, DocId};
 
 /// Represents a `DataCorruption` error.
 ///
@@ -88,6 +88,9 @@ pub enum TantivyError {
     /// Invalid argument was passed by the user.
     #[error("An invalid argument was passed: '{0}'")]
     InvalidArgument(String),
+    /// The document to explain does not match the query.
+    #[error("Document #({0}) does not match")]
+    DocumentDoesNotMatch(DocId),
     /// An Error occurred in one of the threads.
     #[error("An error occurred in a thread: '{0}'")]
     ErrorInThread(String),

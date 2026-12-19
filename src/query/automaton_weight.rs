@@ -7,10 +7,11 @@ use tantivy_fst::Automaton;
 use super::phrase_prefix_query::prefix_end;
 use crate::index::SegmentReader;
 use crate::postings::TermInfo;
+use crate::query::explanation::does_not_match;
 use crate::query::{BitSetDocSet, ConstScorer, Explanation, Scorer, Weight};
 use crate::schema::{Field, IndexRecordOption};
 use crate::termdict::{TermDictionary, TermStreamer, WithoutKeys};
-use crate::{DocId, Score, TantivyError};
+use crate::{DocId, Score};
 
 /// A weight struct for Fuzzy Term and Regex Queries
 pub struct AutomatonWeight<A> {
@@ -116,9 +117,7 @@ where
         if scorer.seek(doc) == doc {
             Ok(Explanation::new("AutomatonScorer", 1.0))
         } else {
-            Err(TantivyError::InvalidArgument(
-                "Document does not exist".to_string(),
-            ))
+            Err(does_not_match(doc))
         }
     }
 }
