@@ -180,9 +180,13 @@ impl Bm25Weight {
         self.weight * self.tf_factor(fieldnorm_id, term_freq)
     }
 
-    /// Compute the maximum possible BM25 score given this weight.
+    /// Returns an upper bound of the BM25 score given this weight.
+    ///
+    /// This is the limit for an infinite term frequency. We cannot assume that the term frequency
+    /// is at most the fieldnorm: it can exceed it if the field has no fieldnorms, or if it
+    /// discounts the overlapping tokens.
     pub fn max_score(&self) -> Score {
-        self.score(255u8, 2_013_265_944)
+        self.weight
     }
 
     #[inline]
