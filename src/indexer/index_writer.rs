@@ -691,12 +691,25 @@ impl<D: Document> IndexWriter<D> {
     ///
     /// Like adds, the deletion itself will be visible
     /// only after calling `commit()`.
+    ///
+    /// If the term cannot be used to delete documents, for instance because its field is not
+    /// indexed, nothing is deleted and no error is reported. Use
+    /// [`IndexWriter::try_delete_term`] to get the error instead.
     pub fn delete_term(&self, term: Term) -> Opstamp {
-        let query = TermQuery::new(term, IndexRecordOption::Basic);
         // For backward compatibility, if Term is invalid for the index, do nothing but return an
         // Opstamp
-        self.delete_query(Box::new(query))
+        self.try_delete_term(term)
             .unwrap_or_else(|_| self.stamper.stamp())
+    }
+
+    /// Delete all documents containing a given term.
+    ///
+    /// Same as [`IndexWriter::delete_term`], but returns an `Err` if the term cannot be used
+    /// to delete documents, for instance because its field is not indexed, instead of
+    /// silently deleting nothing.
+    pub fn try_delete_term(&self, term: Term) -> crate::Result<Opstamp> {
+        let query = TermQuery::new(term, IndexRecordOption::Basic);
+        self.delete_query(Box::new(query))
     }
 
     /// Delete all documents matching a given query.
@@ -876,6 +889,36 @@ mod tests {
         ];
         let batch_opstamp1 = index_writer.run(operations).unwrap();
         assert_eq!(batch_opstamp1, 2u64);
+    }
+
+    #[test]
+    fn test_try_delete_term_on_field_not_indexed() {
+        let mut schema_builder = schema::Schema::builder();
+        let indexed = schema_builder.add_u64_field("indexed", INDEXED);
+        let not_indexed = schema_builder.add_u64_field("not_indexed", STORED);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer
+            .add_document(doc!(indexed => 1u64, not_indexed => 1u64))
+            .unwrap();
+        index_writer.commit().unwrap();
+
+        assert!(matches!(
+            index_writer.try_delete_term(Term::from_field_u64(not_indexed, 1u64)),
+            Err(TantivyError::SchemaError(_))
+        ));
+        // `delete_term` keeps ignoring the error.
+        index_writer.delete_term(Term::from_field_u64(not_indexed, 1u64));
+        index_writer.commit().unwrap();
+        let reader = index.reader().unwrap();
+        assert_eq!(reader.searcher().num_docs(), 1);
+
+        let opstamp = index_writer
+            .try_delete_term(Term::from_field_u64(indexed, 1u64))
+            .unwrap();
+        assert_eq!(index_writer.commit().unwrap(), opstamp + 1);
+        reader.reload().unwrap();
+        assert_eq!(reader.searcher().num_docs(), 0);
     }
 
     #[test]
