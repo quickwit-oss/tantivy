@@ -166,7 +166,7 @@ pub fn update_edge_pair_min_distance(
     if *min_dist == S1ChordAngle::zero() {
         return false;
     }
-    if crossing_sign(a0, a1, b0, b1) >= 0 {
+    if S2EdgeCrosser::new(a0, a1).intersects(b0, b1) {
         *min_dist = S1ChordAngle::zero();
         return true;
     }
@@ -183,15 +183,17 @@ pub fn update_edge_pair_min_distance(
     a | b | c | d
 }
 
-// Compare the fixed edge AB with CD using the same inclusive threshold as
-// the search. Restart even for adjacent edges to start with the same sign
-// as a fresh crosser.
+// Even a point on the arc can have a positive computed distance to
+// its projection. Decide contact before comparing with the limit.
 pub(super) fn edge_pair_within(
-    edge: &mut S2EdgeCrosser,
+    edge: &S2EdgeCrosser,
     c: &[f64; 3],
     d: &[f64; 3],
     limit: S1ChordAngle,
 ) -> bool {
+    if edge.intersects(c, d) {
+        return S1ChordAngle::zero() <= limit;
+    }
     let mut distance = S1ChordAngle::infinity();
     if edge.a() == edge.b() {
         assert!((norm2(c) - 1.0).abs() < 5.0 * f64::EPSILON);
@@ -207,11 +209,6 @@ pub(super) fn edge_pair_within(
         return always_update_min_interior_distance::<false>(p, c, d, pc, pd, &mut distance)
             && distance <= limit;
     }
-    edge.restart_at(c);
-    if edge.crossing_sign(d) >= 0 {
-        return S1ChordAngle::zero() <= limit;
-    }
-
     let a = edge.a();
     let b = edge.b();
     let ab = norm2(&sub(a, b));
@@ -245,9 +242,8 @@ pub fn is_edge_pair_distance_less(
     b1: &[f64; 3],
     distance: S1ChordAngle,
 ) -> bool {
-    // If the edges cross or share an endpoint, the minimum distance is zero.
-    if crossing_sign(a0, a1, b0, b1) >= 0 {
-        return distance != S1ChordAngle::zero();
+    if S2EdgeCrosser::new(a0, a1).intersects(b0, b1) {
+        return S1ChordAngle::zero() < distance;
     }
     // Otherwise the minimum distance is achieved at an endpoint of at least
     // one of the endpoints of the two edges.  Written this way for short circuiting.
@@ -255,12 +251,6 @@ pub fn is_edge_pair_distance_less(
         || is_distance_less(a1, b0, b1, distance)
         || is_distance_less(b0, a0, a1, distance)
         || is_distance_less(b1, a0, a1, distance)
-}
-
-// Convenience wrapper matching S2::CrossingSign in s2edge_crossings.cc.
-fn crossing_sign(a: &[f64; 3], b: &[f64; 3], c: &[f64; 3], d: &[f64; 3]) -> i32 {
-    let mut crosser = S2EdgeCrosser::new(a, b);
-    crosser.crossing_sign_two(c, d)
 }
 
 // Port of GetUpdateMinInteriorDistanceMaxError.

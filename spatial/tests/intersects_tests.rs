@@ -2,6 +2,7 @@ use common::CountingWriter;
 
 use super::*;
 use crate::spatial::covering::{crossing_parity, split_edges};
+use crate::spatial::edge_crosser::EdgeCrosser;
 use crate::spatial::edge_reader::EdgeReader;
 use crate::spatial::edge_writer::EdgeWriter;
 use crate::spatial::geometry::{to_geometry_set, Geometry};
@@ -398,4 +399,170 @@ fn test_overlapping_members_have_separate_interiors() {
     fixture.check(&query(vec![b.clone()]), &[0]);
     fixture.check(&multipart, &[0]);
     fixture.check(&query(vec![b, a]), &[0]);
+}
+
+#[test]
+fn test_interior_ranges_clear_the_padded_rim() {
+    use crate::spatial::surface::cell_bound_uv;
+
+    for face in 0..6 {
+        let leaf = S2CellId::from_face_ij(face, 0, 0);
+        for root in [leaf.parent(0), leaf.parent(26)] {
+            let nominal = cell_bound_uv::<Sphere>(root);
+            let mut stack = vec![(root, ALL_SIDES)];
+            while let Some((id, sides)) = stack.pop() {
+                let cell = S2PaddedCell::<Sphere>::new(id, Sphere::CELL_PADDING);
+                let padded = cell.bound();
+                assert_eq!(sides == 0, nominal.contains(&padded));
+                if id.level() < root.level() + 4 {
+                    for child in id.children() {
+                        stack.push((child, child_sides(sides, &cell, child)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_closed_arcs_use_represented_directions() {
+    let x = [1.0, 0.0, 0.0];
+    let y = [0.0, 1.0, 0.0];
+    let z = [0.0, 0.0, 1.0];
+    let p = [1.0 + f64::EPSILON, 0.0, 0.0];
+    let opposite = [-p[0], 0.0, 0.0];
+    let near = [-1.0, 1e-20, 0.0];
+    let west = [0.8, -0.6, 0.0];
+    let east = [0.8, 0.6, 0.0];
+    for (a, b, c, d, expected) in [
+        (x, x, p, p, true),
+        (x, x, opposite, opposite, false),
+        (x, y, p, p, true),
+        (x, y, opposite, opposite, false),
+        (x, y, p, z, true),
+        (x, y, opposite, z, false),
+        (x, near, y, y, true),
+        (x, near, opposite, opposite, false),
+        // Both arcs straddle the other's great circle, but they can
+        // cross it at opposite ends of a diameter.
+        (west, east, [0.8, 0.0, 0.6], [0.8, 0.0, -0.6], true),
+        (west, east, [-0.8, 0.0, 0.6], [-0.8, 0.0, -0.6], false),
+    ] {
+        for (u, v) in [(a, b), (b, a)] {
+            for (s, t) in [(c, d), (d, c)] {
+                assert_eq!(S2EdgeCrosser::new(&u, &v).intersects(&s, &t), expected);
+                assert_eq!(S2EdgeCrosser::new(&s, &t).intersects(&u, &v), expected);
+            }
+        }
+    }
+}
+
+fn check_pair(a: &Geometry<Sphere>, b: &Geometry<Sphere>, contact: bool) {
+    let expected: &[u32] = if contact { &[0] } else { &[] };
+    for (stored, requested) in [(a, b), (b, a)] {
+        let fixture = Fixture::new(std::slice::from_ref(stored));
+        fixture.check(&query(vec![requested.clone()]), expected);
+    }
+}
+
+#[test]
+fn test_sphere_line_contacts() {
+    let p = Sphere::project;
+    let a = p(-2.0, 0.0);
+    let b = p(2.0, 0.0);
+    let middle = p(0.0, 0.0);
+    let above = p(0.0, 1e-10);
+    let north = p(0.0, 1.0);
+    let south = p(0.0, -1.0);
+    check_pair(&Geometry::Point(a), &Geometry::Point(a), true);
+    check_pair(&Geometry::Point(middle), &Geometry::Point(above), false);
+
+    // All points on the equator have an exactly zero z coordinate.
+    for ends in [[a, b], [b, a]] {
+        let line = Geometry::LineString(ends.to_vec());
+        for point in [a, b, middle] {
+            check_pair(&line, &Geometry::Point(point), true);
+        }
+        check_pair(&line, &Geometry::Point(above), false);
+        for vertices in [
+            vec![a, b],
+            vec![p(-1.0, 0.0), p(1.0, 0.0)],
+            vec![middle, p(3.0, 0.0)],
+            vec![b, p(3.0, 0.0)],
+            vec![middle, north],
+            vec![south, north],
+            vec![p(-1.0, 1.0), middle, p(1.0, 1.0)],
+        ] {
+            check_pair(&line, &Geometry::LineString(vertices), true);
+        }
+        for vertices in [vec![above, north], vec![p(2.0001, 0.0), p(3.0, 0.0)]] {
+            check_pair(&line, &Geometry::LineString(vertices), false);
+        }
+    }
+}
+
+#[test]
+fn test_sphere_polygon_contacts() {
+    let uv = |u, v| Sphere::face_uv_to_point(0, u, v);
+    let mut corners = [uv(-0.5, 0.0), uv(0.5, 0.0), uv(0.5, 0.5), uv(-0.5, 0.5)];
+    let south = rectangle(-0.5, -0.5, 0.5, 0.0);
+    let apart = rectangle(-0.5, -0.5, 0.5, -1e-10);
+    let pin = rectangle(0.5, -0.5, 0.7, 0.0);
+    let touch = Geometry::Polygon(vec![vec![
+        uv(0.0, 0.0),
+        uv(-0.1, -0.1),
+        uv(0.1, -0.1),
+        uv(0.0, 0.0),
+    ]]);
+    let along = Geometry::LineString(vec![uv(-0.25, 0.0), uv(0.25, 0.0)]);
+    let end = Geometry::LineString(vec![uv(0.0, -0.1), uv(0.0, 0.0)]);
+    for _ in 0..4 {
+        let mut ring = corners.to_vec();
+        ring.push(ring[0]);
+        let polygon = Geometry::Polygon(vec![ring.clone()]);
+        ring.reverse();
+        check_pair(&polygon, &polygon, true);
+        check_pair(&polygon, &Geometry::Polygon(vec![ring]), true);
+        for shape in [&south, &pin, &touch, &along, &end] {
+            check_pair(&polygon, shape, true);
+        }
+        check_pair(&polygon, &apart, false);
+        corners.rotate_left(1);
+    }
+
+    let shell = rectangle::<Sphere>(-0.8, -0.8, 0.8, 0.8);
+    let Geometry::Polygon(mut rings) = shell else {
+        unreachable!()
+    };
+    let Geometry::Polygon(hole) = south else {
+        unreachable!()
+    };
+    rings.extend(hole);
+    let polygon = Geometry::Polygon(rings);
+    check_pair(&polygon, &along, true);
+    check_pair(&polygon, &Geometry::Point(uv(0.0, 0.0)), true);
+    check_pair(&polygon, &Geometry::Point(uv(0.0, -1e-10)), false);
+    let far = Geometry::Point(uv(0.9, 0.9));
+    for members in [vec![along.clone(), far.clone()], vec![far.clone(), along]] {
+        check_pair(&polygon, &Geometry::GeometryCollection(members), true);
+    }
+    check_pair(&polygon, &far, false);
+}
+
+#[test]
+fn test_sphere_contacts_across_faces() {
+    for v in [0.0, 1.0] {
+        let p = Sphere::face_uv_to_point(0, 1.0, v);
+        let q = Sphere::face_uv_to_point(1, -1.0, v);
+        assert_eq!(p, q);
+        let a = Geometry::LineString(vec![Sphere::face_uv_to_point(0, 0.8, v), p]);
+        let b = Geometry::LineString(vec![q, Sphere::face_uv_to_point(1, -0.8, v)]);
+        check_pair(&a, &b, true);
+        check_pair(&a, &Geometry::Point(q), true);
+        check_pair(
+            &a,
+            &Geometry::Point(Sphere::face_uv_to_point(1, -0.999, v)),
+            false,
+        );
+    }
 }

@@ -4,7 +4,7 @@
 //! in pathological cases.
 //!
 //! From s2predicates.h, s2predicates.cc, s2edge_crossings.h and s2edge_crossings.cc.
-use num_traits::Zero;
+use num_traits::{Signed, Zero};
 
 use super::exact::{exact_cross, expensive_sign, to_exact, ExactPoint};
 use super::math::{cross, dot, ldexp, norm2};
@@ -633,6 +633,31 @@ pub fn vertex_crossing(a: &[f64; 3], b: &[f64; 3], c: &[f64; 3], d: &[f64; 3]) -
     false
 }
 
+// Boundary contact needs the actual zero, not the side chosen for parity.
+fn side(a: &[f64; 3], b: &[f64; 3], p: &[f64; 3], normal: &[f64; 3]) -> i32 {
+    let sign = triage_sign(a, b, p, normal);
+    if sign != 0 {
+        sign
+    } else {
+        expensive_sign(a, b, p, false)
+    }
+}
+
+// P lies on the great circle of AB. It lies on the minor arc if it is
+// a nonnegative combination of A and B. For P = uA + vB, P x B and
+// A x P are u and v times A x B. One nonzero coordinate suffices.
+fn on_minor_arc(a: &[f64; 3], b: &[f64; 3], p: &[f64; 3]) -> bool {
+    let a = to_exact(a);
+    let b = to_exact(b);
+    let p = to_exact(p);
+    let normal = exact_cross(&a, &b);
+    let Some(k) = normal.iter().position(|v| !v.is_zero()) else {
+        return false;
+    };
+    let forward = |n: ExactPoint| n[k].is_zero() || n[k].is_positive() == normal[k].is_positive();
+    forward(exact_cross(&p, &b)) && forward(exact_cross(&a, &p))
+}
+
 /// Efficiently tests edges against a fixed edge AB.
 ///
 /// This is especially efficient when testing against an edge chain connecting vertices
@@ -689,6 +714,48 @@ impl S2EdgeCrosser {
     /// Returns the current chain vertex C.
     pub fn c(&self) -> &[f64; 3] {
         &self.c
+    }
+
+    // Test the closed arcs without changing the chain used for parity.
+    pub(super) fn intersects(&self, c: &[f64; 3], d: &[f64; 3]) -> bool {
+        let a = &self.a;
+        let b = &self.b;
+        if a == c || a == d || b == c || b == d {
+            return true;
+        }
+
+        // A point is stored as a pair of identical vertices. Different
+        // unit length roundings can still represent the same direction.
+        if a == b {
+            if c == d {
+                return dot(a, c) > 0.0
+                    && cross(a, c) == [0.0; 3]
+                    && exact_cross(&to_exact(a), &to_exact(c))
+                        .iter()
+                        .all(Zero::is_zero);
+            }
+            return side(c, d, a, &cross(c, d)) == 0 && on_minor_arc(c, d, a);
+        }
+        let acb = -side(a, b, c, &self.a_cross_b);
+        if c == d {
+            return acb == 0 && on_minor_arc(a, b, c);
+        }
+        let bda = side(a, b, d, &self.a_cross_b);
+        if acb == -bda && acb != 0 {
+            return false;
+        }
+
+        // A proper crossing has four equal nonzero signs. Any other
+        // contact puts an endpoint on the opposite arc. Check both
+        // ways since one arc may lie entirely within the other.
+        let cd = cross(c, d);
+        let cbd = -side(c, d, b, &cd);
+        let dac = side(c, d, a, &cd);
+        (acb != 0 && acb == bda && acb == cbd && acb == dac)
+            || (acb == 0 && on_minor_arc(a, b, c))
+            || (bda == 0 && on_minor_arc(a, b, d))
+            || (cbd == 0 && on_minor_arc(c, d, b))
+            || (dac == 0 && on_minor_arc(c, d, a))
     }
 
     /// Tests whether the fixed edge AB crosses edge CD.

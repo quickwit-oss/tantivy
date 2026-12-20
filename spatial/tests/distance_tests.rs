@@ -208,6 +208,32 @@ impl Fixture {
         (hits, stats)
     }
 
+    fn check_contact(&self, geometry: &Geometry<Plane>, expected: &[u32]) {
+        let set = to_geometry_set(&geometry.project::<Sphere>(), 0);
+        let intersects = Intersects::new(set.clone(), CovererOptions::default());
+        let zero = Distance::new(set, 0.0, CovererOptions::default());
+        let mut filter = BitSet::with_max_value(self.max_doc);
+        for doc in (0..self.max_doc).step_by(2) {
+            filter.insert(doc);
+        }
+        for reader in [
+            CellIndexReader::open(&self.cells).unwrap(),
+            CellIndexReader::open_with_doc_ids(&self.cells, &self.doc_ids).unwrap(),
+        ] {
+            let mut resolver =
+                EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&self.edges).unwrap()]);
+            for terms in [None, Some(&filter)] {
+                let hits = intersects.search(&reader, terms, &mut resolver, self.max_doc);
+                let near = zero.search(&reader, terms, &mut resolver, self.max_doc);
+                for doc in 0..self.max_doc {
+                    let want = expected.contains(&doc) && terms.is_none_or(|f| f.contains(doc));
+                    assert_eq!(hits.contains(doc), want, "Intersects, document {doc}");
+                    assert_eq!(near.contains(doc), want, "Distance, document {doc}");
+                }
+            }
+        }
+    }
+
     fn check(&self, geometry: &Geometry<Plane>, meters: f64, expected: &[u32]) {
         let set = to_geometry_set(&geometry.project::<Sphere>(), 0);
         if meters > 0.0 {
@@ -534,7 +560,7 @@ fn test_point_queries_and_zero_distance_convention() {
     fixture.check(
         &Geometry::LineString(vec![[0.01, 0.0], [0.02, 0.01]]),
         0.0,
-        &[],
+        &[0],
     );
     fixture.check(
         &Geometry::LineString(vec![[0.0, -0.01], [0.0, 0.01]]),
@@ -1280,15 +1306,12 @@ fn test_edge_pair_within() {
         (z, z),
     ];
     for (a, b) in edges {
-        let mut edge = S2EdgeCrosser::new(&a, &b);
+        let edge = S2EdgeCrosser::new(&a, &b);
         for (c, d) in edges {
             let mut distance = S1ChordAngle::infinity();
             update_edge_pair_min_distance(&a, &b, &c, &d, &mut distance);
             for limit in [distance.predecessor(), distance, distance.successor()] {
-                assert_eq!(
-                    edge_pair_within(&mut edge, &c, &d, limit),
-                    distance <= limit
-                );
+                assert_eq!(edge_pair_within(&edge, &c, &d, limit), distance <= limit);
                 if !limit.is_special() && distance <= limit {
                     let query = EdgeBall::new(c, d).expanded(discovery_distance(limit));
                     assert!(!EdgeBall::new(a, b).disjoint(&query));
@@ -1611,6 +1634,42 @@ fn test_occupied_inside_ranges_respect_holes_filters_and_deletes() {
 }
 
 #[test]
+fn test_exact_contact_precedes_the_distance_threshold() {
+    use crate::spatial::s2edge_distances::is_edge_pair_distance_less;
+
+    // The computed distance to the projection on the short arc can
+    // round up to 2^-53 radians. Both arcs lie on the equator.
+    let point = Geometry::Point([73.0, 0.0]);
+    let short = Geometry::LineString(vec![[72.0, 0.0], [74.0, 0.0]]);
+    let p = Sphere::project(73.0, 0.0);
+    let a = Sphere::project(72.0, 0.0);
+    let b = Sphere::project(74.0, 0.0);
+    let zero = S1ChordAngle::zero();
+    assert!(!is_edge_pair_distance_less(&p, &p, &a, &b, zero));
+    assert!(is_edge_pair_distance_less(&p, &p, &a, &b, zero.successor()));
+    let values = [
+        short.clone(),
+        Geometry::LineString(vec![[71.0, 0.0], [75.0, 0.0]]),
+        point.clone(),
+        Geometry::Point([73.0, 1e-10]),
+    ];
+    for merged in [false, true] {
+        let fixture = Fixture::build(&values, merged);
+        fixture.check_contact(&point, &[0, 1, 2]);
+        fixture.check_contact(&short, &[0, 1, 2]);
+        let meters = 2.0_f64.powi(-60) * EARTH_RADIUS;
+        fixture.check(&point, meters, &[0, 1, 2]);
+        let (hits, _) = fixture.occupied_stats(&short, meters, None);
+        assert_eq!(hits.len(), 3);
+        assert!(hits.contains(0) && hits.contains(1) && hits.contains(2));
+
+        // Squaring the latitude difference underflows, but the
+        // represented directions are distinct.
+        fixture.check_contact(&Geometry::Point([73.0, 1e-170]), &[]);
+    }
+}
+
+#[test]
 fn test_occupied_tiny_distance_across_a_padded_divider() {
     // The point lies just outside the diagonal. The other points force
     // a split and the first point can be listed on both sides of it.
@@ -1620,7 +1679,16 @@ fn test_occupied_tiny_distance_across_a_padded_divider() {
     let mut ring = vec![[-31.0, 26.0], [31.0, -26.000000000000576]];
     ring.extend((9..=31).rev().step_by(2).map(|x| [x as f64, 26.0]));
     ring.push(ring[0]);
-    let polygon = Geometry::Polygon(vec![ring]);
+    let polygon = Geometry::Polygon(vec![ring.clone()]);
+    ring[1][1] = -26.0000000000007;
+    let nearer = Geometry::Polygon(vec![ring]);
+    Fixture::new(std::slice::from_ref(&polygon)).check_contact(&point, &[]);
+    Fixture::new(&points[..1]).check_contact(&polygon, &[]);
+    for merged in [false, true] {
+        let fixture = Fixture::build(&points, merged);
+        fixture.check_contact(&polygon, &(1..fixture.max_doc).collect::<Vec<_>>());
+        fixture.check_contact(&nearer, &(0..fixture.max_doc).collect::<Vec<_>>());
+    }
     let distance = full_distance(
         &to_geometry_set(&polygon.project::<Sphere>(), 0),
         &to_geometry_set(&point.project::<Sphere>(), 0),
@@ -1685,6 +1753,7 @@ fn test_occupied_interior_across_three_faces() {
             faces[cell.cell_id.face() as usize] = true;
         }
         assert_eq!(faces, [true, true, true, false, false, false]);
+        fixture.check_contact(&shape, &(0..fixture.max_doc).collect::<Vec<_>>());
         fixture.check_reference(&shape, 10000.0);
         let (hits, stats) = fixture.occupied_stats(&shape, 10000.0, None);
         assert_eq!(hits.len(), values.len());

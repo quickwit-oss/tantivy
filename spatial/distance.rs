@@ -602,7 +602,7 @@ impl<S: Surface> Distance<S> {
                     if !located.closed {
                         continue;
                     }
-                    let inside = if self.query_tree.is_some() {
+                    let inside = if self.max_distance.is_none() || self.query_tree.is_some() {
                         // Use complete stored rings rather than a clipped cell's interior state.
                         if RECORD {
                             stats.containment.complete_member_contains_tests += 1;
@@ -1101,9 +1101,7 @@ impl<S: Surface> Distance<S> {
                     let (a, b) = located.edge(candidate_edge);
                     let stored_ball =
                         (!self.query_balls.is_empty()).then(|| EdgeBall::new(xyz(&a), xyz(&b)));
-                    let mut pair = self
-                        .max_distance
-                        .map(|limit| (S2EdgeCrosser::new(&xyz(&a), &xyz(&b)), limit));
+                    let edge = S2EdgeCrosser::new(&xyz(&a), &xyz(&b));
                     for &query_edge in query_edges {
                         if let Some(ball) = &stored_ball {
                             if ball.disjoint(&self.query_balls[query_edge as usize]) {
@@ -1117,11 +1115,11 @@ impl<S: Surface> Distance<S> {
                             stats.edge_pairs += 1;
                         }
                         let (c, d) = self.edge(query_edge);
-                        if let Some((edge, limit)) = &mut pair {
-                            found = edge_pair_within(edge, &xyz(&c), &xyz(&d), *limit);
+                        found = if let Some(limit) = self.max_distance {
+                            edge_pair_within(&edge, &xyz(&c), &xyz(&d), limit)
                         } else {
-                            found = S::EdgeCrosser::new(&a, &b).crossing_sign_two(&c, &d) > 0;
-                        }
+                            edge.intersects(&xyz(&c), &xyz(&d))
+                        };
                         if found {
                             break 'pairs;
                         }

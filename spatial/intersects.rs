@@ -1,10 +1,9 @@
 //! Intersects query over the field's surface.
 //!
 //! Plane decides the relation over complete values with boundary-inclusive contact.
-//! Sphere uses the covering walk below. For each candidate geometry encountered during
-//! the covering walk: first-encounter containment tests (both directions), then edge crossing tests
-//! in every cell where the geometry appears. A hit bitset skips confirmed geometries. A
-//! containment-tested bitset ensures the containment tests run at most once per geometry.
+//! Sphere tests closed arcs where the two coverings meet. If the boundaries
+//! do not meet, one vertex per connected member suffices for containment.
+//! Test both directions since either polygon may enclose the other.
 
 use std::collections::BinaryHeap;
 
@@ -12,7 +11,8 @@ use common::BitSet;
 
 use super::cell_index_reader::CellIndexReader;
 use super::covering::{covering_contains_center, covering_split, CoveringCell};
-use super::edge_crosser::EdgeCrosser;
+use super::crossings::S2EdgeCrosser;
+use super::distance_bounds::xyz;
 use super::edge_provider::EdgeProvider;
 use super::edge_resolver::EdgeResolver;
 use super::geometry_set::GeometrySet;
@@ -27,6 +27,15 @@ use super::surface::Surface;
 use crate::spatial::clip_options::ClipOptions;
 use crate::spatial::clipper::Clipper;
 use crate::spatial::shape_index::ShapeIndex;
+
+// Sides of the first edge-free interior cell still touched by a
+// descendant. The low two bits are the u sides and the next two the v sides.
+const ALL_SIDES: u8 = 0b1111;
+
+fn child_sides<S: Surface>(sides: u8, parent: &S2PaddedCell<S>, child: S2CellId) -> u8 {
+    let (i, j) = parent.get_child_ij(i32::from(child.child_position()));
+    sides & ((1 << i) | (4 << j))
+}
 
 /// Prepared intersects query, built once from a geometry and applied per segment.
 pub struct Intersects<S: Surface> {
@@ -91,45 +100,29 @@ impl<S: Surface> Intersects<S> {
         let mut doc_ids = BitSet::with_max_value(max_doc);
         let mut containment_tested = BitSet::with_max_value(geometry_count);
 
-        // Cheap query-point-in-candidate path. The segment cell containing each query member's
-        // first vertex already tells us whether each indexed polygon contains the cell center; the
-        // cell's clipped edges tell us whether the query vertex is on the same side.
-        for query_edge_set in &self.query_edges.set.members {
-            if query_edge_set.vertices.is_empty() {
+        // Locate possible enclosing polygons by the query vertex, but
+        // test their complete rings rather than the stored center flag.
+        for member in &self.query_edges.set.members {
+            let Some(point) = member.vertices.first() else {
                 continue;
-            }
-            let query_vertex = &query_edge_set.vertices[0];
-            let query_point_cell_id = S::cell_id_from_point(query_vertex);
-            if let Some(qpc) = reader.find(query_point_cell_id) {
-                let cell_center = S::cell_center(qpc.cell_id);
-                for shape in &qpc.shapes {
-                    let gid = shape.geometry_id.1;
-                    let doc_id = edge_resolver.doc_id_for(shape.geometry_id);
-                    if let Some(filter) = terms_filter {
-                        if !filter.contains(doc_id) {
-                            seen.insert(gid);
-                            continue;
-                        }
-                    }
-                    let located = edge_resolver.locate(shape.geometry_id);
-                    if !located.closed {
-                        continue;
-                    }
-                    let mut inside = shape.contains_center;
-                    if !shape.edge_indices.is_empty() {
-                        let mut crosser = S::EdgeCrosser::new(&cell_center, query_vertex);
-                        for &edge_idx in &shape.edge_indices {
-                            let (v0, v1) = located.edge(edge_idx);
-                            if crosser.edge_or_vertex_crossing_two(&v0, &v1) {
-                                inside = !inside;
-                            }
-                        }
-                    }
-                    if !inside {
-                        continue;
-                    }
+            };
+            let Some(cell) = reader.find(S::cell_id_from_point(point)) else {
+                continue;
+            };
+            for shape in &cell.shapes {
+                let gid = shape.geometry_id.1;
+                if seen.contains(gid) {
+                    continue;
+                }
+                let doc_id = edge_resolver.doc_id_for(shape.geometry_id);
+                if doc_ids.contains(doc_id) || terms_filter.is_some_and(|f| !f.contains(doc_id)) {
                     seen.insert(gid);
-                    doc_ids.insert(located.doc_id);
+                    continue;
+                }
+                let located = edge_resolver.locate(shape.geometry_id);
+                if located.closed && located.contains_point(point) {
+                    seen.insert(gid);
+                    doc_ids.insert(doc_id);
                 }
             }
         }
@@ -141,20 +134,13 @@ impl<S: Surface> Intersects<S> {
 
             let (index_start, index_end) = reader.range_for_cell(cell_id, 0, reader.cell_count());
 
-            let first_index_level = if index_start < index_end {
-                reader.cell_id_at(index_start).level()
-            } else {
-                0
-            };
+            if index_start == index_end {
+                continue;
+            }
+            let first_index_level = reader.cell_id_at(index_start).level();
 
             // Each member needs its own crossing parity.
             for shape in &query_cell.shapes {
-                if index_start == index_end
-                    && shape.edge_indices.is_empty()
-                    && !shape.contains_center
-                {
-                    continue;
-                }
                 heap.push((
                     CoveringCell {
                         pcell: S2PaddedCell::new(cell_id, S::CELL_PADDING),
@@ -165,42 +151,40 @@ impl<S: Surface> Intersects<S> {
                         first_index_level,
                     },
                     shape.geometry_id.1,
+                    ALL_SIDES,
                 ));
             }
         }
 
-        while let Some((entry, member)) = heap.pop() {
+        while let Some((entry, member, sides)) = heap.pop() {
             let member_set = self.query_edges.get_edge_set((0, member));
             debug_assert!(!entry.contains_center || member_set.closed);
-            if entry.query_edges.is_empty()
-                && entry.contains_center
-                && entry.first_index_level > entry.pcell.level()
-            {
-                if reader.has_doc_ids() && terms_filter.is_none() {
-                    reader.visit_doc_ids(entry.index_start, entry.index_end, |doc_id| {
+            // A listing has either an edge meeting the padded cell
+            // within clipping error or a polygon containing its center.
+            // Only a descendant clear of all four sides has a leaf
+            // width to spare for padding and clipping error.
+            let interior = entry.query_edges.is_empty() && entry.contains_center;
+            if interior && sides == 0 && entry.first_index_level >= entry.pcell.level() {
+                let mut admit = |doc_id| {
+                    if terms_filter.is_none_or(|filter| filter.contains(doc_id)) {
                         doc_ids.insert(doc_id);
-                        true
-                    });
+                    }
+                    true
+                };
+                if reader.has_doc_ids() {
+                    reader.visit_doc_ids(entry.index_start, entry.index_end, admit);
                 } else {
                     for pos in entry.index_start..entry.index_end {
-                        let cell = reader.cell_at(pos);
-                        for clipped in &cell.shapes {
-                            let gid = clipped.geometry_id.1;
-                            if seen.contains(gid) {
-                                continue;
+                        for shape in &reader.cell_at(pos).shapes {
+                            let gid = shape.geometry_id.1;
+                            if !seen.contains(gid) {
+                                seen.insert(gid);
+                                admit(edge_resolver.doc_id_for(shape.geometry_id));
                             }
-                            seen.insert(gid);
-                            let doc_id = edge_resolver.doc_id_for(clipped.geometry_id);
-                            if let Some(filter) = terms_filter {
-                                if !filter.contains(doc_id) {
-                                    continue;
-                                }
-                            }
-                            doc_ids.insert(doc_id);
                         }
                     }
                 }
-            } else if entry.pcell.level() < entry.first_index_level && !entry.pcell.id().is_leaf() {
+            } else if entry.pcell.level() < entry.first_index_level {
                 let get_edge = |idx: u32| self.query_edges.get_edge((0, member), idx);
                 let start_for_cell = |cell_id: S2CellId, lo: u32, hi: u32| {
                     let start = reader.start_for_cell(cell_id, lo, hi);
@@ -213,7 +197,7 @@ impl<S: Surface> Intersects<S> {
                 };
                 let mut children = covering_split(&entry, &get_edge, &start_for_cell);
                 // A line can cross the path to a child center without enclosing it.
-                if member_set.closed {
+                if member_set.closed && !interior {
                     let parent_center = entry.pcell.get_center();
                     covering_contains_center::<S>(
                         &parent_center,
@@ -223,60 +207,54 @@ impl<S: Surface> Intersects<S> {
                     );
                 }
                 for child in children {
-                    heap.push((child, member));
+                    let sides = if interior {
+                        child_sides(sides, &entry.pcell, child.pcell.id())
+                    } else {
+                        ALL_SIDES
+                    };
+                    heap.push((child, member, sides));
                 }
             } else {
                 for pos in entry.index_start..entry.index_end {
                     let cell = reader.cell_at(pos);
                     for clipped in &cell.shapes {
                         let gid = clipped.geometry_id.1;
-
-                        if seen.contains(gid) {
+                        let test_edges =
+                            !clipped.edge_indices.is_empty() && !entry.query_edges.is_empty();
+                        if seen.contains(gid) || (!test_edges && containment_tested.contains(gid)) {
+                            continue;
+                        }
+                        let doc_id = edge_resolver.doc_id_for(clipped.geometry_id);
+                        if doc_ids.contains(doc_id)
+                            || terms_filter.is_some_and(|f| !f.contains(doc_id))
+                        {
+                            seen.insert(gid);
                             continue;
                         }
 
-                        let doc_id = edge_resolver.doc_id_for(clipped.geometry_id);
-                        if let Some(filter) = terms_filter {
-                            if !filter.contains(doc_id) {
-                                seen.insert(gid);
-                                continue;
-                            }
-                        }
-
+                        let located = edge_resolver.locate(clipped.geometry_id);
                         if !containment_tested.contains(gid) {
                             containment_tested.insert(gid);
-
-                            let located = edge_resolver.locate(clipped.geometry_id);
-                            let first_vertex = located.vertex(0);
-                            if self.contains_point(&first_vertex) {
+                            if self.contains_point(&located.vertex(0)) {
                                 seen.insert(gid);
-                                doc_ids.insert(located.doc_id);
+                                doc_ids.insert(doc_id);
                                 continue;
                             }
                         }
 
-                        if !clipped.edge_indices.is_empty() && !entry.query_edges.is_empty() {
-                            let located = edge_resolver.locate(clipped.geometry_id);
-                            if located.vertex_count >= 2 {
-                                let crossed = 'crossing: {
-                                    for &candidate_edge_idx in &clipped.edge_indices {
-                                        let (cv0, cv1) = located.edge(candidate_edge_idx);
-                                        let mut crosser = S::EdgeCrosser::new(&cv0, &cv1);
-                                        for &query_edge_idx in &entry.query_edges {
-                                            let (qv0, qv1) = self
-                                                .query_edges
-                                                .get_edge((0, member), query_edge_idx);
-                                            if crosser.crossing_sign_two(&qv0, &qv1) > 0 {
-                                                break 'crossing true;
-                                            }
-                                        }
-                                    }
-                                    false
-                                };
-                                if crossed {
-                                    seen.insert(gid);
-                                    doc_ids.insert(doc_id);
-                                }
+                        if !test_edges {
+                            continue;
+                        }
+                        for &index in &clipped.edge_indices {
+                            let (a, b) = located.edge(index);
+                            let edge = S2EdgeCrosser::new(&xyz(&a), &xyz(&b));
+                            if entry.query_edges.iter().any(|&query_index| {
+                                let (c, d) = self.query_edges.get_edge((0, member), query_index);
+                                edge.intersects(&xyz(&c), &xyz(&d))
+                            }) {
+                                seen.insert(gid);
+                                doc_ids.insert(doc_id);
+                                break;
                             }
                         }
                     }
