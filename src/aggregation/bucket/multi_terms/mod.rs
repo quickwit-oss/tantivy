@@ -1153,7 +1153,7 @@ fn resolve_missing_key(
         Key::F64(value) => Some(value),
         Key::I64(value) => Some(value as f64),
         Key::U64(value) => Some(value as f64),
-        Key::Str(_) => None,
+        Key::Str(_) | Key::U128(_) => None,
     };
     if field_acc.column_type.numerical_type().is_some() {
         if let Some(value) = numeric_value {
@@ -1205,7 +1205,7 @@ fn resolve_column_value(
             Ok(IntermediateKey::Str(date))
         }
         ColumnType::Bool => Ok(IntermediateKey::Bool(bool::from_u64(val))),
-        ColumnType::IpAddr => {
+        ColumnType::IpAddr | ColumnType::U128 => {
             let compact_space_accessor = col
                 .values
                 .clone()
@@ -1219,7 +1219,11 @@ fn resolve_column_value(
                     )
                 })?;
             let val128 = compact_space_accessor.compact_to_u128(val as u32);
-            Ok(IntermediateKey::IpAddr(Ipv6Addr::from_u128(val128)))
+            if *col_type == ColumnType::IpAddr {
+                Ok(IntermediateKey::IpAddr(Ipv6Addr::from_u128(val128)))
+            } else {
+                Ok(IntermediateKey::U128(val128))
+            }
         }
         ColumnType::U64 => Ok(IntermediateKey::U64(val)),
         ColumnType::I64 => Ok(IntermediateKey::I64(i64::from_u64(val))),

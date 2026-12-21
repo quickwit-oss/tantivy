@@ -34,6 +34,7 @@ fn compare_owned_value<const NULLS_FIRST: bool>(lhs: &OwnedValue, rhs: &OwnedVal
         (OwnedValue::Facet(a), OwnedValue::Facet(b)) => a.cmp(b),
         (OwnedValue::Bytes(a), OwnedValue::Bytes(b)) => a.cmp(b),
         (OwnedValue::IpAddr(a), OwnedValue::IpAddr(b)) => a.cmp(b),
+        (OwnedValue::U128(a), OwnedValue::U128(b)) => a.cmp(b),
         (OwnedValue::U64(a), OwnedValue::I64(b)) => {
             if *b < 0 {
                 Ordering::Greater

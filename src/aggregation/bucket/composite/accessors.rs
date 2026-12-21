@@ -1,5 +1,3 @@
-use std::net::Ipv6Addr;
-
 use columnar::column_values::{CompactHit, CompactSpaceU64Accessor};
 use columnar::{
     Column, ColumnType, DictionaryEncodedStrColumn, MonotonicallyMappableToU64, TermOrdHit,
@@ -118,6 +116,7 @@ impl CompositeSourceAccessors {
                     ColumnType::DateTime,
                     ColumnType::Bool,
                     ColumnType::IpAddr,
+                    ColumnType::U128,
                     // ColumnType::Bytes Unsupported
                 ];
                 let mut columns_and_types = reader
@@ -434,7 +433,7 @@ impl PrecomputedAfterKey {
         }
     }
 
-    fn precompute_ip_addr(column: &Column<u64>, key: &Ipv6Addr) -> crate::Result<Self> {
+    fn precompute_u128(column: &Column<u64>, key: u128) -> crate::Result<Self> {
         let compact_space_accessor = column
             .values
             .clone()
@@ -444,9 +443,8 @@ impl PrecomputedAfterKey {
                     "type mismatch: could not downcast to CompactSpaceU64Accessor".to_string(),
                 ))
             })?;
-        let ip_u128 = key.to_bits();
-        let ip_next_compact = compact_space_accessor.u128_to_next_compact(ip_u128);
-        Ok(ip_next_compact.into())
+        let next_compact = compact_space_accessor.u128_to_next_compact(key);
+        Ok(next_compact.into())
     }
 
     fn precompute_term_ord(
@@ -508,7 +506,11 @@ impl PrecomputedAfterKey {
             }
             // ip address
             (ColumnType::IpAddr, CIKey::IpAddr(key)) => {
-                PrecomputedAfterKey::precompute_ip_addr(&composite_accessor.column, key)?
+                PrecomputedAfterKey::precompute_u128(&composite_accessor.column, key.to_bits())?
+            }
+            // u128
+            (ColumnType::U128, CIKey::U128(key)) => {
+                PrecomputedAfterKey::precompute_u128(&composite_accessor.column, *key)?
             }
             // assume the column's type is ordered after the after_key's type
             _ => PrecomputedAfterKey::keep_all(order),

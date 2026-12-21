@@ -133,6 +133,7 @@ impl Weight for FastFieldRangeWeight {
                 | Type::Bytes
                 | Type::Json
                 | Type::IpAddr
+                | Type::U128
                 | Type::Custom => Err(crate::TantivyError::InvalidArgument(format!(
                     "unsupported value bytes type in json term value_bytes {:?}",
                     term_value.typ()
@@ -158,6 +159,29 @@ impl Weight for FastFieldRangeWeight {
                 ip_addr_column.max_value(),
             );
             let docset = RangeDocSet::new(value_range, ip_addr_column);
+            Ok(Box::new(ConstScorer::new(docset, boost)))
+        } else if field_type.value_type() == Type::U128 {
+            let parse_u128 = |term: &Term| {
+                term.value().as_u128().ok_or_else(|| {
+                    crate::TantivyError::InvalidArgument("Expected u128".to_string())
+                })
+            };
+            let bounds: BoundsRange<u128> = self.bounds.map_bound_res(parse_u128)?;
+
+            let Some(u128_column): Option<Column<u128>> =
+                reader.fast_fields().column_opt(&field_name)?
+            else {
+                return Ok(Box::new(EmptyScorer));
+            };
+            let Some(value_range) = bound_range_inclusive_u128(
+                &bounds.lower_bound,
+                &bounds.upper_bound,
+                u128_column.min_value(),
+                u128_column.max_value(),
+            ) else {
+                return Ok(Box::new(EmptyScorer));
+            };
+            let docset = RangeDocSet::new(value_range, u128_column);
             Ok(Box::new(ConstScorer::new(docset, boost)))
         } else if field_type.is_str() {
             let Some(str_dict_column): Option<DictionaryEncodedStrColumn> =
@@ -459,7 +483,7 @@ fn search_on_u64_ff(
 pub(crate) fn maps_to_u64_fastfield(typ: Type) -> bool {
     match typ {
         Type::U64 | Type::I64 | Type::F64 | Type::Bool | Type::Date => true,
-        Type::IpAddr => false,
+        Type::IpAddr | Type::U128 => false,
         Type::Str | Type::Facet | Type::Bytes | Type::Json | Type::Custom => false,
     }
 }
@@ -482,6 +506,59 @@ fn bound_range_inclusive_ip(
         Bound::Unbounded => max_value,
     };
     start_value..=end_value
+}
+
+fn bound_range_inclusive_u128(
+    lower_bound: &Bound<u128>,
+    upper_bound: &Bound<u128>,
+    min_value: u128,
+    max_value: u128,
+) -> Option<RangeInclusive<u128>> {
+    let start_value = match lower_bound {
+        Bound::Included(v) => *v,
+        Bound::Excluded(v) => v.checked_add(1)?,
+        Bound::Unbounded => min_value,
+    };
+    let end_value = match upper_bound {
+        Bound::Included(v) => *v,
+        Bound::Excluded(v) => v.checked_sub(1)?,
+        Bound::Unbounded => max_value,
+    };
+    (start_value <= end_value).then_some(start_value..=end_value)
+}
+
+#[cfg(test)]
+mod u128_bound_tests {
+    use super::*;
+
+    #[test]
+    fn test_bound_range_inclusive_u128_edge_cases() {
+        assert_eq!(
+            bound_range_inclusive_u128(
+                &Bound::Excluded(u128::MAX),
+                &Bound::Unbounded,
+                0,
+                u128::MAX
+            ),
+            None
+        );
+        assert_eq!(
+            bound_range_inclusive_u128(&Bound::Unbounded, &Bound::Excluded(0), 0, u128::MAX),
+            None
+        );
+        assert_eq!(
+            bound_range_inclusive_u128(&Bound::Included(20), &Bound::Included(10), 0, 100),
+            None
+        );
+        assert_eq!(
+            bound_range_inclusive_u128(&Bound::Excluded(10), &Bound::Excluded(20), 0, 100),
+            Some(11..=19)
+        );
+        assert_eq!(
+            bound_range_inclusive_u128(&Bound::Unbounded, &Bound::Unbounded, 5, 50),
+            Some(5..=50)
+        );
+    }
 }
 
 // Returns None, if the range cannot be converted to a inclusive range (which equals to a empty

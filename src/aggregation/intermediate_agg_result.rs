@@ -68,6 +68,8 @@ pub enum IntermediateKey {
     I64(i64),
     /// `u64` key
     U64(u64),
+    /// `u128` key
+    U128(u128),
 }
 
 impl IntermediateKey {
@@ -79,6 +81,7 @@ impl IntermediateKey {
             Self::F64(_) => 3,
             Self::I64(_) => 4,
             Self::U64(_) => 5,
+            Self::U128(_) => 6,
         }
     }
 }
@@ -92,6 +95,7 @@ impl Ord for IntermediateKey {
             (Self::F64(left), Self::F64(right)) => left.total_cmp(right),
             (Self::I64(left), Self::I64(right)) => left.cmp(right),
             (Self::U64(left), Self::U64(right)) => left.cmp(right),
+            (Self::U128(left), Self::U128(right)) => left.cmp(right),
             (left, right) => left.variant_ord().cmp(&right.variant_ord()),
         }
     }
@@ -127,6 +131,7 @@ impl From<Key> for IntermediateKey {
             Key::F64(f) => Self::F64(f),
             Key::U64(f) => Self::U64(f),
             Key::I64(f) => Self::I64(f),
+            Key::U128(v) => Self::U128(v),
         }
     }
 }
@@ -146,6 +151,7 @@ impl From<IntermediateKey> for Key {
             IntermediateKey::Bool(f) => Self::U64(f as u64),
             IntermediateKey::U64(f) => Self::U64(f),
             IntermediateKey::I64(f) => Self::I64(f),
+            IntermediateKey::U128(v) => Self::U128(v),
         }
     }
 }
@@ -159,6 +165,7 @@ impl std::fmt::Display for IntermediateKey {
             IntermediateKey::I64(val) => f.write_str(&val.to_string()),
             IntermediateKey::Bool(val) => f.write_str(&val.to_string()),
             IntermediateKey::IpAddr(val) => f.write_str(&val.to_string()),
+            IntermediateKey::U128(val) => f.write_str(&val.to_string()),
         }
     }
 }
@@ -173,6 +180,7 @@ impl std::hash::Hash for IntermediateKey {
             IntermediateKey::I64(val) => val.hash(state),
             IntermediateKey::Bool(val) => val.hash(state),
             IntermediateKey::IpAddr(val) => val.hash(state),
+            IntermediateKey::U128(val) => val.hash(state),
         }
     }
 }
@@ -1369,6 +1377,8 @@ pub enum CompositeIntermediateKey {
     IpAddr(Ipv6Addr),
     /// Missing value key
     Null,
+    /// Unsigned 128-bit integer key (appended last to preserve postcard variant indices)
+    U128(u128),
 }
 
 impl Eq for CompositeIntermediateKey {}
@@ -1384,6 +1394,7 @@ impl std::hash::Hash for CompositeIntermediateKey {
             CompositeIntermediateKey::I64(val) => val.hash(state),
             CompositeIntermediateKey::DateTime(val) => val.hash(state),
             CompositeIntermediateKey::IpAddr(val) => val.hash(state),
+            CompositeIntermediateKey::U128(val) => val.hash(state),
             CompositeIntermediateKey::Null => {}
         }
     }

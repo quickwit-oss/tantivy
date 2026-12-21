@@ -455,6 +455,7 @@ impl From<CompositeIntermediateKey> for CompositeKey {
                     Self::Str(s.to_string())
                 }
             }
+            CompositeIntermediateKey::U128(v) => Self::Str(v.to_string()),
             CompositeIntermediateKey::F64(f) => Self::F64(f),
             CompositeIntermediateKey::Bool(f) => Self::Bool(f),
             CompositeIntermediateKey::U64(f) => Self::U64(f),

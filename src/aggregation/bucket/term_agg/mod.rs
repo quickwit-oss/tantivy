@@ -1166,6 +1166,7 @@ fn extract_missing_value<T>(
         Key::F64(val) => IntermediateKey::F64(*val),
         Key::U64(val) => IntermediateKey::U64(*val),
         Key::I64(val) => IntermediateKey::I64(*val),
+        Key::U128(val) => IntermediateKey::U128(*val),
     };
     Some((key, bucket))
 }
@@ -1459,14 +1460,14 @@ where
                 let val = bool::from_u64(val);
                 out.push((IntermediateKey::Bool(val), intermediate_entry));
             }
-        } else if column_type == ColumnType::IpAddr {
+        } else if matches!(column_type, ColumnType::IpAddr | ColumnType::U128) {
             let compact_space_accessor = term_req
                 .accessor
                 .as_physical_column()
                 .ok_or_else(|| {
                     TantivyError::AggregationError(
                         crate::aggregation::AggregationError::InternalError(
-                            "IpAddr term keys require a physical column".to_string(),
+                            "u128/IpAddr term keys require a physical column".to_string(),
                         ),
                     )
                 })?
@@ -1489,8 +1490,12 @@ where
                     agg_data,
                 )?;
                 let val: u128 = compact_space_accessor.compact_to_u128(val as u32);
-                let val = Ipv6Addr::from_u128(val);
-                out.push((IntermediateKey::IpAddr(val), intermediate_entry));
+                let key = if column_type == ColumnType::IpAddr {
+                    IntermediateKey::IpAddr(Ipv6Addr::from_u128(val))
+                } else {
+                    IntermediateKey::U128(val)
+                };
+                out.push((key, intermediate_entry));
             }
         } else if column_type == ColumnType::F64 {
             // -0.0 and +0.0 both normalize to I64(0). Sort by normalized key to merge their

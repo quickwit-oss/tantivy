@@ -1432,4 +1432,79 @@ mod tests {
         let vals: Vec<i64> = column.values_for_doc(0u32).collect();
         assert_eq!(&vals, &[33]);
     }
+
+    #[test]
+    fn test_u128_type_term_owned_value_and_fast_field_reader() {
+        use columnar::ColumnarWriter;
+
+        use crate::schema::{Field, OwnedValue, Type};
+        use crate::Term;
+
+        // 1. Type::U128 code roundtrip + Term::from_field_u128
+        assert_eq!(Type::from_code(Type::U128.to_code()), Some(Type::U128));
+        let val = 0x1234_5678_9abc_def0_fedc_ba98_7654_3210u128;
+        let term = Term::from_field_u128(Field::from_field_id(0), val);
+        assert_eq!(term.typ(), Type::U128);
+        assert_eq!(term.value().as_u128(), Some(val));
+        assert_eq!(term.value().as_ip_addr(), None);
+
+        // 2. OwnedValue::U128 serializes as a decimal string (not IPv6)
+        let owned = OwnedValue::U128(val);
+        let json_val = serde_json::to_value(&owned).unwrap();
+        assert_eq!(json_val, serde_json::Value::String(val.to_string()));
+
+        // 3. FastFieldReaders::u128 opens ColumnType::U128, while ip_addr rejects it
+        let mut sb = Schema::builder();
+        sb.add_json_field("attrs", FAST);
+        let schema = sb.build();
+        let col_key = format!(
+            "attrs{}event_id",
+            char::from(common::json_path_writer::JSON_PATH_SEGMENT_SEP)
+        );
+        let mut cw = ColumnarWriter::default();
+        cw.record_u128(0, &col_key, val);
+        cw.record_u128(1, &col_key, val + 1);
+        let mut bytes = Vec::new();
+        cw.serialize(2, None, &mut bytes).unwrap();
+
+        let readers = FastFieldReaders::open(bytes.into(), schema).unwrap();
+        let col = readers.u128("attrs.event_id").unwrap();
+        assert_eq!(col.first(0), Some(val));
+        assert_eq!(col.first(1), Some(val + 1));
+        assert!(readers.ip_addr("attrs.event_id").is_err());
+
+        // 4. OwnedValue::U128 ordering (NaturalComparator / compare_owned_value)
+        use crate::collector::sort_key::{Comparator, NaturalComparator};
+        assert_eq!(
+            NaturalComparator.compare(&OwnedValue::U128(10), &OwnedValue::U128(20)),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            NaturalComparator.compare(&OwnedValue::U128(u128::MAX), &OwnedValue::U128(u128::MAX)),
+            std::cmp::Ordering::Equal
+        );
+
+        // 5. Key::U128 preserves numeric ordering (2 < 10) while serializing as decimal JSON
+        //    string.
+        {
+            use crate::aggregation::intermediate_agg_result::IntermediateKey;
+            use crate::aggregation::Key;
+
+            let k2: Key = IntermediateKey::U128(2).into();
+            let k10: Key = IntermediateKey::U128(10).into();
+            let kmax: Key = IntermediateKey::U128(u128::MAX).into();
+            assert_eq!(k2, Key::U128(2));
+            assert!(k2 < k10);
+            assert!(k10 < kmax);
+            assert_eq!(serde_json::to_value(&k2).unwrap(), serde_json::json!("2"));
+            assert_eq!(
+                serde_json::to_value(&kmax).unwrap(),
+                serde_json::json!(u128::MAX.to_string())
+            );
+            assert_eq!(
+                IntermediateKey::from(kmax),
+                IntermediateKey::U128(u128::MAX)
+            );
+        }
+    }
 }

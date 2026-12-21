@@ -427,6 +427,7 @@ fn build_nodes(
                         ColumnType::DateTime,
                         ColumnType::Bool,
                         ColumnType::IpAddr,
+                        ColumnType::U128,
                     ][..],
                 )
             } else {
@@ -744,6 +745,7 @@ fn prepare_multi_terms_missing(
             Key::F64(_) => ColumnType::F64,
             Key::I64(_) => ColumnType::I64,
             Key::U64(_) => ColumnType::U64,
+            Key::U128(_) => ColumnType::U128,
             Key::Str(_) => unreachable!("handled above"),
         };
         columns
@@ -866,6 +868,7 @@ fn get_term_agg_accessors(
         ColumnType::DateTime,
         ColumnType::Bool,
         ColumnType::IpAddr,
+        ColumnType::U128,
     ];
     if include_bytes {
         allowed_column_types.push(ColumnType::Bytes);
@@ -879,6 +882,7 @@ fn get_term_agg_accessors(
             Key::F64(_) => ColumnType::F64,
             Key::I64(_) => ColumnType::I64,
             Key::U64(_) => ColumnType::U64,
+            Key::U128(_) => ColumnType::U128,
         })
         .unwrap_or(ColumnType::U64);
 
@@ -944,6 +948,7 @@ fn build_terms_or_cardinality_nodes(
                 Key::F64(_) => ColumnType::F64,
                 Key::I64(_) => ColumnType::I64,
                 Key::U64(_) => ColumnType::U64,
+                Key::U128(_) => ColumnType::U128,
             })
             .unwrap_or(ColumnType::U64);
         // This path inspects `ColumnIndex::has_value` per document per accessor to decide which

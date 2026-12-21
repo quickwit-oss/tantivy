@@ -68,13 +68,14 @@ impl SegmentNumericCardinalityCollector {
         } = req_data;
         let column_type = accessor.column_type();
         assert_ne!(column_type, ColumnType::Str);
-        let compact_space_accessor = if column_type == ColumnType::IpAddr {
+        let compact_space_accessor = if matches!(column_type, ColumnType::IpAddr | ColumnType::U128)
+        {
             let compact_space_accessor = accessor
                 .as_physical_column()
                 .ok_or_else(|| {
                     TantivyError::AggregationError(
                         crate::aggregation::AggregationError::InternalError(
-                            "IpAddr cardinality requires a physical column".to_string(),
+                            "u128/IpAddr cardinality requires a physical column".to_string(),
                         ),
                     )
                 })?

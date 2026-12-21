@@ -22,6 +22,7 @@ pub enum DynamicColumn {
     F64(Column<f64>),
     IpAddr(Column<Ipv6Addr>),
     DateTime(Column<DateTime>),
+    U128(Column<u128>),
     /// A `Bytes` column, in either codec.
     Bytes(BytesColumn),
     /// A `Str` column, in either codec.
@@ -38,6 +39,7 @@ impl fmt::Debug for DynamicColumn {
             DynamicColumn::F64(col) => write!(f, "{col:?}")?,
             DynamicColumn::IpAddr(col) => write!(f, "{col:?}")?,
             DynamicColumn::DateTime(col) => write!(f, "{col:?}")?,
+            DynamicColumn::U128(col) => write!(f, "{col:?}")?,
             DynamicColumn::Bytes(col) => write!(f, "{col:?}")?,
             DynamicColumn::Str(col) => write!(f, "{col:?}")?,
         }
@@ -54,6 +56,7 @@ impl DynamicColumn {
             DynamicColumn::F64(c) => &c.index,
             DynamicColumn::IpAddr(c) => &c.index,
             DynamicColumn::DateTime(c) => &c.index,
+            DynamicColumn::U128(c) => &c.index,
             DynamicColumn::Bytes(c) => c.column_index(),
             DynamicColumn::Str(c) => c.column_index(),
         }
@@ -68,6 +71,7 @@ impl DynamicColumn {
             DynamicColumn::F64(c) => c.index,
             DynamicColumn::IpAddr(c) => c.index,
             DynamicColumn::DateTime(c) => c.index,
+            DynamicColumn::U128(c) => c.index,
             DynamicColumn::Bytes(c) => c.into_column_index(),
             DynamicColumn::Str(c) => c.into_column_index(),
         }
@@ -85,6 +89,7 @@ impl DynamicColumn {
             DynamicColumn::F64(c) => c.values.num_vals(),
             DynamicColumn::IpAddr(c) => c.values.num_vals(),
             DynamicColumn::DateTime(c) => c.values.num_vals(),
+            DynamicColumn::U128(c) => c.values.num_vals(),
             DynamicColumn::Bytes(c) => c.num_values(),
             DynamicColumn::Str(c) => c.num_values(),
         }
@@ -98,6 +103,7 @@ impl DynamicColumn {
             DynamicColumn::F64(_) => ColumnType::F64,
             DynamicColumn::IpAddr(_) => ColumnType::IpAddr,
             DynamicColumn::DateTime(_) => ColumnType::DateTime,
+            DynamicColumn::U128(_) => ColumnType::U128,
             DynamicColumn::Bytes(_) => ColumnType::Bytes,
             DynamicColumn::Str(_) => ColumnType::Str,
         }
@@ -113,7 +119,8 @@ impl DynamicColumn {
             | DynamicColumn::U64(_)
             | DynamicColumn::F64(_)
             | DynamicColumn::IpAddr(_)
-            | DynamicColumn::DateTime(_) => None,
+            | DynamicColumn::DateTime(_)
+            | DynamicColumn::U128(_) => None,
         }
     }
 
@@ -261,6 +268,7 @@ static_dynamic_conversions!(Column<DateTime>, DateTime);
 static_dynamic_conversions!(StrColumn, Str);
 static_dynamic_conversions!(BytesColumn, Bytes);
 static_dynamic_conversions!(Column<Ipv6Addr>, IpAddr);
+static_dynamic_conversions!(Column<u128>, U128);
 
 /// Conversions between `DynamicColumn` and the column type of one codec of `Str` or `Bytes`.
 ///
@@ -384,7 +392,7 @@ impl DynamicColumnHandle {
                     )?;
                 Ok(Some(column.term_ord_column))
             }
-            ColumnType::IpAddr => {
+            ColumnType::IpAddr | ColumnType::U128 => {
                 let column = crate::column::open_column_u128_as_compact_u64(
                     column_bytes,
                     self.format_version,
@@ -432,6 +440,9 @@ impl DynamicColumnHandle {
             ColumnType::DateTime => {
                 crate::column::open_column_u64::<DateTime>(column_bytes, self.format_version)?
                     .into()
+            }
+            ColumnType::U128 => {
+                crate::column::open_column_u128::<u128>(column_bytes, self.format_version)?.into()
             }
         };
         Ok(dynamic_column)

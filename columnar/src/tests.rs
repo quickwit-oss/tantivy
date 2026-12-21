@@ -92,6 +92,58 @@ fn test_dataframe_writer_u64_multivalued() {
 }
 
 #[test]
+fn test_dataframe_writer_u128_and_merge() {
+    let mut w1 = ColumnarWriter::default();
+    w1.record_u128(0, "id", 1001u128);
+    w1.record_u128(2, "id", u128::MAX - 5);
+    let mut buf1 = Vec::new();
+    w1.serialize(3, None, &mut buf1).unwrap();
+    let r1 = ColumnarReader::open(buf1).unwrap();
+
+    let cols = r1.read_columns("id").unwrap();
+    assert_eq!(cols.len(), 1);
+    assert_eq!(cols[0].column_type(), ColumnType::U128);
+    let DynamicColumn::U128(col) = cols[0].open().unwrap() else {
+        panic!("expected DynamicColumn::U128");
+    };
+    assert_eq!(col.first(0), Some(1001));
+    assert_eq!(col.first(1), None);
+    assert_eq!(col.first(2), Some(u128::MAX - 5));
+
+    // Merge two columnars and verify U128 stays distinct from IpAddr and preserves values.
+    let mut w2 = ColumnarWriter::default();
+    w2.record_u128(0, "id", 42u128);
+    w2.record_ip_addr(0, "id", Ipv6Addr::from_u128(999));
+    let mut buf2 = Vec::new();
+    w2.serialize(1, None, &mut buf2).unwrap();
+    let r2 = ColumnarReader::open(buf2).unwrap();
+
+    let mut merged_buf = Vec::new();
+    crate::merge_columnar(
+        &[&r1, &r2],
+        &[],
+        crate::MergeRowOrder::Stack(crate::StackMergeOrder::stack(&[&r1, &r2])),
+        &mut merged_buf,
+    )
+    .unwrap();
+    let merged = ColumnarReader::open(merged_buf).unwrap();
+    let merged_cols = merged.read_columns("id").unwrap();
+    // Same column name with U128 and IpAddr must NOT merge into the same column!
+    assert_eq!(merged_cols.len(), 2);
+    let u128_handle = merged_cols
+        .iter()
+        .find(|h| h.column_type() == ColumnType::U128)
+        .unwrap();
+    let DynamicColumn::U128(merged_u128) = u128_handle.open().unwrap() else {
+        panic!();
+    };
+    assert_eq!(merged_u128.first(0), Some(1001));
+    assert_eq!(merged_u128.first(1), None);
+    assert_eq!(merged_u128.first(2), Some(u128::MAX - 5));
+    assert_eq!(merged_u128.first(3), Some(42));
+}
+
+#[test]
 fn test_dataframe_writer_ip_addr() {
     let mut dataframe_writer = ColumnarWriter::default();
     dataframe_writer.record_ip_addr(1, "ip_addr", Ipv6Addr::from_u128(1001));
@@ -775,6 +827,7 @@ proptest! {
                     assert_column_values(col, expected_col_values),
                 DynamicColumn::DateTime(col) =>
                     assert_column_values(col, expected_col_values),
+                DynamicColumn::U128(_) => unreachable!("proptest does not generate u128 yet"),
                 DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(col)) =>
                     assert_bytes_column_values(col, expected_col_values, false),
                 DynamicColumn::Str(StrColumn::DictionaryEncoded(col)) =>
@@ -825,6 +878,7 @@ proptest! {
                         assert_column_values(col, expected_col_values),
                     DynamicColumn::DateTime(col) =>
                         assert_column_values(col, expected_col_values),
+                    DynamicColumn::U128(_) => unreachable!("proptest does not generate u128 yet"),
                     DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(col)) =>
                         assert_bytes_column_values(col, expected_col_values, false),
                     DynamicColumn::Str(StrColumn::DictionaryEncoded(col)) =>

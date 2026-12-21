@@ -238,6 +238,9 @@ impl FastFieldsWriter {
                 ReferenceValueLeaf::IpAddr(val) => {
                     self.columnar_writer.record_ip_addr(doc_id, field_name, val);
                 }
+                ReferenceValueLeaf::U128(val) => {
+                    self.columnar_writer.record_u128(doc_id, field_name, val);
+                }
                 ReferenceValueLeaf::Bool(val) => {
                     self.columnar_writer.record_bool(doc_id, field_name, val);
                 }
@@ -384,6 +387,9 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
             }
             ReferenceValueLeaf::IpAddr(_) => {
                 unimplemented!("IP address support in dynamic fields is not yet implemented")
+            }
+            ReferenceValueLeaf::U128(_) => {
+                unimplemented!("u128 support in dynamic fields is not yet implemented")
             }
             ReferenceValueLeaf::PreTokStr(_) => {
                 unimplemented!(

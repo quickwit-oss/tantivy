@@ -321,6 +321,10 @@ impl TopHitsAggregationReq {
                             .values_for_doc(doc_id)
                             .map(FastFieldValue::Date)
                             .collect::<Vec<_>>(),
+                        DynamicColumn::U128(accessor) => accessor
+                            .values_for_doc(doc_id)
+                            .map(FastFieldValue::U128)
+                            .collect::<Vec<_>>(),
                     })
                     .collect();
 
@@ -352,6 +356,8 @@ pub enum FastFieldValue {
     IpAddr(Ipv6Addr),
     /// A list of values.
     Array(Vec<Self>),
+    /// Unsigned 128-bit integer (appended last to preserve postcard variant indices).
+    U128(u128),
 }
 
 impl From<FastFieldValue> for OwnedValue {
@@ -365,6 +371,7 @@ impl From<FastFieldValue> for OwnedValue {
             FastFieldValue::Date(d) => OwnedValue::Date(d),
             FastFieldValue::Bytes(b) => OwnedValue::Bytes(b),
             FastFieldValue::IpAddr(ip) => OwnedValue::IpAddr(ip),
+            FastFieldValue::U128(val) => OwnedValue::U128(val),
             FastFieldValue::Array(a) => {
                 OwnedValue::Array(a.into_iter().map(OwnedValue::from).collect())
             }

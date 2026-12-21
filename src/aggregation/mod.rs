@@ -334,6 +334,16 @@ pub enum Key {
     U64(u64),
     /// `f64` key
     F64(f64),
+    /// `u128` key (appended last; serialized as a decimal string in JSON)
+    #[serde(serialize_with = "serialize_u128_as_str")]
+    U128(u128),
+}
+
+fn serialize_u128_as_str<S: serde::Serializer>(
+    val: &u128,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&val.to_string())
 }
 impl Eq for Key {}
 
@@ -344,6 +354,7 @@ impl Ord for Key {
             (Self::I64(left), Self::I64(right)) => left.cmp(right),
             (Self::U64(left), Self::U64(right)) => left.cmp(right),
             (Self::F64(left), Self::F64(right)) => left.total_cmp(right),
+            (Self::U128(left), Self::U128(right)) => left.cmp(right),
             // Keep the variant order from the previous derived `PartialOrd` implementation.
             (left, right) => key_variant_ord(left).cmp(&key_variant_ord(right)),
         }
@@ -362,6 +373,7 @@ fn key_variant_ord(key: &Key) -> u8 {
         Key::I64(_) => 1,
         Key::U64(_) => 2,
         Key::F64(_) => 3,
+        Key::U128(_) => 4,
     }
 }
 
@@ -373,6 +385,7 @@ impl std::hash::Hash for Key {
             Key::F64(val) => val.to_bits().hash(state),
             Key::U64(val) => val.hash(state),
             Key::I64(val) => val.hash(state),
+            Key::U128(val) => val.hash(state),
         }
     }
 }
@@ -384,9 +397,10 @@ impl PartialEq for Key {
             (Self::F64(l), Self::F64(r)) => l.to_bits() == r.to_bits(),
             (Self::I64(l), Self::I64(r)) => l == r,
             (Self::U64(l), Self::U64(r)) => l == r,
+            (Self::U128(l), Self::U128(r)) => l == r,
             // we list all variant of left operand to make sure this gets updated when we add
             // variants to the enum
-            (Self::Str(_) | Self::F64(_) | Self::I64(_) | Self::U64(_), _) => false,
+            (Self::Str(_) | Self::F64(_) | Self::I64(_) | Self::U64(_) | Self::U128(_), _) => false,
         }
     }
 }
@@ -398,6 +412,7 @@ impl Display for Key {
             Key::F64(val) => f.write_str(&val.to_string()),
             Key::U64(val) => f.write_str(&val.to_string()),
             Key::I64(val) => f.write_str(&val.to_string()),
+            Key::U128(val) => f.write_str(&val.to_string()),
         }
     }
 }

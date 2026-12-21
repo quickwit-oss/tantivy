@@ -152,6 +152,11 @@ impl Term {
         term
     }
 
+    /// Builds a term given a field, and a `u128`-value
+    pub fn from_field_u128(field: Field, val: u128) -> Term {
+        Term::with_bytes_and_field_and_payload(Type::U128, field, &val.to_be_bytes())
+    }
+
     /// Builds a term given a field, and a `u64`-value
     pub fn from_field_u64(field: Field, val: u64) -> Term {
         Term::from_fast_value(field, &val)
@@ -414,6 +419,16 @@ where B: AsRef<[u8]>
         Some(Ipv6Addr::from_u128(ip_u128))
     }
 
+    /// Returns a `u128` value from the term.
+    pub fn as_u128(&self) -> Option<u128> {
+        if self.typ() != Type::U128 {
+            return None;
+        }
+        Some(u128::from_be_bytes(
+            self.raw_value_bytes_payload().try_into().ok()?,
+        ))
+    }
+
     /// Returns the json path type.
     ///
     /// Returns `None` if the value is not JSON.
@@ -512,6 +527,9 @@ where B: AsRef<[u8]>
             }
             Type::IpAddr => {
                 write_opt(f, self.as_ip_addr())?;
+            }
+            Type::U128 => {
+                write_opt(f, self.as_u128())?;
             }
             // Custom fields produce no terms, so no term ever carries this type.
             Type::Custom => unreachable!("the term does not support custom field types"),

@@ -288,6 +288,7 @@ enum ColumnPaginationOrder {
     Numeric = 3,
     IpAddr = 4,
     DateTime = 5,
+    U128 = 6,
 }
 
 trait ToTypePaginationOrder {
@@ -306,6 +307,7 @@ impl ToTypePaginationOrder for ColumnType {
             ColumnType::F64 | ColumnType::I64 | ColumnType::U64 => ColumnPaginationOrder::Numeric,
             ColumnType::IpAddr => ColumnPaginationOrder::IpAddr,
             ColumnType::DateTime => ColumnPaginationOrder::DateTime,
+            ColumnType::U128 => ColumnPaginationOrder::U128,
             ColumnType::Bytes => panic!("unsupported"),
         }
     }
@@ -321,6 +323,7 @@ impl ToTypePaginationOrder for CompositeIntermediateKey {
             | CompositeIntermediateKey::U64(_) => ColumnPaginationOrder::Numeric,
             CompositeIntermediateKey::IpAddr(_) => ColumnPaginationOrder::IpAddr,
             CompositeIntermediateKey::DateTime(_) => ColumnPaginationOrder::DateTime,
+            CompositeIntermediateKey::U128(_) => ColumnPaginationOrder::U128,
             CompositeIntermediateKey::Null => panic!("null must be handled separately"),
         }
     }
@@ -356,6 +359,7 @@ impl Serialize for AfterKey {
             CompositeIntermediateKey::F64(f) => format!("f64:{}", f),
             CompositeIntermediateKey::IpAddr(ip) => format!("ip:{}", ip),
             CompositeIntermediateKey::DateTime(dt) => format!("dt:{}", dt),
+            CompositeIntermediateKey::U128(v) => format!("u128:{}", v),
             CompositeIntermediateKey::Null => "null:".to_string(),
         };
         serializer.serialize_str(&s)
@@ -415,6 +419,12 @@ impl<'de> Deserialize<'de> for AfterKey {
                 })?;
                 CompositeIntermediateKey::DateTime(dt)
             }
+            "u128" => {
+                let v = parts[1].parse::<u128>().map_err(|e| {
+                    serde::de::Error::custom(format!("failed to parse u128: {}", e))
+                })?;
+                CompositeIntermediateKey::U128(v)
+            }
             "null" => CompositeIntermediateKey::Null,
             _ => {
                 return Err(serde::de::Error::custom("invalid after key type"));
@@ -470,6 +480,7 @@ pub fn composite_intermediate_key_ordering(
         (CIKey::I64(left), CIKey::I64(right)) => left.cmp(right),
         (CIKey::Str(left), CIKey::Str(right)) => left.cmp(right),
         (CIKey::IpAddr(left), CIKey::IpAddr(right)) => left.cmp(right),
+        (CIKey::U128(left), CIKey::U128(right)) => left.cmp(right),
         (CIKey::DateTime(left), CIKey::DateTime(right)) => left.cmp(right),
         (CIKey::U64(left), CIKey::U64(right)) => left.cmp(right),
         (CIKey::F64(f), CIKey::F64(_)) | (CIKey::F64(_), CIKey::F64(f)) if f.is_nan() => {

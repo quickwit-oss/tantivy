@@ -194,10 +194,17 @@ impl FastFieldReaders {
         self.column(field)
     }
 
-    /// Returns the `ip` fast field reader reader associated to `field`.
+    /// Returns the `ip` fast field reader associated to `field`.
+    ///
+    /// If `field` is not an ip fast field, this method returns an Error.
+    pub fn ip_addr(&self, field: &str) -> crate::Result<Column<Ipv6Addr>> {
+        self.column(field)
+    }
+
+    /// Returns the `u128` fast field reader associated to `field`.
     ///
     /// If `field` is not a u128 fast field, this method returns an Error.
-    pub fn ip_addr(&self, field: &str) -> crate::Result<Column<Ipv6Addr>> {
+    pub fn u128(&self, field: &str) -> crate::Result<Column<u128>> {
         self.column(field)
     }
 

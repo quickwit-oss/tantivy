@@ -81,6 +81,8 @@ pub enum Type {
     Json = b'j',
     /// IpAddr
     IpAddr = b'p',
+    /// `u128`
+    U128 = b'U',
     /// A plugin-defined custom type. Opaque to the built-ins; see [`CustomOptions`].
     ///
     /// [`CustomOptions`]: crate::schema::CustomOptions
@@ -98,11 +100,12 @@ impl From<ColumnType> for Type {
             ColumnType::DateTime => Type::Date,
             ColumnType::Bytes => Type::Bytes,
             ColumnType::IpAddr => Type::IpAddr,
+            ColumnType::U128 => Type::U128,
         }
     }
 }
 
-const ALL_TYPES: [Type; 11] = [
+const ALL_TYPES: [Type; 12] = [
     Type::Str,
     Type::U64,
     Type::I64,
@@ -113,6 +116,7 @@ const ALL_TYPES: [Type; 11] = [
     Type::Bytes,
     Type::Json,
     Type::IpAddr,
+    Type::U128,
     Type::Custom,
 ];
 
@@ -154,6 +158,7 @@ impl Type {
             Type::Bytes => "Bytes",
             Type::Json => "Json",
             Type::IpAddr => "IpAddr",
+            Type::U128 => "U128",
             Type::Custom => "Custom",
         }
     }
@@ -173,6 +178,7 @@ impl Type {
             b'b' => Some(Type::Bytes),
             b'j' => Some(Type::Json),
             b'p' => Some(Type::IpAddr),
+            b'U' => Some(Type::U128),
             b'c' => Some(Type::Custom),
             _ => None,
         }

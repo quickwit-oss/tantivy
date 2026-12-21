@@ -442,7 +442,7 @@ fn resolve_term(
     } else if *column_type == ColumnType::Bool {
         let val = bool::from_u64(val);
         CompositeIntermediateKey::Bool(val)
-    } else if *column_type == ColumnType::IpAddr {
+    } else if matches!(*column_type, ColumnType::IpAddr | ColumnType::U128) {
         let compact_space_accessor = column
             .values
             .clone()
@@ -453,8 +453,11 @@ fn resolve_term(
                 ))
             })?;
         let val: u128 = compact_space_accessor.compact_to_u128(val as u32);
-        let val = Ipv6Addr::from_u128(val);
-        CompositeIntermediateKey::IpAddr(val)
+        if *column_type == ColumnType::IpAddr {
+            CompositeIntermediateKey::IpAddr(Ipv6Addr::from_u128(val))
+        } else {
+            CompositeIntermediateKey::U128(val)
+        }
     } else if *column_type == ColumnType::U64 {
         CompositeIntermediateKey::U64(val)
     } else if *column_type == ColumnType::I64 {
