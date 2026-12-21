@@ -634,7 +634,7 @@ pub fn vertex_crossing(a: &[f64; 3], b: &[f64; 3], c: &[f64; 3], d: &[f64; 3]) -
 }
 
 // Boundary contact needs the actual zero, not the side chosen for parity.
-fn side(a: &[f64; 3], b: &[f64; 3], p: &[f64; 3], normal: &[f64; 3]) -> i32 {
+pub(super) fn side(a: &[f64; 3], b: &[f64; 3], p: &[f64; 3], normal: &[f64; 3]) -> i32 {
     let sign = triage_sign(a, b, p, normal);
     if sign != 0 {
         sign

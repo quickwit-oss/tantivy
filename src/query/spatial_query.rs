@@ -17,13 +17,14 @@ use crate::{DocId, DocSet, Score, TERMINATED};
 /// The spatial predicate to apply.
 #[derive(Clone, Debug)]
 pub enum SpatialPredicate {
-    /// Return geometries that contain the query, with a common interior on Plane.
+    /// Return geometries that cover the nonempty query, including its boundary.
+    /// Plane also requires the two interiors to intersect.
     Contains,
     /// Return Plane geometries that cover every point of the nonempty query.
     Covers,
     /// Return geometries that intersect the query polygon.
     Intersects,
-    /// Return geometries covered by the query, including its boundary on Plane.
+    /// Return nonempty geometries covered by the query, including its boundary.
     CoveredBy,
     /// Return geometries within a distance of a query polygon. Distance in radians.
     DistanceWithin(f64),

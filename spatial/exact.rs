@@ -36,7 +36,7 @@ pub(super) fn exact_cross(a: &ExactPoint, b: &ExactPoint) -> ExactPoint {
     ]
 }
 
-fn exact_dot(a: &ExactPoint, b: &ExactPoint) -> BigRational {
+pub(super) fn exact_dot(a: &ExactPoint, b: &ExactPoint) -> BigRational {
     &a[0] * &b[0] + &a[1] * &b[1] + &a[2] * &b[2]
 }
 

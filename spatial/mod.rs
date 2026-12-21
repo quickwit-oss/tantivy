@@ -21,6 +21,7 @@ pub mod clipper;
 pub mod collapse;
 pub mod containment;
 pub mod contains;
+mod coverage;
 pub mod covering;
 pub mod crossings;
 pub mod delta;
