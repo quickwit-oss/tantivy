@@ -9,7 +9,8 @@ use smallvec::smallvec;
 use super::operation::{AddOperation, UserOperation};
 use super::segment_updater::SegmentUpdater;
 use super::{AddBatch, AddBatchReceiver, AddBatchSender, PreparedCommit};
-use crate::directory::{DirectoryLock, GarbageCollectionResult, TerminatingWrite};
+use crate::directory::error::{DeleteError, OpenWriteError};
+use crate::directory::{Directory, DirectoryLock, GarbageCollectionResult, TerminatingWrite};
 use crate::error::TantivyError;
 use crate::fastfield::write_alive_bitset;
 use crate::index::{Index, Segment, SegmentComponent, SegmentId, SegmentMeta, SegmentReader};
@@ -170,9 +171,46 @@ pub fn advance_deletes(
     if num_deleted_docs > num_deleted_docs_before {
         // There are new deletes. We need to write a new delete file.
         segment = segment.with_delete_meta(num_deleted_docs, target_opstamp);
-        let mut alive_doc_file = segment.open_write(SegmentComponent::Delete)?;
-        write_alive_bitset(&alive_bitset, &mut alive_doc_file)?;
-        alive_doc_file.terminate()?;
+        match segment.open_write(SegmentComponent::Delete) {
+            Ok(mut alive_doc_file) => {
+                write_alive_bitset(&alive_bitset, &mut alive_doc_file)?;
+                alive_doc_file.terminate()?;
+            }
+            Err(OpenWriteError::FileAlreadyExists(path)) => {
+                // A delete file for this opstamp already exists. It is either
+                // referenced by the committed meta (a concurrent commit wrote
+                // it while this segment entry was stale), in which case it is
+                // live and must be kept as is, or it is an orphan left by a
+                // commit that stopped after writing the delete file but
+                // before writing `meta.json` (crash, I/O error, rollback).
+                // The orphan is not referenced by any committed meta, and
+                // every retry reaches the same opstamp, so remove it and
+                // write the delete file again instead of failing forever.
+                let committed_meta = segment
+                    .index()
+                    .load_metas()?
+                    .segments
+                    .into_iter()
+                    .find(|meta| {
+                        meta.id() == segment.id()
+                            && meta.delete_opstamp() == Some(target_opstamp)
+                    });
+                if let Some(committed_meta) = committed_meta {
+                    segment = segment.index().segment(committed_meta);
+                } else {
+                    match segment.index().directory().delete(&path) {
+                        Ok(()) | Err(DeleteError::FileDoesNotExist(_)) => {}
+                        Err(DeleteError::IoError { io_error, .. }) => {
+                            return Err(TantivyError::IoError(io_error));
+                        }
+                    }
+                    let mut alive_doc_file = segment.open_write(SegmentComponent::Delete)?;
+                    write_alive_bitset(&alive_bitset, &mut alive_doc_file)?;
+                    alive_doc_file.terminate()?;
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
 
     segment_entry.set_meta(segment.meta().clone());
@@ -920,6 +958,54 @@ mod tests {
 
         let after_delete_opstamp = index.load_metas().unwrap().segments[0].delete_opstamp();
         assert_eq!(after_delete_opstamp, previous_delete_opstamp);
+    }
+
+    #[test]
+    fn test_commit_recovers_from_orphan_delete_file() {
+        // A commit that stops after writing `<segment>.<opstamp>.del` but
+        // before writing `meta.json` (crash, I/O error, rollback) leaves an
+        // orphan delete file behind. The next writer reaches the same
+        // opstamp again, so committing the same delete must not fail with
+        // `FileAlreadyExists` forever.
+        use std::io::Write;
+
+        use crate::directory::{Directory, TerminatingWrite};
+        use crate::index::SegmentComponent;
+
+        let mut schema_builder = schema::Schema::builder();
+        let text_field = schema_builder.add_text_field("text", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer
+            .add_document(doc!(text_field => "hello1"))
+            .unwrap();
+        index_writer
+            .add_document(doc!(text_field => "hello2"))
+            .unwrap();
+        assert!(index_writer.commit().is_ok());
+
+        let delete_opstamp =
+            index_writer.delete_term(Term::from_field_text(text_field, "hello1"));
+
+        // Simulate the orphan: the delete file for the upcoming commit
+        // opstamp (the next stamp after the delete operation) already
+        // exists, but no committed meta references it.
+        let segment_meta = index.load_metas().unwrap().segments[0].clone();
+        let orphan_path = segment_meta
+            .with_delete_meta(1, delete_opstamp + 1)
+            .relative_path(SegmentComponent::Delete);
+        let mut orphan_file = index.directory().open_write(&orphan_path).unwrap();
+        orphan_file.write_all(b"orphan").unwrap();
+        orphan_file.terminate().unwrap();
+
+        assert!(index_writer.commit().is_ok());
+
+        let reader = index.reader().unwrap();
+        reader.reload().unwrap();
+        let searcher = reader.searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        assert_eq!(searcher.segment_reader(0u32).num_docs(), 1);
     }
 
     #[test]
