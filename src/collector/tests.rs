@@ -1,4 +1,4 @@
-use columnar::{BytesColumn, Column};
+use columnar::{Column, DictionaryEncodedBytesColumn};
 
 use super::*;
 use crate::query::{AllQuery, QueryParser};
@@ -224,7 +224,7 @@ pub struct BytesFastFieldTestCollector {
 
 pub struct BytesFastFieldSegmentCollector {
     vals: Vec<u8>,
-    column_opt: Option<BytesColumn>,
+    column_opt: Option<DictionaryEncodedBytesColumn>,
     buffer: Vec<u8>,
 }
 
@@ -245,7 +245,9 @@ impl Collector for BytesFastFieldTestCollector {
         _segment_local_id: u32,
         segment_reader: &SegmentReader,
     ) -> crate::Result<BytesFastFieldSegmentCollector> {
-        let column_opt = segment_reader.fast_fields().bytes(&self.field)?;
+        let column_opt = segment_reader
+            .fast_fields()
+            .dictionary_encoded_bytes(&self.field)?;
         Ok(BytesFastFieldSegmentCollector {
             vals: Vec::new(),
             column_opt,

@@ -8,18 +8,20 @@ use cranelift::codegen::ir::{MemFlagsData, UserFuncName};
 use cranelift::prelude::*;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Module, ModuleError, default_libcall_names};
+use regex::Regex;
 
 use super::compiled_fn::JitEntry;
 use super::{
     CompileError, CompiledFn, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral, TypedVariable,
 };
-use crate::ast::{InferredTypeSet, Literal, UntypedExpr};
-use crate::functions::{declare_native_functions, register_jit_symbols};
+use crate::ast::{InferredTypeSet, Literal, UntypedExpr, strip_unused_regexp_captures};
+use crate::functions::{SharedRegexMatches, declare_native_functions, register_jit_symbols};
 use crate::types::{SafeF64, VarType};
 
 pub(crate) struct CompileFnBuilder<'types, 'names> {
     variable_types: &'types HashMap<&'names str, VarType>,
     input_vars: Vec<TypedVariable>,
+    regexes: Vec<Arc<Regex>>,
 }
 
 struct LoweredFunction {
@@ -68,6 +70,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         CompileFnBuilder {
             variable_types,
             input_vars: Vec::new(),
+            regexes: Vec::new(),
         }
     }
 
@@ -75,12 +78,38 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         self.variable_types
     }
 
+    /// Interns a compiled `REGEXP_EXTRACT` pattern so duplicate patterns within an expression
+    /// compile once and share a single per-context `CaptureLocations` buffer.
+    pub(crate) fn intern_regex(
+        &mut self,
+        pattern: &str,
+    ) -> Result<(usize, Arc<Regex>), CompileError> {
+        if let Some((id, regex)) = self
+            .regexes
+            .iter()
+            .enumerate()
+            .find(|(_, regex)| regex.as_str() == pattern)
+        {
+            return Ok((id, Arc::clone(regex)));
+        }
+        let regex = Arc::new(
+            Regex::new(pattern).map_err(|source| CompileError::InvalidRegex {
+                pattern: pattern.to_string(),
+                source,
+            })?,
+        );
+        let id = self.regexes.len();
+        self.regexes.push(Arc::clone(&regex));
+        Ok((id, regex))
+    }
+
     /// If a variable is missing from `variable_types`, it is treated as `None`.
     pub(crate) fn build_typed_expr(
         &mut self,
         untyped_expr: &UntypedExpr,
     ) -> Result<TypedExpr, CompileError> {
-        let mut typed_expr = self.apply_types(untyped_expr, InferredTypeSet::ALL)?;
+        let untyped_expr = strip_unused_regexp_captures(untyped_expr);
+        let mut typed_expr = self.apply_types(&untyped_expr, InferredTypeSet::ALL)?;
         self.assign_variable_ids(&mut typed_expr);
         Ok(typed_expr)
     }
@@ -220,6 +249,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         let builder = CompileFnBuilder {
             variable_types: &variable_types,
             input_vars,
+            regexes: Vec::new(),
         };
         builder.compile_typed_expr(expression)
     }
@@ -242,7 +272,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         let pointer_type = target_config.pointer_type();
 
         // The native entry point mirrors JitEntry: its arguments point to the
-        // input slots and call-scoped string arena. VariableValue is returned as
+        // input slots and evaluation context. VariableValue is returned as
         // two integer-class values according to the native C ABI.
         let mut signature = module.make_signature();
         signature.params.push(AbiParam::new(pointer_type));
@@ -267,13 +297,14 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
             builder.seal_block(entry_block);
 
             let args_ptr = builder.block_params(entry_block)[0];
-            let string_arena_ptr = builder.block_params(entry_block)[1];
+            let eval_context_ptr = builder.block_params(entry_block)[1];
             let mut lowering_context = LoweringContext {
                 args_ptr,
-                string_arena_ptr,
+                eval_context_ptr,
                 string_arena_was_reset: false,
                 pointer_type,
                 native_functions: &native_functions,
+                shared_regex_matches: SharedRegexMatches::collect(&expression),
             };
             let lowered = lowering_context.compile_expr(&expression, &mut builder)?;
             let value_bits = match expression.return_type {
@@ -434,6 +465,41 @@ mod tests {
     use super::*;
     use crate::ast::Function;
     use crate::functions::{AddFnCall, FnCallEnum};
+
+    #[test]
+    fn test_regexp_extract_matches_shared_haystack_and_pattern_once() {
+        let pattern = r#"^(\\d+)\\.(\\d+)$"#;
+        let untyped_expr = crate::ast::deserialize(&format!(
+            r#"(ADD (REGEXP_EXTRACT a "{pattern}" 1u64) (REGEXP_EXTRACT a "{pattern}" 2u64)
+                (REGEXP_EXTRACT b "{pattern}" 1u64))"#
+        ))
+        .unwrap();
+        let variable_types = HashMap::from([("a", VarType::Str), ("b", VarType::Str)]);
+        let mut builder = CompileFnBuilder::new(&variable_types);
+        let typed_expr = builder.build_typed_expr(&untyped_expr).unwrap();
+        // Identical patterns across all 3 calls intern to a single compiled Regex.
+        assert_eq!(builder.regexes.len(), 1);
+        let lowered = builder.lower_typed_expr(typed_expr).unwrap();
+
+        let ir = lowered.context.func.display().to_string();
+        let num_calls = ir.lines().filter(|line| line.contains("call fn")).count();
+        // One shared match of `a`, one match of `b`, and one `Str -> F64` coercion per operand.
+        assert_eq!(num_calls, 1 + 1 + 3, "{ir}");
+    }
+
+    #[test]
+    fn test_regexp_extract_oob_capture_emits_no_call() {
+        let untyped_expr =
+            crate::ast::deserialize(r#"(REGEXP_EXTRACT a "([a-z]+)" 99u64)"#).unwrap();
+        let variable_types = HashMap::from([("a", VarType::Str)]);
+        let mut builder = CompileFnBuilder::new(&variable_types);
+        let typed_expr = builder.build_typed_expr(&untyped_expr).unwrap();
+        let lowered = builder.lower_typed_expr(typed_expr).unwrap();
+
+        let ir = lowered.context.func.display().to_string();
+        let num_calls = ir.lines().filter(|line| line.contains("call fn")).count();
+        assert_eq!(num_calls, 0, "{ir}");
+    }
 
     #[test]
     fn test_apply_types_to_literal() {

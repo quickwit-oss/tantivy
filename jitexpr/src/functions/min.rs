@@ -94,6 +94,10 @@ impl FnCall for MinFnCall {
         })
     }
 
+    fn args(&self) -> &[TypedExpr] {
+        &self.args
+    }
+
     fn args_mut(&mut self) -> &mut [TypedExpr] {
         &mut self.args
     }

@@ -11,8 +11,8 @@ use std::io;
 
 pub(crate) use block_accessor::ColumnBlockAccessor;
 use columnar::{
-    Cardinality, Column, ColumnType, ColumnValues, Dictionary, MonotonicallyMappableToU64, RowId,
-    StrColumn,
+    Cardinality, Column, ColumnType, ColumnValues, Dictionary, DictionaryEncodedStrColumn,
+    MonotonicallyMappableToU64, RowId,
 };
 #[cfg(feature = "jitexpr")]
 pub use jitexpr_value_source::JitExprValueSourceProvider;
@@ -80,7 +80,7 @@ pub trait ValueSource: std::fmt::Debug {
     /// For the paths that need the full sstable dictionary (regex search, streaming all of the
     /// terms) rather than resolving ords. `Some` implies that `term_dictionary()` is `Some` and
     /// that its ords are sorted with the terms.
-    fn as_physical_str_column(&self) -> Option<&StrColumn> {
+    fn as_physical_str_column(&self) -> Option<&DictionaryEncodedStrColumn> {
         None
     }
 
@@ -180,7 +180,7 @@ impl<ColumnRef: Borrow<Column<u64>> + std::fmt::Debug> ValueSource for (ColumnRe
 }
 
 // A physical text column: the values are the term ords of its dictionary.
-impl ValueSource for StrColumn {
+impl ValueSource for DictionaryEncodedStrColumn {
     #[inline]
     fn column_type(&self) -> ColumnType {
         ColumnType::Str
@@ -206,7 +206,7 @@ impl ValueSource for StrColumn {
         Some(self.ords())
     }
 
-    fn as_physical_str_column(&self) -> Option<&StrColumn> {
+    fn as_physical_str_column(&self) -> Option<&DictionaryEncodedStrColumn> {
         Some(self)
     }
 

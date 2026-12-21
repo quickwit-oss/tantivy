@@ -56,6 +56,10 @@ impl FnCall for TextJoinFnCall {
         })
     }
 
+    fn args(&self) -> &[TypedExpr] {
+        self.arguments.args()
+    }
+
     fn args_mut(&mut self) -> &mut [TypedExpr] {
         self.arguments.args_mut()
     }

@@ -3,7 +3,7 @@ use std::str::FromStr;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use columnar::{ColumnType, NumericalType};
+use columnar::{ColumnType, NumericalType, StrColumnCodec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use thiserror::Error;
@@ -299,6 +299,28 @@ impl FieldType {
                     None
                 }
             }
+        }
+    }
+
+    /// Returns the codec of a text or bytes fast field.
+    ///
+    /// Returns `None` if the field is not a fast field, or if its type has no codec option. Fast
+    /// fields of the other types, including facets and JSON fields, are always dictionary encoded
+    /// for their text values.
+    pub fn get_fast_field_codec(&self) -> Option<StrColumnCodec> {
+        match self {
+            FieldType::Str(text_options) => text_options.get_fast_field_codec(),
+            FieldType::Bytes(bytes_options) => bytes_options.get_fast_field_codec(),
+            FieldType::U64(_)
+            | FieldType::I64(_)
+            | FieldType::F64(_)
+            | FieldType::Bool(_)
+            | FieldType::Date(_)
+            | FieldType::Facet(_)
+            | FieldType::IpAddr(_)
+            | FieldType::JsonObject(_)
+            | FieldType::TieBreaker
+            | FieldType::Custom(_) => None,
         }
     }
 
@@ -869,5 +891,38 @@ mod tests {
             assert_eq!(Type::from_code(code), Some(type_val));
         }
         assert_eq!(Type::from_code(b'z'), None);
+    }
+    #[test]
+    fn test_get_fast_field_codec() {
+        use columnar::StrColumnCodec;
+
+        use crate::schema::{BytesOptions, NumericOptions, TextOptions, FAST, STRING, TEXT};
+
+        let plain_text =
+            FieldType::Str(TextOptions::default().set_fast_codec(StrColumnCodec::Plain));
+        assert_eq!(
+            plain_text.get_fast_field_codec(),
+            Some(StrColumnCodec::Plain)
+        );
+        let dictionary_text = FieldType::Str(STRING | FAST);
+        assert_eq!(
+            dictionary_text.get_fast_field_codec(),
+            Some(StrColumnCodec::Dictionary)
+        );
+        // Not a fast field.
+        assert_eq!(FieldType::Str(TEXT).get_fast_field_codec(), None);
+        let plain_bytes =
+            FieldType::Bytes(BytesOptions::default().set_fast_codec(StrColumnCodec::Plain));
+        assert_eq!(
+            plain_bytes.get_fast_field_codec(),
+            Some(StrColumnCodec::Plain)
+        );
+        assert_eq!(
+            FieldType::Bytes(BytesOptions::default()).get_fast_field_codec(),
+            None
+        );
+        // A type without a codec option.
+        let numeric_options: NumericOptions = FAST.into();
+        assert_eq!(FieldType::U64(numeric_options).get_fast_field_codec(), None);
     }
 }

@@ -421,7 +421,7 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
 
 #[cfg(test)]
 mod tests {
-    use columnar::{Column, ColumnarReader, ColumnarWriter, StrColumn};
+    use columnar::{Column, ColumnarReader, ColumnarWriter, DictionaryEncodedStrColumn};
     use common::JsonPathWriter;
 
     use super::{record_json_value_to_columnar_writer, FastFieldsWriter};
@@ -446,7 +446,9 @@ mod tests {
     #[cfg(feature = "plain_codec")]
     #[test]
     fn test_plain_codec_text_and_bytes_fast_fields() {
-        use columnar::{ColumnType, DynamicColumn, PlainBytesColumn, StrColumnCodec};
+        use columnar::{
+            BytesColumn, ColumnType, DynamicColumn, PlainBytesColumn, StrColumn, StrColumnCodec,
+        };
 
         use crate::schema::{BytesOptions, TextOptions};
         use crate::{Index, IndexWriter};
@@ -498,7 +500,7 @@ mod tests {
             .unwrap()
             .open()
             .unwrap();
-        let DynamicColumn::PlainStr(plain_str_column) = text_column else {
+        let DynamicColumn::Str(StrColumn::Plain(plain_str_column)) = text_column else {
             panic!("expected a plain str column");
         };
         assert_eq!(
@@ -516,7 +518,7 @@ mod tests {
             .unwrap()
             .open()
             .unwrap();
-        let DynamicColumn::PlainBytes(plain_bytes_column) = bytes_column else {
+        let DynamicColumn::Bytes(BytesColumn::Plain(plain_bytes_column)) = bytes_column else {
             panic!("expected a plain bytes column");
         };
         assert_eq!(
@@ -570,7 +572,8 @@ mod tests {
         let columns = columnar_reader.list_columns().unwrap();
         {
             assert_eq!(columns[0].0, "arr");
-            let column_arr_opt: Option<StrColumn> = columns[0].1.open().unwrap().into();
+            let column_arr_opt: Option<DictionaryEncodedStrColumn> =
+                columns[0].1.open().unwrap().into();
             assert!(column_arr_opt
                 .unwrap()
                 .term_ords(0)
@@ -602,7 +605,8 @@ mod tests {
         }
         {
             assert_eq!(columns[4].0, "text");
-            let column_text_opt: Option<StrColumn> = columns[4].1.open().unwrap().into();
+            let column_text_opt: Option<DictionaryEncodedStrColumn> =
+                columns[4].1.open().unwrap().into();
             assert!(column_text_opt.unwrap().term_ords(0).eq([0].into_iter()));
         }
     }

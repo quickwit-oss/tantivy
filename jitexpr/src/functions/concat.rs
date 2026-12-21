@@ -78,6 +78,10 @@ impl FnCall for ConcatFnCall {
         })
     }
 
+    fn args(&self) -> &[TypedExpr] {
+        self.arguments.args()
+    }
+
     fn args_mut(&mut self) -> &mut [TypedExpr] {
         self.arguments.args_mut()
     }
@@ -166,6 +170,10 @@ pub(super) fn apply_join_types(
 }
 
 impl JoinArguments {
+    pub(super) fn args(&self) -> &[TypedExpr] {
+        &self.values
+    }
+
     pub(super) fn args_mut(&mut self) -> &mut [TypedExpr] {
         &mut self.values
     }

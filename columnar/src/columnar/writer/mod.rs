@@ -1192,7 +1192,8 @@ mod tests {
     #[cfg(feature = "plain_codec")]
     mod plain {
         use crate::{
-            ColumnType, ColumnarReader, DynamicColumn, PlainBytesColumn, RowId, StrColumnCodec,
+            BytesColumn, ColumnType, ColumnarReader, DynamicColumn, PlainBytesColumn, RowId,
+            StrColumn, StrColumnCodec,
         };
 
         fn serialize_and_open(
@@ -1247,7 +1248,8 @@ mod tests {
             columnar_writer.record_str(2, "text", "hello");
             columnar_writer.record_str(3, "text", "");
             let columnar = serialize_and_open(&mut columnar_writer, 4, None);
-            let DynamicColumn::PlainStr(plain_str_column) = open_single_column(&columnar, "text")
+            let DynamicColumn::Str(StrColumn::Plain(plain_str_column)) =
+                open_single_column(&columnar, "text")
             else {
                 panic!("expected a plain str column");
             };
@@ -1266,7 +1268,7 @@ mod tests {
             columnar_writer.record_bytes(1, "bytes", b"b");
             columnar_writer.record_bytes(2, "bytes", b"a");
             let columnar = serialize_and_open(&mut columnar_writer, 3, None);
-            let DynamicColumn::PlainBytes(plain_bytes_column) =
+            let DynamicColumn::Bytes(BytesColumn::Plain(plain_bytes_column)) =
                 open_single_column(&columnar, "bytes")
             else {
                 panic!("expected a plain bytes column");
@@ -1290,7 +1292,8 @@ mod tests {
             columnar_writer.record_str(2, "text", "doc2");
             let old_to_new_row_ids: Vec<RowId> = vec![2, 0, 1];
             let columnar = serialize_and_open(&mut columnar_writer, 3, Some(&old_to_new_row_ids));
-            let DynamicColumn::PlainStr(plain_str_column) = open_single_column(&columnar, "text")
+            let DynamicColumn::Str(StrColumn::Plain(plain_str_column)) =
+                open_single_column(&columnar, "text")
             else {
                 panic!("expected a plain str column");
             };
@@ -1311,7 +1314,8 @@ mod tests {
             columnar_writer.record_str(1, "text", "z");
             columnar_writer.record_str(1, "text", "y");
             let columnar = serialize_and_open(&mut columnar_writer, 2, None);
-            let DynamicColumn::PlainStr(plain_str_column) = open_single_column(&columnar, "text")
+            let DynamicColumn::Str(StrColumn::Plain(plain_str_column)) =
+                open_single_column(&columnar, "text")
             else {
                 panic!("expected a plain str column");
             };
@@ -1359,7 +1363,7 @@ mod tests {
             columnar_writer.record_bytes(1, "bytes", b"");
             columnar_writer.record_bytes(2, "bytes", b"small2");
             let columnar = serialize_and_open(&mut columnar_writer, 3, None);
-            let DynamicColumn::PlainBytes(plain_bytes_column) =
+            let DynamicColumn::Bytes(BytesColumn::Plain(plain_bytes_column)) =
                 open_single_column(&columnar, "bytes")
             else {
                 panic!("expected a plain bytes column");
@@ -1386,7 +1390,7 @@ mod tests {
             // Each value is stored in the memory arena.
             assert!(columnar_writer.mem_usage() >= num_docs as usize * value.len());
             let columnar = serialize_and_open(&mut columnar_writer, num_docs, None);
-            let DynamicColumn::PlainBytes(plain_bytes_column) =
+            let DynamicColumn::Bytes(BytesColumn::Plain(plain_bytes_column)) =
                 open_single_column(&columnar, "bytes")
             else {
                 panic!("expected a plain bytes column");
@@ -1409,7 +1413,7 @@ mod tests {
             }
             let columnar = serialize_and_open(&mut columnar_writer, 100, None);
             for column_name in ["left", "right"] {
-                let DynamicColumn::PlainStr(plain_str_column) =
+                let DynamicColumn::Str(StrColumn::Plain(plain_str_column)) =
                     open_single_column(&columnar, column_name)
                 else {
                     panic!("expected a plain str column");
@@ -1452,7 +1456,8 @@ mod tests {
             columnar_writer.record_str(0, "text", "b");
             columnar_writer.record_str(0, "text", "a");
             let columnar = serialize_and_open(&mut columnar_writer, 1, None);
-            let DynamicColumn::PlainStr(plain_str_column) = open_single_column(&columnar, "text")
+            let DynamicColumn::Str(StrColumn::Plain(plain_str_column)) =
+                open_single_column(&columnar, "text")
             else {
                 panic!("expected a plain str column");
             };
