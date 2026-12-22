@@ -133,6 +133,41 @@ impl DictionaryEncodedValues {
         }
     }
 
+    /// Decodes every term in the SSTable block containing `term_ord`, invoking `cb(ord, value)`.
+    ///
+    /// Panics if the dictionary is corrupted.
+    pub(super) fn for_each_term_in_block(&self, term_ord: u64, mut cb: impl FnMut(u64, &str)) {
+        self.term_resolver
+            .for_each_term_in_block(term_ord, |ord, term| cb(ord, term));
+    }
+
+    /// Loads `first_values` for `docs`, collects any ordinal matching `should_decode` into the
+    /// internal scratch buffer, and returns whether any ordinal needs decoding.
+    pub(super) fn collect_missing_block_ords(
+        &mut self,
+        docs: &[DocId],
+        mut should_decode: impl FnMut(u64) -> bool,
+    ) -> bool {
+        self.term_ords.load_first_values(docs);
+        self.term_resolver.collect_missing_ords(
+            self.term_ords
+                .first_values
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&ord| should_decode(ord)),
+        )
+    }
+
+    /// Decodes every term in each distinct SSTable block containing an ordinal collected by the
+    /// last [`Self::collect_missing_block_ords`] call, invoking `cb(ord, value)`.
+    ///
+    /// Panics if the dictionary is corrupted.
+    pub(super) fn for_each_term_in_collected_blocks(&self, mut cb: impl FnMut(u64, &str)) {
+        self.term_resolver
+            .for_each_term_in_collected_blocks(|ord, term| cb(ord, term));
+    }
+
     /// Panics if the dictionary is corrupted.
     fn load_block(&mut self, docs: &[DocId]) {
         self.term_ords.load_first_values(docs);

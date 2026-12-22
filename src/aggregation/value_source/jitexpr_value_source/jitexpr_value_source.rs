@@ -103,6 +103,27 @@ impl TermOrdResults {
         &mut self.get_or_create_page(idx / MEMO_PAGE_ELEMS)[idx % MEMO_PAGE_ELEMS]
     }
 
+    #[inline]
+    fn get(&self, input_value: Option<u64>) -> MemoSlot {
+        match input_value {
+            Some(ord) => {
+                let idx = ord as usize;
+                self.pages[idx / MEMO_PAGE_ELEMS]
+                    .as_deref()
+                    .map_or(MemoSlot::Unknown, |page| page[idx % MEMO_PAGE_ELEMS])
+            }
+            None => self.no_value,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, input_value: Option<u64>, value: Option<u64>) {
+        match input_value {
+            Some(ord) => *self.get_slot_mut(ord) = MemoSlot::Value(value),
+            None => self.no_value = MemoSlot::Value(value),
+        }
+    }
+
     /// Returns the memoized result for `input_value`, computing it with `eval` on first access.
     #[inline]
     fn get_or_eval(
@@ -222,6 +243,33 @@ impl JitExprValueSource {
             Evaluation::PerTermOrd(results) => {
                 let input = expect_dictionary_encoded(inputs);
                 let term_ord = input.first_value(doc);
+                if let MemoSlot::Value(val) = results.get(term_ord) {
+                    return val;
+                }
+                if compiled_fn.result_type() != VarType::Str {
+                    if let Some(ord) = term_ord {
+                        // Amortize Zstd SSTable block decompression across every term in the block.
+                        // Non-`Str` results do not intern into `term_dictionary`, so eager block
+                        // evaluation preserves exact semantics and needs zero string-cache memory.
+                        input.for_each_term_in_block(ord, |block_ord, term_str| {
+                            if results.is_unknown(block_ord) {
+                                let val = unsafe {
+                                    eval_single_value(
+                                        compiled_fn,
+                                        args,
+                                        term_dictionary,
+                                        VariableValue::from(term_str),
+                                    )
+                                };
+                                results.set(Some(block_ord), val);
+                            }
+                        });
+                        let MemoSlot::Value(val) = results.get(Some(ord)) else {
+                            unreachable!("block containing `ord` must have populated `ord`");
+                        };
+                        return val;
+                    }
+                }
                 results.get_or_eval(term_ord, || {
                     let value = input.decode_single_str(term_ord);
                     // SAFETY: `PerTermOrd` is only selected for a single `Str` input (see `new`).
@@ -291,16 +339,44 @@ impl ValueSource for JitExprValueSource {
         match evaluation {
             Evaluation::PerTermOrd(results) => {
                 let input = expect_dictionary_encoded(inputs);
-                input.load_block_ords(docs, |ord| results.is_unknown(ord));
-                for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
-                    let value_opt = results.get_or_eval(term_ord, || {
-                        let value = input.get_decoded_str(term_ord);
-                        // SAFETY: `PerTermOrd` is only selected for a single `Str` input.
-                        unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
-                    });
-                    if let Some(value) = value_opt {
-                        values.push(value);
-                        docids.push(doc);
+                if compiled_fn.result_type() != VarType::Str {
+                    if input.collect_missing_block_ords(docs, |ord| results.is_unknown(ord)) {
+                        input.for_each_term_in_collected_blocks(|block_ord, term_str| {
+                            if results.is_unknown(block_ord) {
+                                let val = unsafe {
+                                    eval_single_value(
+                                        compiled_fn,
+                                        args,
+                                        term_dictionary,
+                                        VariableValue::from(term_str),
+                                    )
+                                };
+                                results.set(Some(block_ord), val);
+                            }
+                        });
+                    }
+                    for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
+                        let value_opt = results.get_or_eval(term_ord, || {
+                            let value = input.get_decoded_str(term_ord);
+                            unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
+                        });
+                        if let Some(value) = value_opt {
+                            values.push(value);
+                            docids.push(doc);
+                        }
+                    }
+                } else {
+                    input.load_block_ords(docs, |ord| results.is_unknown(ord));
+                    for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
+                        let value_opt = results.get_or_eval(term_ord, || {
+                            let value = input.get_decoded_str(term_ord);
+                            // SAFETY: `PerTermOrd` is only selected for a single `Str` input.
+                            unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
+                        });
+                        if let Some(value) = value_opt {
+                            values.push(value);
+                            docids.push(doc);
+                        }
                     }
                 }
             }
