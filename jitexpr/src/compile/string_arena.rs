@@ -1,7 +1,7 @@
 pub(crate) const STRING_ARENA_CAPACITY: usize = 262_144;
 
 /// Fixed-capacity storage for strings constructed while evaluating an expression.
-pub struct StringArena {
+pub(crate) struct StringArena {
     buffer: Box<[u8; STRING_ARENA_CAPACITY]>,
     cursor: usize,
 }

@@ -1,6 +1,7 @@
 use std::io::{self};
 use std::mem;
 
+use common::DropGuard;
 use lz4_flex::{compress_into, decompress_into};
 
 /// Compresses `uncompressed` into `compressed`.
@@ -8,47 +9,37 @@ use lz4_flex::{compress_into, decompress_into};
 /// Format: the uncompressed size as a little endian u32, followed by the LZ4 block.
 /// On error or panic, `compressed` is left empty.
 #[inline]
-#[expect(clippy::uninit_vec)]
 pub fn compress(uncompressed: &[u8], compressed: &mut Vec<u8>) -> io::Result<()> {
-    // We work on a local `Vec` to keep `compressed` empty while the buffer has uninitialized
-    // bytes. If lz4_flex panics, the local `Vec` is dropped without reading them.
-    let mut buffer: Vec<u8> = mem::take(compressed);
-    buffer.clear();
+    compressed.clear();
     let maximum_output_size =
         mem::size_of::<u32>() + lz4_flex::block::get_maximum_output_size(uncompressed.len());
-    buffer.reserve(maximum_output_size);
+    compressed.reserve(maximum_output_size);
+    // On error or panic, `guard` clears the buffer, so the uninitialized bytes are never
+    // exposed to the caller.
+    let mut guard = DropGuard::new(compressed, |buffer: &mut Vec<u8>| buffer.clear());
     // SAFETY: the capacity is at least `maximum_output_size`. The bytes are uninitialized:
     // we accept this to avoid zeroing the buffer for every block. `compress_into` only writes
     // to the output slice. On success, the length is set back to the number of bytes written.
-    // On error, the buffer is cleared.
+    // On error or panic, `guard` clears the buffer.
     unsafe {
-        buffer.set_len(maximum_output_size);
+        guard.set_len(maximum_output_size);
     }
-    let result: io::Result<()> = match compress_into(uncompressed, &mut buffer[4..]) {
-        Ok(bytes_written) => {
-            let num_bytes = uncompressed.len() as u32;
-            buffer[0..4].copy_from_slice(&num_bytes.to_le_bytes());
-            // SAFETY: `bytes_written + 4 <= maximum_output_size`, and these bytes have been
-            // written.
-            unsafe {
-                buffer.set_len(bytes_written + mem::size_of::<u32>());
-            }
-            Ok(())
-        }
-        Err(err) => Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string())),
-    };
-    if result.is_err() {
-        buffer.clear();
+    let bytes_written = compress_into(uncompressed, &mut guard[4..])
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let num_bytes = uncompressed.len() as u32;
+    guard[0..4].copy_from_slice(&num_bytes.to_le_bytes());
+    // SAFETY: `bytes_written + 4 <= maximum_output_size`, and these bytes have been written.
+    unsafe {
+        guard.set_len(bytes_written + mem::size_of::<u32>());
     }
-    *compressed = buffer;
-    result
+    DropGuard::dismiss(guard);
+    Ok(())
 }
 
 /// Decompresses a block written by [`compress`] into `decompressed`.
 ///
 /// On error or panic, `decompressed` is left empty.
 #[inline]
-#[expect(clippy::uninit_vec)]
 pub fn decompress(compressed: &[u8], decompressed: &mut Vec<u8>) -> io::Result<()> {
     decompressed.clear();
     let uncompressed_size_bytes: &[u8; 4] = compressed
@@ -57,31 +48,28 @@ pub fn decompress(compressed: &[u8], decompressed: &mut Vec<u8>) -> io::Result<(
         .try_into()
         .unwrap();
     let uncompressed_size = u32::from_le_bytes(*uncompressed_size_bytes) as usize;
-    // We work on a local `Vec` to keep `decompressed` empty while the buffer has uninitialized
-    // bytes. If lz4_flex panics, the local `Vec` is dropped without reading them.
-    let mut buffer: Vec<u8> = mem::take(decompressed);
-    buffer.reserve(uncompressed_size);
+    decompressed.reserve(uncompressed_size);
+    // On error or panic, `guard` clears the buffer, so the uninitialized bytes are never
+    // exposed to the caller.
+    let mut guard = DropGuard::new(decompressed, |buffer: &mut Vec<u8>| buffer.clear());
     // SAFETY: the capacity is at least `uncompressed_size`. The bytes are uninitialized:
     // we accept this to avoid zeroing the buffer for every block. `decompress_into` only reads
     // output bytes it has already written (match copies are checked against the current
-    // output position). The buffer is only handed back with this length if all
-    // `uncompressed_size` bytes were written. Otherwise it is cleared.
+    // output position). The guard is only dismissed if all `uncompressed_size` bytes were
+    // written. Otherwise it clears the buffer.
     unsafe {
-        buffer.set_len(uncompressed_size);
+        guard.set_len(uncompressed_size);
     }
-    let result: io::Result<()> = match decompress_into(&compressed[4..], &mut buffer) {
-        Ok(bytes_written) if bytes_written == uncompressed_size => Ok(()),
-        Ok(_) => Err(io::Error::new(
+    let bytes_written = decompress_into(&compressed[4..], &mut guard)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    if bytes_written != uncompressed_size {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "doc store block not completely decompressed, data corruption".to_string(),
-        )),
-        Err(err) => Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string())),
-    };
-    if result.is_err() {
-        buffer.clear();
+        ));
     }
-    *decompressed = buffer;
-    result
+    DropGuard::dismiss(guard);
+    Ok(())
 }
 
 #[cfg(test)]

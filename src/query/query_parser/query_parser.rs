@@ -2301,4 +2301,44 @@ mod test {
 
         Ok(())
     }
+    /// A range on a fast-only text field is rejected at parse time, for both codecs: the parser
+    /// needs the indexing options of a text field to tokenize the bounds.
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_range_on_fast_only_plain_text_field_is_not_indexed() {
+        use columnar::StrColumnCodec;
+
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_text_field(
+            "plain_fast_only",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        schema_builder.add_text_field(
+            "dictionary_fast_only",
+            TextOptions::default().set_fast_codec(StrColumnCodec::Dictionary),
+        );
+        schema_builder.add_text_field(
+            "plain_indexed",
+            STRING.set_fast_codec(StrColumnCodec::Plain),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let query_parser = QueryParser::for_index(&index, Vec::new());
+
+        let plain_error = query_parser
+            .parse_query("plain_fast_only:[a TO c]")
+            .unwrap_err();
+        assert_matches!(
+            plain_error,
+            QueryParserError::FieldNotIndexed(field_name) if field_name == "plain_fast_only"
+        );
+        let dictionary_error = query_parser
+            .parse_query("dictionary_fast_only:[a TO c]")
+            .unwrap_err();
+        assert_matches!(
+            dictionary_error,
+            QueryParserError::FieldNotIndexed(field_name) if field_name == "dictionary_fast_only"
+        );
+        // An indexed plain field parses.
+        assert!(query_parser.parse_query("plain_indexed:[a TO c]").is_ok());
+    }
 }

@@ -4,7 +4,9 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::columnar::{ColumnarReader, MergeRowOrder, StackMergeOrder, merge_columnar};
-use crate::{Cardinality, ColumnarWriter, DynamicColumn, HasAssociatedColumnType, RowId};
+use crate::{
+    Cardinality, ColumnarWriter, DynamicColumn, HasAssociatedColumnType, RowId, StrColumn,
+};
 
 fn make_columnar<T: Into<NumericalValue> + HasAssociatedColumnType + Copy>(
     column_name: &str,
@@ -307,7 +309,7 @@ fn test_merge_columnar_texts() {
     assert_eq!(columnar_reader.num_columns(), 1);
     let cols = columnar_reader.read_columns("texts").unwrap();
     let dynamic_column = cols[0].open().unwrap();
-    let DynamicColumn::Str(vals) = dynamic_column else {
+    let DynamicColumn::Str(StrColumn::DictionaryEncoded(vals)) = dynamic_column else {
         panic!()
     };
     assert_eq!(vals.ords().get_cardinality(), Cardinality::Optional);
@@ -356,7 +358,7 @@ fn test_merge_columnar_byte() {
     assert_eq!(columnar_reader.num_columns(), 1);
     let cols = columnar_reader.read_columns("bytes").unwrap();
     let dynamic_column = cols[0].open().unwrap();
-    let DynamicColumn::Bytes(vals) = dynamic_column else {
+    let DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(vals)) = dynamic_column else {
         panic!()
     };
     let get_bytes_for_ord = |ord| {
@@ -412,7 +414,7 @@ fn test_merge_columnar_byte_with_missing() {
     assert_eq!(columnar_reader.num_columns(), 2);
     let cols = columnar_reader.read_columns("col").unwrap();
     let dynamic_column = cols[0].open().unwrap();
-    let DynamicColumn::Bytes(vals) = dynamic_column else {
+    let DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(vals)) = dynamic_column else {
         panic!()
     };
     let get_bytes_for_ord = |ord| {
@@ -480,7 +482,7 @@ fn test_merge_columnar_different_types() {
 
     // text column
     let dynamic_column = cols[1].open().unwrap();
-    let DynamicColumn::Str(vals) = dynamic_column else {
+    let DynamicColumn::Str(StrColumn::DictionaryEncoded(vals)) = dynamic_column else {
         panic!()
     };
     assert_eq!(vals.ords().get_cardinality(), Cardinality::Optional);
@@ -686,7 +688,8 @@ mod plain {
     fn plain_str_values(columnar: &ColumnarReader, column_name: &str) -> Vec<Vec<String>> {
         let handles = columnar.read_columns(column_name).unwrap();
         assert_eq!(handles.len(), 1);
-        let DynamicColumn::PlainStr(plain_str_column) = handles[0].open().unwrap() else {
+        let DynamicColumn::Str(StrColumn::Plain(plain_str_column)) = handles[0].open().unwrap()
+        else {
             panic!("expected a plain str column");
         };
         let plain_bytes_column = PlainBytesColumn::from(plain_str_column);

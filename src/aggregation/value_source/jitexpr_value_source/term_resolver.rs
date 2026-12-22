@@ -17,8 +17,6 @@ const CACHE_MAX_NUM_TERMS: usize = 64_000_000; // 64kb
 
 /// Resolves the term ords of a block into terms.
 pub(super) enum TermResolver {
-    /// Not a text input.
-    None,
     /// All of the terms of the dictionary, decoded upfront. The arena index is the term ord.
     Full(StrTermCache),
     /// Terms decoded on demand, cached across blocks.
@@ -40,12 +38,11 @@ impl TermResolver {
         )))
     }
 
-    /// Dictionary term count, or `None` for non-text inputs.
-    pub(super) fn num_terms(&self) -> Option<usize> {
+    /// Returns the number of terms of the dictionary.
+    pub(super) fn num_terms(&self) -> usize {
         match self {
-            TermResolver::None => None,
-            TermResolver::Full(all_terms) => Some(all_terms.num_terms()),
-            TermResolver::Cached(cached_terms) => Some(cached_terms.term_dictionary.num_terms()),
+            TermResolver::Full(all_terms) => all_terms.num_terms(),
+            TermResolver::Cached(cached_terms) => cached_terms.term_dictionary.num_terms(),
         }
     }
 
@@ -61,7 +58,6 @@ impl TermResolver {
     #[inline]
     pub(super) fn get_decoded_term(&self, term_ord: u64) -> &str {
         match self {
-            TermResolver::None => unreachable!("only text inputs have terms"),
             TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
             TermResolver::Cached(cached_terms) => cached_terms.get_decoded_term(term_ord),
         }
@@ -71,7 +67,6 @@ impl TermResolver {
     #[inline]
     pub(super) fn decode_single_term(&mut self, term_ord: u64) -> &str {
         match self {
-            TermResolver::None => unreachable!("only text inputs have terms"),
             TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
             TermResolver::Cached(cached_terms) => cached_terms.decode_single_term(term_ord),
         }
@@ -92,7 +87,6 @@ impl TermResolver {
     #[inline]
     pub(super) fn term(&self, doc_pos: usize, term_ord: u64) -> &str {
         match self {
-            TermResolver::None => unreachable!("only text inputs have terms"),
             TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
             TermResolver::Cached(cached_terms) => cached_terms.term(doc_pos),
         }
@@ -106,7 +100,6 @@ impl TermResolver {
     #[inline]
     pub(super) fn term_for_ord(&mut self, term_ord: u64) -> &str {
         match self {
-            TermResolver::None => unreachable!("only text inputs have terms"),
             TermResolver::Full(all_terms) => all_terms.get(term_ord as usize),
             TermResolver::Cached(cached_terms) => cached_terms.term_for_ord(term_ord),
         }

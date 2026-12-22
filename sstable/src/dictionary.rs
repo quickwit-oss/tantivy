@@ -451,8 +451,9 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
     ///
     /// Returns true if and only if the term has been found.
     ///
-    /// Regardless of whether the term is found or not,
-    /// the buffer may be modified.
+    /// If the term is found, `bytes` holds exactly the term: its previous content is discarded,
+    /// so callers can reuse the buffer without clearing it.
+    /// If the term is not found, or on error, the content of `bytes` is unspecified.
     pub fn ord_to_term(&self, ord: TermOrdinal, bytes: &mut Vec<u8>) -> io::Result<bool> {
         // find block in which the term would be
         let block_addr = self.sstable_index.get_block_with_ord(ord);
@@ -460,6 +461,8 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
 
         // then search inside that block only
         let mut sstable_delta_reader = self.sstable_delta_reader_block(block_addr)?;
+        // The first entry of a block has a `common_prefix_len` of 0: blocks are independent. The
+        // first iteration truncates `bytes` to empty, which discards its previous content.
         for _ in first_ordinal..=ord {
             if !sstable_delta_reader.advance()? {
                 return Ok(false);
@@ -839,6 +842,22 @@ mod tests {
         test_upper_bound(Bound::Excluded(b"zzz".as_slice()), Bound::Excluded(2));
         test_upper_bound(Bound::Included(b"ddd".as_slice()), Bound::Included(1));
         test_upper_bound(Bound::Excluded(b"ddd".as_slice()), Bound::Excluded(1));
+    }
+
+    #[test]
+    fn test_ord_to_term_overwrites_buffer() {
+        let (dic, _slice) = make_test_sstable();
+        let block = dic.sstable_index.get_block_with_ord(100_000);
+        // Start of a block, middle of a block, and the end of the previous block.
+        for ordinal in [block.first_ordinal, 100_000, block.first_ordinal - 1] {
+            let mut res: Vec<u8> = b"previous content, longer than any term".to_vec();
+            assert!(dic.ord_to_term(ordinal, &mut res).unwrap());
+            assert_eq!(res, format!("{ordinal:05X}").into_bytes());
+        }
+        // A buffer holding a longer term that shares a prefix with the term.
+        let mut res: Vec<u8> = format!("{:05X}ZZZ", 100_000).into_bytes();
+        assert!(dic.ord_to_term(100_000, &mut res).unwrap());
+        assert_eq!(res, format!("{:05X}", 100_000).into_bytes());
     }
 
     #[test]

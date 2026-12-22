@@ -1,4 +1,4 @@
-use columnar::StrColumn;
+use columnar::DictionaryEncodedStrColumn;
 
 use crate::collector::sort_key::NaturalComparator;
 use crate::collector::{SegmentSortKeyComputer, SortKeyComputer};
@@ -37,13 +37,15 @@ impl SortKeyComputer for SortByString {
         &self,
         segment_reader: &crate::SegmentReader,
     ) -> crate::Result<Self::Child> {
-        let str_column_opt = segment_reader.fast_fields().str(&self.column_name)?;
+        let str_column_opt = segment_reader
+            .fast_fields()
+            .dictionary_encoded_str(&self.column_name)?;
         Ok(ByStringColumnSegmentSortKeyComputer { str_column_opt })
     }
 }
 
 pub struct ByStringColumnSegmentSortKeyComputer {
-    str_column_opt: Option<StrColumn>,
+    str_column_opt: Option<DictionaryEncodedStrColumn>,
 }
 
 impl SegmentSortKeyComputer for ByStringColumnSegmentSortKeyComputer {

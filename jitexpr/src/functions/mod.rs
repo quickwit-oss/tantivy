@@ -71,7 +71,7 @@ pub(crate) use self::neq::NeqFnCall;
 pub(crate) use self::not::NotFnCall;
 pub(crate) use self::or::OrFnCall;
 pub(crate) use self::pow::PowFnCall;
-pub(crate) use self::regexp_extract::RegexpExtractFnCall;
+pub(crate) use self::regexp_extract::{RegexpExtractFnCall, SharedRegexMatches};
 pub(crate) use self::regexp_like::RegexpLikeFnCall;
 pub(crate) use self::right::RightFnCall;
 pub(crate) use self::round::RoundFnCall;
@@ -539,6 +539,49 @@ impl FnCallEnum {
         }
     }
 
+    pub(crate) fn args(&self) -> &[TypedExpr] {
+        match self {
+            FnCallEnum::Abs(call) => call.args(),
+            FnCallEnum::And(call) => call.args(),
+            FnCallEnum::Ceil(call) => call.args(),
+            FnCallEnum::Concat(call) => call.args(),
+            FnCallEnum::Add(call) => call.args(),
+            FnCallEnum::Divide(call) => call.args(),
+            FnCallEnum::Eq(call) => call.args(),
+            FnCallEnum::Floor(call) => call.args(),
+            FnCallEnum::Gt(call) => call.args(),
+            FnCallEnum::GtEq(call) => call.args(),
+            FnCallEnum::If(call) => call.args(),
+            FnCallEnum::IntMod(call) => call.args(),
+            FnCallEnum::Left(call) => call.args(),
+            FnCallEnum::Lt(call) => call.args(),
+            FnCallEnum::LtEq(call) => call.args(),
+            FnCallEnum::IsNull(call) => call.args(),
+            FnCallEnum::IsNotNull(call) => call.args(),
+            FnCallEnum::Lower(call) => call.args(),
+            FnCallEnum::Max(call) => call.args(),
+            FnCallEnum::Min(call) => call.args(),
+            FnCallEnum::Multiply(call) => call.args(),
+            FnCallEnum::Neq(call) => call.args(),
+            FnCallEnum::Not(call) => call.args(),
+            FnCallEnum::Or(call) => call.args(),
+            FnCallEnum::Pow(call) => call.args(),
+            FnCallEnum::Sqrt(call) => call.args(),
+            FnCallEnum::RegexpExtract(call) => call.args(),
+            FnCallEnum::RegexpLike(call) => call.args(),
+            FnCallEnum::Right(call) => call.args(),
+            FnCallEnum::Round(call) => call.args(),
+            FnCallEnum::SplitAfter(call) => call.args(),
+            FnCallEnum::SplitBefore(call) => call.args(),
+            FnCallEnum::Subtract(call) => call.args(),
+            FnCallEnum::Substring(call) => call.args(),
+            FnCallEnum::SubstringCount(call) => call.args(),
+            FnCallEnum::TextJoin(call) => call.args(),
+            FnCallEnum::Trim(call) => call.args(),
+            FnCallEnum::Upper(call) => call.args(),
+        }
+    }
+
     pub(crate) fn args_mut(&mut self) -> &mut [TypedExpr] {
         match self {
             FnCallEnum::Abs(call) => call.args_mut(),
@@ -771,12 +814,13 @@ pub(crate) trait FnCall: std::fmt::Debug + Into<FnCallEnum> {
     where
         Self: Sized;
 
-    /// Returns the typed child expressions that participate in recursive AST passes.
+    /// Returns the typed child expressions that participate in recursive AST passes
+    /// (e.g. variable-slot assignment and `REGEXP_EXTRACT` match deduplication).
     ///
-    /// This is only used, to assign and deduplicate variable input slots. Compile-time
-    /// configuration stored directly on a call does not need to be returned.
-    ///
-    /// Today this is only used as a cheap visitor to allocate variable ids.
+    /// Compile-time configuration stored directly on a call does not need to be returned.
+    fn args(&self) -> &[TypedExpr];
+
+    /// Mutable counterpart to [`FnCall::args`] for in-place recursive AST passes.
     fn args_mut(&mut self) -> &mut [TypedExpr];
 
     /// Serializes the function name and its normalized typed arguments.

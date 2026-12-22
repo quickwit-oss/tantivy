@@ -6,8 +6,8 @@ use std::sync::Arc;
 use crate::column::PlainColumnSerializer;
 use crate::column_index::SerializableColumnIndex;
 use crate::{
-    BytesColumn, ColumnIndex, ColumnValues, MergeRowOrder, PlainBytesColumn, PlainValueReader,
-    RowId, TermCache,
+    ColumnIndex, ColumnValues, DictionaryEncodedBytesColumn, MergeRowOrder, PlainBytesColumn,
+    PlainValueReader, RowId, TermCache,
 };
 
 /// A `Str` or `Bytes` column merged into a plain column.
@@ -23,7 +23,9 @@ impl MergePlainInputColumn {
     ///
     /// All of the terms of its dictionary are decoded here, in one pass over the dictionary: they
     /// stay in memory for the whole merge.
-    pub(crate) fn from_dictionary(bytes_column: BytesColumn) -> io::Result<MergePlainInputColumn> {
+    pub(crate) fn from_dictionary(
+        bytes_column: DictionaryEncodedBytesColumn,
+    ) -> io::Result<MergePlainInputColumn> {
         let term_cache = TermCache::from_dictionary(bytes_column.dictionary())?;
         Ok(MergePlainInputColumn {
             column_index: bytes_column.term_ord_column.index.clone(),

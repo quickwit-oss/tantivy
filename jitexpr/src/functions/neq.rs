@@ -76,6 +76,10 @@ impl FnCall for NeqFnCall {
         })
     }
 
+    fn args(&self) -> &[TypedExpr] {
+        self.eq.args()
+    }
+
     fn args_mut(&mut self) -> &mut [TypedExpr] {
         self.eq.args_mut()
     }

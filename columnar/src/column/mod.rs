@@ -2,6 +2,7 @@ mod dictionary_encoded;
 #[cfg(feature = "plain_codec")]
 mod plain;
 mod serialize;
+mod str_and_bytes;
 
 use std::fmt::{self, Debug};
 use std::io::Write;
@@ -9,7 +10,7 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 use common::BinarySerializable;
-pub use dictionary_encoded::{BytesColumn, StrColumn};
+pub use dictionary_encoded::{DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn};
 #[cfg(feature = "plain_codec")]
 pub(crate) use plain::PlainColumnSerializer;
 #[cfg(feature = "plain_codec")]
@@ -23,6 +24,7 @@ pub use serialize::{
     open_dictionary_encoded_column_bytes, serialize_column_mappable_to_u64,
     serialize_column_mappable_to_u128,
 };
+pub use str_and_bytes::{BytesColumn, StrColumn};
 
 use crate::column_index::{ColumnIndex, Set};
 use crate::column_values::monotonic_mapping::StrictlyMonotonicMappingToInternal;

@@ -6,11 +6,12 @@ use common::BitSet;
 use tantivy_fst::automaton::AlwaysMatch;
 
 use super::range_query_fastfield::FastFieldRangeWeight;
+use crate::fastfield::plain_codec_not_supported;
 use crate::index::SegmentReader;
 use crate::query::explanation::does_not_match;
 use crate::query::range_query::is_type_valid_for_fastfield_range_query;
 use crate::query::{BitSetDocSet, ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
-use crate::schema::{Field, IndexRecordOption, Term, Type};
+use crate::schema::{Field, FieldType, IndexRecordOption, StrColumnCodec, Term, Type};
 use crate::termdict::{TermDictionary, TermStreamer, WithoutKeys};
 use crate::{DocId, Score};
 
@@ -99,28 +100,63 @@ impl RangeQuery {
             .get_inner()
             .expect("At least one bound must be set")
     }
+
+    /// Returns true if the fast field of `field_type` can answer this range query.
+    ///
+    /// On text and bytes fields, the fast-field range query reads term ords: it requires the
+    /// dictionary codec. A plain-encoded fast field has no term ords.
+    fn can_use_fast_field(&self, field_type: &FieldType) -> bool {
+        if !field_type.is_fast() {
+            return false;
+        }
+        if !is_type_valid_for_fastfield_range_query(self.value_type()) {
+            return false;
+        }
+        let typ = field_type.value_type();
+        if typ == Type::Str || typ == Type::Bytes {
+            return field_type.get_fast_field_codec() == Some(StrColumnCodec::Dictionary);
+        }
+        true
+    }
 }
 
 impl Query for RangeQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> crate::Result<Box<dyn Weight>> {
         let schema = enable_scoring.schema();
-        let field_type = schema.get_field_entry(self.field()).field_type();
+        let field_entry = schema.get_field_entry(self.field());
+        let field_type = field_entry.field_type();
 
-        if field_type.is_fast() && is_type_valid_for_fastfield_range_query(self.value_type()) {
-            Ok(Box::new(FastFieldRangeWeight::new(self.bounds.clone())))
-        } else {
-            if field_type.is_json() {
-                return Err(crate::TantivyError::InvalidArgument(
-                    "RangeQuery on JSON is only supported for fast fields currently".to_string(),
-                ));
-            }
-            Ok(Box::new(InvertedIndexRangeWeight::new(
-                self.field(),
-                &self.bounds.lower_bound,
-                &self.bounds.upper_bound,
-                None,
-            )))
+        if self.can_use_fast_field(field_type) {
+            return Ok(Box::new(FastFieldRangeWeight::new(self.bounds.clone())));
         }
+
+        if field_type.is_json() {
+            return Err(crate::TantivyError::InvalidArgument(
+                "RangeQuery on JSON is only supported for fast fields currently".to_string(),
+            ));
+        }
+
+        if !field_type.is_indexed() {
+            // A plain-encoded fast field has no term ords, and there is no inverted index to fall
+            // back on.
+            if field_type.get_fast_field_codec() == Some(StrColumnCodec::Plain) {
+                return Err(plain_codec_not_supported(field_entry.name()));
+            }
+            return Err(crate::TantivyError::InvalidArgument(format!(
+                "RangeQuery requires an indexed field or a fast field, but the field `{}` is \
+                 neither",
+                field_entry.name()
+            )));
+        }
+
+        // The field is indexed: the inverted index answers. This includes indexed fields whose
+        // fast field uses the plain codec.
+        Ok(Box::new(InvertedIndexRangeWeight::new(
+            self.field(),
+            &self.bounds.lower_bound,
+            &self.bounds.upper_bound,
+            None,
+        )))
     }
 }
 
@@ -707,5 +743,47 @@ mod tests {
         assert!(range_scorer.is::<EmptyScorer>());
         let range_scorer = make_scorer(Bound::Included(0), Bound::Excluded(2));
         assert!(range_scorer.is::<EmptyScorer>());
+    }
+    #[test]
+    fn test_range_query_on_field_neither_indexed_nor_fast_is_an_error() {
+        use crate::schema::{NumericOptions, STORED};
+        use crate::TantivyError;
+
+        let mut schema_builder = Schema::builder();
+        let stored_text = schema_builder.add_text_field("stored_text", STORED);
+        let stored_number =
+            schema_builder.add_u64_field("stored_number", NumericOptions::default().set_stored());
+        let index = Index::create_in_ram(schema_builder.build());
+        let searcher = index.reader().unwrap().searcher();
+
+        let queries = [
+            (
+                "stored_text",
+                RangeQuery::new(
+                    Bound::Included(Term::from_field_text(stored_text, "a")),
+                    Bound::Included(Term::from_field_text(stored_text, "c")),
+                ),
+            ),
+            (
+                "stored_number",
+                RangeQuery::new(
+                    Bound::Included(Term::from_field_u64(stored_number, 1)),
+                    Bound::Included(Term::from_field_u64(stored_number, 3)),
+                ),
+            ),
+        ];
+        for (field_name, query) in queries {
+            let error = searcher.search(&query, &Count).unwrap_err();
+            let TantivyError::InvalidArgument(message) = &error else {
+                panic!("expected an invalid argument error for {field_name}, got {error:?}");
+            };
+            assert_eq!(
+                message,
+                &format!(
+                    "RangeQuery requires an indexed field or a fast field, but the field \
+                     `{field_name}` is neither"
+                )
+            );
+        }
     }
 }
