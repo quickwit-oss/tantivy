@@ -302,17 +302,14 @@ where TValueReader: value::ValueReader
                 return Ok(false);
             }
             let buf = self.block_reader.buffer();
-            let (values_num_bytes, values_loaded) = match if LAZY {
-                self.value_reader.skip(buf)?
+            if LAZY && let Some(len) = self.value_reader.skip(buf)? {
+                self.values_num_bytes = len;
+                self.values_loaded = false;
             } else {
-                None
-            } {
-                Some(len) => (len, false),
-                None => (self.value_reader.load(buf)?, true),
-            };
-            self.values_num_bytes = values_num_bytes;
-            self.values_loaded = values_loaded;
-            self.block_reader.advance(values_num_bytes);
+                self.values_num_bytes = self.value_reader.load(buf)?;
+                self.values_loaded = true;
+            }
+            self.block_reader.advance(self.values_num_bytes);
             self.idx = 0;
         } else {
             self.idx += 1;
