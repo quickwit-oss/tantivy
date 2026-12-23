@@ -3,6 +3,7 @@ mod compile_fn_builder;
 mod compiled_fn;
 mod error;
 mod eval_context;
+mod fast_regex;
 mod str_to_f64;
 mod string_arena;
 mod typed_expr;
@@ -15,7 +16,7 @@ pub use cache::ExprCompilationCache;
 pub(crate) use compile_fn_builder::CompileFnBuilder;
 pub use compiled_fn::{CompiledFn, CompiledFnCtx};
 use cranelift::codegen::ir::{
-    InstBuilder as _, MemFlagsData, Type, Value as CraneliftValue, types as cranelift_types,
+    types as cranelift_types, InstBuilder as _, MemFlagsData, Type, Value as CraneliftValue,
 };
 use cranelift::frontend::FunctionBuilder;
 pub use error::CompileError;
@@ -24,9 +25,9 @@ pub use eval_context::EvalContext;
 pub(crate) use str_to_f64::{
     declare_native_function as declare_str_to_f64, register_jit_symbol as register_str_to_f64,
 };
+pub(crate) use string_arena::StringArena;
 #[cfg(test)]
 pub(crate) use string_arena::STRING_ARENA_CAPACITY;
-pub(crate) use string_arena::StringArena;
 pub use typed_expr::TypedVariable;
 pub(crate) use typed_expr::{TypedExpr, TypedExprAst, TypedLiteral};
 pub(crate) use typed_expr_serialize::{format_fn_call, format_string_literal};
@@ -696,10 +697,10 @@ mod tests {
             );
         }
         // String literal + numeric branch in `IF` is still rejected.
-        assert!(
-            crate::ast::infer_types(&crate::ast::deserialize(r#"(IF flag "10" 0i64)"#).unwrap())
-                .is_err()
-        );
+        assert!(crate::ast::infer_types(
+            &crate::ast::deserialize(r#"(IF flag "10" 0i64)"#).unwrap()
+        )
+        .is_err());
 
         // Comparisons coerce string functions against numeric operands while leaving string
         // comparisons and string literals unchanged.

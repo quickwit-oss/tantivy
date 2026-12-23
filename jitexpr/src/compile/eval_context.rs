@@ -1,48 +1,27 @@
 use std::sync::{Arc, Weak};
 
-use regex_automata::meta::{self, Cache, Regex as MetaRegex};
-use regex_automata::util::captures::Captures;
-use regex_automata::util::syntax;
-use regex_automata::MatchKind;
-
+use super::fast_regex::{CachedEngineState, CompiledRegexEngine};
 use super::{CompileError, StringArena};
 
-/// A compiled `REGEXP_EXTRACT` regular expression backed directly by
-/// [`regex_automata::meta::Regex`].
+/// A compiled `REGEXP_EXTRACT` regular expression backed by [`CompiledRegexEngine`].
 ///
-/// Storing the underlying `meta::Regex` directly lets callers execute searches via
-/// [`MetaRegex::search_captures_with`] using a per-[`EvalContext`] [`Cache`], avoiding the
-/// cross-thread contention on `regex::Regex`'s internal cache pool when many searcher threads
-/// evaluate the same shared `Arc<CompiledFn>` concurrently.
+/// Storing the execution engine directly alongside per-[`EvalContext`] mutable scratch lets
+/// callers run specialized SIMD / anchored-onepass fast paths or
+/// `meta::Regex::search_captures_with` without any cross-thread contention on `regex::Regex`'s
+/// internal cache pool.
 #[derive(Debug)]
 pub(crate) struct CompiledRegex {
     pattern: String,
-    meta: MetaRegex,
+    engine: CompiledRegexEngine,
 }
 
 impl CompiledRegex {
-    /// Compiles `pattern` with the exact same matching configuration as [`regex::Regex::new`].
+    /// Compiles `pattern` with the exact same matching semantics as [`regex::Regex::new`].
     pub(crate) fn new(pattern: &str) -> Result<Self, CompileError> {
-        let meta = meta::Builder::new()
-            .configure(
-                meta::Config::new()
-                    .match_kind(MatchKind::LeftmostFirst)
-                    .utf8_empty(true),
-            )
-            .syntax(syntax::Config::new().utf8(true))
-            .build(pattern)
-            .map_err(|_| {
-                let source = regex::Regex::new(pattern).expect_err(
-                    "pattern rejected by regex_automata::meta::Builder must fail regex::Regex::new",
-                );
-                CompileError::InvalidRegex {
-                    pattern: pattern.to_string(),
-                    source,
-                }
-            })?;
+        let engine = CompiledRegexEngine::compile(pattern)?;
         Ok(Self {
             pattern: pattern.to_string(),
-            meta,
+            engine,
         })
     }
 
@@ -52,24 +31,27 @@ impl CompiledRegex {
     }
 
     #[inline(always)]
-    pub(crate) fn meta(&self) -> &MetaRegex {
-        &self.meta
+    pub(crate) fn captures_len(&self) -> usize {
+        self.engine.captures_len()
     }
 
     #[inline(always)]
-    pub(crate) fn captures_len(&self) -> usize {
-        self.meta.captures_len()
+    pub(crate) fn search_captures(&self, state: &mut CachedRegexState, haystack: &str) -> bool {
+        self.engine.search(&mut state.engine_state, haystack)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_group(state: &CachedRegexState, index: usize) -> Option<(usize, usize)> {
+        CompiledRegexEngine::get_group(&state.engine_state, index)
     }
 }
 
-/// Reusable per-[`EvalContext`] search scratch ([`Cache`] + [`Captures`]) tagged with its owning
-/// [`CompiledRegex`].
+/// Reusable per-[`EvalContext`] search scratch tagged with its owning [`CompiledRegex`].
 pub(crate) struct CachedRegexState {
     /// Guards against ABA pointer reuse after the owning `CompiledRegex` drops, without retaining
     /// it.
     owner: Weak<CompiledRegex>,
-    pub(crate) cache: Cache,
-    pub(crate) captures: Captures,
+    engine_state: CachedEngineState,
 }
 
 impl CachedRegexState {
@@ -87,12 +69,10 @@ impl CachedRegexState {
             Arc::increment_strong_count(regex_ptr);
             let arc = Arc::from_raw(regex_ptr);
             let owner = Arc::downgrade(&arc);
-            let cache = arc.meta().create_cache();
-            let captures = arc.meta().create_captures();
+            let engine_state = arc.engine.create_state();
             Self {
                 owner,
-                cache,
-                captures,
+                engine_state,
             }
         }
     }
@@ -103,7 +83,7 @@ impl CachedRegexState {
     }
 }
 
-/// Lazily populated per-`EvalContext` table of reusable regex [`Cache`] and [`Captures`] buffers.
+/// Lazily populated per-`EvalContext` table of reusable regex scratch buffers.
 ///
 /// Kept as a dedicated field on [`EvalContext`] so FFI helpers can project directly to
 /// `regex_states` without creating `&mut EvalContext` (which would overlap `string_arena` and

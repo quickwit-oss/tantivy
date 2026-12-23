@@ -16,13 +16,12 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use cranelift::codegen::ir::{
-    FuncRef, Function as CraneliftFunction, StackSlot, StackSlotData, StackSlotKind, Type, types,
+    types, FuncRef, Function as CraneliftFunction, StackSlot, StackSlotData, StackSlotKind, Type,
 };
 use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{AbiParam, InstBuilder};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
-use regex_automata::Input;
 
 use crate::ast::{Function, InferredTypeSet, Literal, TypeError, UntypedExpr};
 use crate::compile::{
@@ -508,17 +507,13 @@ unsafe extern "C" fn regexp_extract(
     let haystack = unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(haystack_ptr, haystack_len))
     };
-    let input = Input::new(haystack);
-    regex
-        .meta()
-        .search_captures_with(&mut state.cache, &input, &mut state.captures);
-    if !state.captures.is_match() {
+    if !regex.search_captures(state, haystack) {
         return RawStr::none();
     }
-    let Some(span) = state.captures.get_group(capture_index) else {
+    let Some((start, end)) = CompiledRegex::get_group(state, capture_index) else {
         return RawStr::none();
     };
-    RawStr::some(&haystack[span.start..span.end])
+    RawStr::some(&haystack[start..end])
 }
 
 /// Runtime implementation called by generated code for the match shared by several
@@ -566,22 +561,15 @@ unsafe extern "C" fn regexp_extract_groups(
     let haystack = unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(haystack_ptr, haystack_len))
     };
-    let input = Input::new(haystack);
-    regex
-        .meta()
-        .search_captures_with(&mut state.cache, &input, &mut state.captures);
-    if !state.captures.is_match() {
+    if !regex.search_captures(state, haystack) {
         groups.fill(MaybeUninit::new(RawStr::none()));
         return;
     }
     for (index, group) in groups.iter_mut().enumerate() {
         group.write(
-            state
-                .captures
-                .get_group(index)
-                .map_or_else(RawStr::none, |span| {
-                    RawStr::some(&haystack[span.start..span.end])
-                }),
+            CompiledRegex::get_group(state, index).map_or_else(RawStr::none, |(start, end)| {
+                RawStr::some(&haystack[start..end])
+            }),
         );
     }
 }
