@@ -185,6 +185,22 @@ impl Bm25Weight {
         self.score(255u8, 2_013_265_944)
     }
 
+    /// Compute an upper-bound BM25 score taking constant fieldnorms into account.
+    ///
+    /// With fieldnorms enabled, `term_freq <= fieldnorm` holds and `max_score()`
+    /// bounds every reachable score. With fieldnorms disabled, `fieldnorm_id` is
+    /// fixed at a constant while `term_freq` is unbounded, so `score(255, ...)`
+    /// can underestimate high-frequency documents in fields with low average
+    /// length.
+    #[inline]
+    pub(crate) fn max_score_for_fieldnorm(&self, fieldnorm_reader: &FieldNormReader) -> Score {
+        if let Some(fieldnorm_id) = fieldnorm_reader.constant_fieldnorm_id() {
+            self.score(fieldnorm_id, u32::MAX)
+        } else {
+            self.max_score()
+        }
+    }
+
     #[inline]
     pub(crate) fn tf_factor(&self, fieldnorm_id: u8, term_freq: u32) -> Score {
         let term_freq = term_freq as Score;
