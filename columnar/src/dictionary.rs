@@ -39,15 +39,16 @@ impl DictionaryBuilder {
     /// (This ID is simply an auto-incremented id.)
     pub fn get_or_allocate_id(&mut self, term: &[u8], arena: &mut MemoryArena) -> UnorderedId {
         let next_id = self.dict.len() as u32;
-        let unordered_id = self
-            .dict
-            .mutate_or_create(term, arena, |unordered_id: Option<u32>| {
-                if let Some(unordered_id) = unordered_id {
-                    unordered_id
-                } else {
-                    next_id
-                }
-            });
+        let unordered_id = unsafe {
+            self.dict
+                .mutate_or_create(term, arena, |unordered_id: Option<u32>| {
+                    if let Some(unordered_id) = unordered_id {
+                        unordered_id
+                    } else {
+                        next_id
+                    }
+                })
+        };
         UnorderedId(unordered_id)
     }
 
@@ -55,7 +56,7 @@ impl DictionaryBuilder {
         let mut terms: Vec<(&[u8], UnorderedId)> = self
             .dict
             .iter(arena)
-            .map(|(k, v)| (k, arena.read(v)))
+            .map(|(k, v)| (k, unsafe { arena.read(v) }))
             .collect();
         terms.sort_unstable_by_key(|(key, _)| *key);
         terms
