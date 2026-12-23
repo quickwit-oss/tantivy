@@ -94,6 +94,50 @@ pub trait ValueSource: std::fmt::Debug {
     fn term_dictionary(&self) -> Option<&dyn ValueSourceDictionary> {
         None
     }
+
+    /// Returns whether this `Str` source supports [`Self::as_deferred_single_dict_str`].
+    fn supports_deferred_single_dict_str(&self) -> bool {
+        false
+    }
+
+    /// Returns a deferred evaluator when this `Str` source is a pure function of a single
+    /// dictionary-encoded `Str` input column (e.g., a single-input `jitexpr` expression).
+    fn as_deferred_single_dict_str(&mut self) -> Option<&mut dyn DeferredSingleDictStr> {
+        None
+    }
+}
+
+/// Deferred evaluator for a `Str` [`ValueSource`] that is a pure function of a single
+/// dictionary-encoded `Str` input column.
+///
+/// Collectors that only need distinct keys or per-key doc counts (such as `cardinality` and leaf
+/// `terms`) accumulate raw input term ordinals from [`Self::input_column`] during `collect()`,
+/// then call [`Self::eval_sorted_input_ords`] once at finalization. That decodes each touched
+/// SSTable block at most once in a single sequential pass and evaluates the expression only on the
+/// matched input ordinals rather than on unmatched neighbors in the same block.
+pub trait DeferredSingleDictStr {
+    /// Physical `term_ord` column of the single dictionary-encoded `Str` input.
+    ///
+    /// Only the first value per document is evaluated (matching `JitExprValueSource::load_block`).
+    fn input_column(&self) -> &Column<u64>;
+
+    /// Number of terms in the input dictionary.
+    ///
+    /// Valid input ordinals are `0..input_num_terms()`. Collectors may use `input_num_terms()` as
+    /// the sentinel ordinal for documents whose input column is missing/null.
+    fn input_num_terms(&self) -> u64;
+
+    /// Decodes each ordinal in `sorted_input_ords` (strictly increasing, all `< input_num_terms()`)
+    /// in a single sequential SSTable pass, evaluates the expression once per ordinal, and invokes
+    /// `cb(input_ord, output_str)` with the resulting optional `&str`.
+    fn eval_sorted_input_ords(
+        &mut self,
+        sorted_input_ords: &[u64],
+        cb: &mut dyn FnMut(u64, Option<&str>),
+    ) -> io::Result<()>;
+
+    /// Evaluates the expression for a null/missing input and invokes `cb(output_str)`.
+    fn eval_null_input(&mut self, cb: &mut dyn FnMut(Option<&str>));
 }
 
 /// Maps term ords of a `Str` [`ValueSource`] back into terms.

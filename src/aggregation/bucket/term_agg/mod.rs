@@ -30,6 +30,7 @@ use crate::aggregation::{format_date, BucketId, Key, ValueSource};
 use crate::error::DataCorruption;
 use crate::TantivyError;
 
+mod deferred_str_collector;
 mod flattened_term_histogram;
 
 /// Contains all information required by the SegmentTermCollector to perform the
@@ -409,6 +410,20 @@ pub(crate) fn build_segment_term_collector(
 
     // Build sub-aggregation blueprint if there are children.
     let has_sub_aggregations = !children.is_empty();
+
+    // Deferred single-pass path for leaf `terms` over a single-input dictionary-encoded `Str`
+    // computed column (e.g., `jitexpr`): count raw input ordinals during `collect()` and resolve +
+    // evaluate only the distinct matched ordinals in a single sequential SSTable pass at
+    // finalization.
+    if column_type == ColumnType::Str
+        && !has_sub_aggregations
+        && terms_req_data.allowed_term_ids.is_none()
+        && terms_req_data.accessor.supports_deferred_single_dict_str()
+    {
+        return Ok(Box::new(
+            deferred_str_collector::SegmentDeferredStrTermCollector::new(req_data, terms_req_data)?,
+        ));
+    }
 
     // TODO: A better metric instead of is_top_level would be the number of buckets expected.
     // E.g. If term agg is not top level, but the parent is a bucket agg with less than 10 buckets,

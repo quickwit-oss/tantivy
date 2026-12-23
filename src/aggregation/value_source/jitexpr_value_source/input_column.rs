@@ -1,5 +1,7 @@
 //! The fast-field columns bound to the inputs of a compiled jitexpr expression.
 
+use std::io;
+
 use columnar::{
     Column, ColumnIndex, DynamicColumn, DynamicColumnHandle, MonotonicallyMappableToU64, StrColumn,
 };
@@ -76,6 +78,22 @@ impl DictionaryEncodedValues {
     /// Returns the number of terms of the dictionary.
     pub(super) fn num_terms(&self) -> usize {
         self.term_resolver.num_terms()
+    }
+
+    /// Returns the underlying physical `term_ord` column.
+    #[inline]
+    pub(super) fn term_ords_column(&self) -> &Column<u64> {
+        &self.term_ords.column
+    }
+
+    /// Decodes every ordinal in `sorted_ords` (strictly increasing) in one sequential SSTable pass,
+    /// invoking `cb(ord, value)`.
+    pub(super) fn for_each_sorted_ord(
+        &self,
+        sorted_ords: &[u64],
+        cb: impl FnMut(u64, &str),
+    ) -> io::Result<()> {
+        self.term_resolver.for_each_sorted_ord(sorted_ords, cb)
     }
 
     /// Returns the first term ord of `doc` without decoding its term.

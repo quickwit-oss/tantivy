@@ -118,6 +118,21 @@ impl<S: TermOrdAccumulator> Debug for SegmentStrCardinalityCollector<S> {
     }
 }
 
+pub(super) fn missing_coupon_for_key(missing_value_opt: Option<&Key>) -> Option<Coupon> {
+    missing_value_opt.map(|missing_key| {
+        if let Key::Str(missing_value_str) = missing_key {
+            Coupon::from_value(missing_value_str.as_bytes())
+        } else {
+            // See https://github.com/quickwit-oss/tantivy/issues/2891
+            // A missing key with a type different from Str will not work as intended
+            // for the moment.
+            //
+            // Right now this is just a partial workaround.
+            Coupon::from_value("__tantivy_missing_non_str__".as_bytes())
+        }
+    })
+}
+
 /// Builds a coupon cache from the given buckets, dictionary, and optional missing value.
 /// Returns a mapping from term_ord to the hash (coupon) of the associated term.
 fn build_coupon_cache<S: TermOrdAccumulator>(
@@ -149,18 +164,7 @@ fn build_coupon_cache<S: TermOrdAccumulator>(
 
     // Regardless of whether or not there is effectively a missing value in one of the buckets,
     // we populate the cache with the missing key too (if any).
-    let missing_coupon_opt: Option<Coupon> = missing_value_opt.map(|missing_key| {
-        if let Key::Str(missing_value_str) = missing_key {
-            Coupon::from_value(missing_value_str.as_bytes())
-        } else {
-            // See https://github.com/quickwit-oss/tantivy/issues/2891
-            // A missing key with a type different from Str will not work as intended
-            // for the moment.
-            //
-            // Right now this is just a partial workaround.
-            Coupon::from_value("__tantivy_missing_non_str__".as_bytes())
-        }
-    });
+    let missing_coupon_opt = missing_coupon_for_key(missing_value_opt);
     Ok(CouponCache::new(term_ords, coupons, missing_coupon_opt))
 }
 

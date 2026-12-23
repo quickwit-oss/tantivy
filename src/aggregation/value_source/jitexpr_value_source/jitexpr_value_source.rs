@@ -1,6 +1,8 @@
 //! The value sources of a jitexpr expression on a segment.
 
-use columnar::{Cardinality, ColumnIndex, ColumnType, MonotonicallyMappableToU64, RowId};
+use std::io;
+
+use columnar::{Cardinality, Column, ColumnIndex, ColumnType, MonotonicallyMappableToU64, RowId};
 use common::VersatileBuffer;
 use jitexpr::compile::CompiledFnCtx;
 use jitexpr::types::{VarType, VariableValue};
@@ -8,7 +10,9 @@ use jitexpr::types::{VarType, VariableValue};
 use super::dynamic_term_dictionary::DynamicTermDictionary;
 use super::input_column::{DictionaryEncodedValues, InputColumn};
 use crate::aggregation::f64_from_fastfield_u64;
-use crate::aggregation::value_source::{coerce_to_f64, ValueSource, ValueSourceDictionary};
+use crate::aggregation::value_source::{
+    coerce_to_f64, DeferredSingleDictStr, ValueSource, ValueSourceDictionary,
+};
 use crate::DocId;
 
 /// Maximum input dictionary size eligible for per-term-ord memoization ([`TermOrdResults`]).
@@ -459,6 +463,69 @@ impl ValueSource for JitExprValueSource {
             return None;
         }
         Some(&self.term_dictionary)
+    }
+
+    fn supports_deferred_single_dict_str(&self) -> bool {
+        self.column_type == ColumnType::Str
+            && matches!(self.inputs.as_slice(), [input] if input.as_dictionary_encoded().is_some())
+    }
+
+    fn as_deferred_single_dict_str(&mut self) -> Option<&mut dyn DeferredSingleDictStr> {
+        if self.supports_deferred_single_dict_str() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl DeferredSingleDictStr for JitExprValueSource {
+    fn input_column(&self) -> &Column<u64> {
+        self.inputs[0]
+            .as_dictionary_encoded()
+            .expect("`DeferredSingleDictStr` requires a single dictionary-encoded text input")
+            .term_ords_column()
+    }
+
+    fn input_num_terms(&self) -> u64 {
+        self.inputs[0]
+            .as_dictionary_encoded()
+            .expect("`DeferredSingleDictStr` requires a single dictionary-encoded text input")
+            .num_terms() as u64
+    }
+
+    fn eval_sorted_input_ords(
+        &mut self,
+        sorted_input_ords: &[u64],
+        cb: &mut dyn FnMut(u64, Option<&str>),
+    ) -> io::Result<()> {
+        debug_assert_eq!(self.column_type, ColumnType::Str);
+        let JitExprValueSource {
+            compiled_fn,
+            inputs,
+            ..
+        } = self;
+        let input = inputs[0]
+            .as_dictionary_encoded()
+            .expect("`DeferredSingleDictStr` requires a single dictionary-encoded text input");
+        input.for_each_sorted_ord(sorted_input_ords, |ord, term_str| {
+            let arg = [VariableValue::from(term_str)];
+            // SAFETY: `supports_deferred_single_dict_str` guarantees a single `Str` input and a
+            // `Str` output. `term_str` stays live for the duration of `call` and `cb`.
+            let result = unsafe { compiled_fn.call(&arg) };
+            let out_str = unsafe { result.as_str() };
+            cb(ord, out_str);
+        })
+    }
+
+    fn eval_null_input(&mut self, cb: &mut dyn FnMut(Option<&str>)) {
+        debug_assert_eq!(self.column_type, ColumnType::Str);
+        let arg = [VariableValue::none()];
+        // SAFETY: `supports_deferred_single_dict_str` guarantees a single `Str` input and a `Str`
+        // output.
+        let result = unsafe { self.compiled_fn.call(&arg) };
+        let out_str = unsafe { result.as_str() };
+        cb(out_str);
     }
 }
 

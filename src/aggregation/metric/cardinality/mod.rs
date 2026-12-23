@@ -11,6 +11,7 @@
 //! both) merge through the single [`CardinalityCollector::merge_fruits`]
 //! implementation here.
 
+mod deferred_str_collector;
 mod numeric_collector;
 mod str_collector;
 mod term_ord_accumulator;
@@ -20,6 +21,7 @@ use std::hash::Hash;
 use columnar::ColumnType;
 use common::BitSet;
 use datasketches::hll::{Coupon, HllSketch, HllType, HllUnion};
+pub(crate) use deferred_str_collector::SegmentDeferredStrCardinalityCollector;
 pub(crate) use numeric_collector::SegmentNumericCardinalityCollector;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub(crate) use str_collector::SegmentStrCardinalityCollector;
@@ -216,12 +218,31 @@ impl CardinalityCollector {
 /// finalization, non-str feeds the HLL sketch directly. Both produce the same
 /// [`IntermediateMetricResult::Cardinality`], so they merge uniformly.
 pub(crate) fn build_segment_cardinality_collector(
-    req_data: CardinalityAggReqData,
+    mut req_data: CardinalityAggReqData,
 ) -> crate::Result<Box<dyn SegmentAggregationCollector>> {
     if req_data.accessor.column_type() != ColumnType::Str {
         return Ok(Box::new(SegmentNumericCardinalityCollector::from_req(
             req_data,
         )?));
+    }
+    // Single-input dictionary-encoded Str computed columns (e.g., jitexpr over one dict column):
+    // accumulate raw input term ordinals during `collect()` and resolve + evaluate only the
+    // distinct matched ordinals in a single sequential SSTable pass at finalization.
+    if let Some(deferred) = req_data.accessor.as_deferred_single_dict_str() {
+        let null_input_ord = deferred.input_num_terms();
+        return Ok(if null_input_ord < BITSET_MAX_TERM_ORD {
+            Box::new(SegmentDeferredStrCardinalityCollector::<BitSet>::from_req(
+                req_data,
+                null_input_ord,
+            ))
+        } else {
+            Box::new(
+                SegmentDeferredStrCardinalityCollector::<TermOrdSet>::from_req(
+                    req_data,
+                    null_input_ord,
+                ),
+            )
+        });
     }
     // For str columns, we need to collect the set of term ordinals encounterred.
     //

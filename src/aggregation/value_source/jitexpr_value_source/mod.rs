@@ -1371,4 +1371,167 @@ mod tests {
             vec![("0".to_string(), 4), ("1".to_string(), 2)]
         );
     }
+
+    #[test]
+    fn test_deferred_single_dict_str_cardinality_and_terms_large_dictionary() {
+        let mut schema_builder = Schema::builder();
+        let group = schema_builder.add_text_field("group", STRING | FAST);
+        let url = schema_builder.add_text_field("url", STRING | FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+
+        // > 1024 distinct terms forces `TermResolver::Cached` (SSTable dictionary).
+        // Group "g0" gets 1 endpoint ("svc0/op0"), "g1" gets 3, "g2" gets 5.
+        for i in 0..1_500usize {
+            let (grp, ep_idx) = match i % 3 {
+                0 => ("g0", 0),
+                1 => ("g1", (i / 3) % 3),
+                _ => ("g2", (i / 3) % 5),
+            };
+            let u = format!("https://example.com/svc{ep_idx}/op{ep_idx}?req={i}");
+            writer.add_document(doc!(group => grp, url => u)).unwrap();
+        }
+        // Non-matching URLs (regex returns None) and docs missing `url`.
+        for i in 0..30usize {
+            let grp = if i < 10 { "g0" } else { "g1" };
+            writer
+                .add_document(doc!(group => grp, url => format!("unmatched-{i}")))
+                .unwrap();
+        }
+        for _ in 0..20usize {
+            writer.add_document(doc!(group => "g2")).unwrap();
+        }
+        writer.commit().unwrap();
+
+        let endpoint_expr = r#"(CONCAT "/" "false"
+            (REGEXP_EXTRACT url "https://[^/]+/([^/]+)/([^/?]+)" 1u64)
+            (REGEXP_EXTRACT url "https://[^/]+/([^/]+)/([^/?]+)" 2u64))"#;
+        let endpoint_with_null_fallback = r#"(IF (IS_NULL url) "__null__"
+            (CONCAT "/" "false"
+                (REGEXP_EXTRACT url "https://[^/]+/([^/]+)/([^/?]+)" 1u64)
+                (REGEXP_EXTRACT url "https://[^/]+/([^/]+)/([^/?]+)" 2u64)))"#;
+
+        // Top-level cardinality & terms (with cutoff, ordering, null fallback) + nested
+        // cardinality ordered by sub-agg + nested terms.
+        let result = run_agg(
+            &index,
+            &[
+                ("#endpoint", endpoint_expr),
+                ("#endpoint_or_null", endpoint_with_null_fallback),
+            ],
+            json!({
+                "card": { "cardinality": { "field": "#endpoint" } },
+                "card_with_null": { "cardinality": { "field": "#endpoint_or_null" } },
+                "terms_top": { "terms": { "field": "#endpoint", "size": 3 } },
+                "terms_with_null": { "terms": { "field": "#endpoint_or_null" } },
+                "terms_count_asc": {
+                    "terms": { "field": "#endpoint", "size": 2, "order": { "_count": "asc" } }
+                },
+                "by_group": {
+                    "terms": { "field": "group", "order": { "card": "desc" } },
+                    "aggs": {
+                        "card": { "cardinality": { "field": "#endpoint" } },
+                        "endpoints": { "terms": { "field": "#endpoint_or_null" } }
+                    }
+                }
+            }),
+        );
+
+        assert_eq!(result["card"]["value"], 5.0);
+        assert_eq!(result["card_with_null"]["value"], 6.0);
+
+        // Cutoff to top 3 out of 5 endpoints (1500 matched docs total).
+        let top_buckets = result["terms_top"]["buckets"].as_array().unwrap();
+        assert_eq!(top_buckets.len(), 3);
+        let kept_sum: u64 = top_buckets
+            .iter()
+            .map(|b| b["doc_count"].as_u64().unwrap())
+            .sum();
+        let sum_other = result["terms_top"]["sum_other_doc_count"].as_u64().unwrap();
+        assert_eq!(kept_sum + sum_other, 1_500);
+
+        // Null fallback catches the 20 docs missing `url` (while the 30 unmatched URLs stay None).
+        let null_counts = sorted_bucket_counts(&result, "terms_with_null");
+        assert!(
+            null_counts.contains(&("\"__null__\"".to_string(), 20)),
+            "{null_counts:?}"
+        );
+        let total_with_null: u64 = null_counts.iter().map(|(_, c)| *c).sum();
+        assert_eq!(total_with_null, 1_520);
+
+        // Count-ascending ordering returns the two smallest buckets (svc3/op3 and svc4/op4: 100 each).
+        let count_asc_counts: Vec<u64> = result["terms_count_asc"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["doc_count"].as_u64().unwrap())
+            .collect();
+        assert_eq!(count_asc_counts, vec![100, 100]);
+
+        // `by_group` ordered by `card` desc: g2 (5) > g1 (3) > g0 (1).
+        let groups: Vec<(&str, f64)> = result["by_group"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["key"].as_str().unwrap(),
+                    b["card"]["value"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(groups, vec![("g2", 5.0), ("g1", 3.0), ("g0", 1.0)]);
+
+        // Nested deferred `terms` under `by_group`: g2 has 20 null-url docs, g0 has 500 svc0/op0.
+        let g2_endpoints = result["by_group"]["buckets"][0]["endpoints"]["buckets"]
+            .as_array()
+            .unwrap();
+        let g2_null = g2_endpoints
+            .iter()
+            .find(|b| b["key"].as_str() == Some("__null__"))
+            .unwrap()["doc_count"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(g2_null, 20);
+        let g0_endpoints = result["by_group"]["buckets"][2]["endpoints"]["buckets"]
+            .as_array()
+            .unwrap();
+        assert_eq!(g0_endpoints.len(), 1);
+        assert_eq!(g0_endpoints[0]["key"].as_str(), Some("svc0/op0"));
+        assert_eq!(g0_endpoints[0]["doc_count"].as_u64(), Some(500));
+    }
+
+    #[test]
+    fn test_deferred_single_dict_str_empty_input_column() {
+        let mut schema_builder = Schema::builder();
+        let _url = schema_builder.add_text_field("url", STRING | FAST);
+        let marker = schema_builder.add_u64_field("marker", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer.add_document(doc!(marker => 1u64)).unwrap();
+        writer.add_document(doc!(marker => 2u64)).unwrap();
+        writer.add_document(doc!(marker => 3u64)).unwrap();
+        writer.commit().unwrap();
+
+        let result = run_agg(
+            &index,
+            &[
+                ("#coalesced", r#"(IF (IS_NULL url) "fallback" url)"#),
+                ("#upper", "(UPPER url)"),
+            ],
+            json!({
+                "card_coalesced": { "cardinality": { "field": "#coalesced" } },
+                "terms_coalesced": { "terms": { "field": "#coalesced" } },
+                "card_upper": { "cardinality": { "field": "#upper" } },
+                "terms_upper": { "terms": { "field": "#upper" } }
+            }),
+        );
+        assert_eq!(result["card_coalesced"]["value"], 1.0);
+        assert_eq!(
+            sorted_bucket_counts(&result, "terms_coalesced"),
+            vec![("\"fallback\"".to_string(), 3)]
+        );
+        assert_eq!(result["card_upper"]["value"], 0.0);
+        assert_eq!(sorted_bucket_counts(&result, "terms_upper"), vec![]);
+    }
 }

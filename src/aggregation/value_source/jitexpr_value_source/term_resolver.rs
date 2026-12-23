@@ -1,6 +1,7 @@
 //! Resolves the term ords of a text input into terms.
 
 use std::collections::VecDeque;
+use std::io;
 use std::sync::Arc;
 
 use columnar::{Dictionary, StrTermCache, TermCache};
@@ -53,6 +54,41 @@ impl TermResolver {
     pub(super) fn decode_ords(&mut self, ords: impl Iterator<Item = u64>) {
         if let TermResolver::Cached(cached_terms) = self {
             cached_terms.decode_ords(ords);
+        }
+    }
+
+    /// Decodes every ordinal in `sorted_ords` (strictly increasing) in one sequential SSTable pass
+    /// without touching the block cache, invoking `cb(ord, term_str)` for each ordinal.
+    pub(super) fn for_each_sorted_ord(
+        &self,
+        sorted_ords: &[u64],
+        mut cb: impl FnMut(u64, &str),
+    ) -> io::Result<()> {
+        if sorted_ords.is_empty() {
+            return Ok(());
+        }
+        match self {
+            TermResolver::Full(all_terms) => {
+                for &ord in sorted_ords {
+                    cb(ord, all_terms.get(ord as usize));
+                }
+                Ok(())
+            }
+            TermResolver::Cached(cached_terms) => {
+                let mut idx = 0usize;
+                let all_found =
+                    cached_terms
+                        .term_dictionary
+                        .sorted_ords_to_term_cb(sorted_ords, |term| {
+                            let ord = sorted_ords[idx];
+                            idx += 1;
+                            let term_str = std::str::from_utf8(term)
+                                .expect("fast-field string dictionary is corrupted");
+                            cb(ord, term_str);
+                        })?;
+                assert!(all_found, "fast-field string dictionary is corrupted");
+                Ok(())
+            }
         }
     }
 
