@@ -1459,7 +1459,8 @@ mod tests {
         let total_with_null: u64 = null_counts.iter().map(|(_, c)| *c).sum();
         assert_eq!(total_with_null, 1_520);
 
-        // Count-ascending ordering returns the two smallest buckets (svc3/op3 and svc4/op4: 100 each).
+        // Count-ascending ordering returns the two smallest buckets (svc3/op3 and svc4/op4: 100
+        // each).
         let count_asc_counts: Vec<u64> = result["terms_count_asc"]["buckets"]
             .as_array()
             .unwrap()

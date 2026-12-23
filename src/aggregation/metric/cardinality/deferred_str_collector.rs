@@ -180,7 +180,8 @@ pub(crate) struct SegmentDeferredStrCardinalityCollector<S: TermOrdAccumulator> 
     req_data: RefCell<CardinalityAggReqData>,
     /// Shared `input_ord -> Option<Coupon>` map built lazily once across all buckets.
     coupon_cache: RefCell<Option<DeferredCouponCache>>,
-    /// Sentinel ordinal inserted for docs where the input column has no value (`= input_num_terms`).
+    /// Sentinel ordinal inserted for docs where the input column has no value (`=
+    /// input_num_terms`).
     null_input_ord: u64,
     /// Scratch buffer for `Column::first_vals` during `collect`.
     first_vals_buf: Vec<Option<u64>>,

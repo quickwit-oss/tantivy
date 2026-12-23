@@ -1,13 +1,14 @@
 use std::sync::{Arc, Weak};
 
-use regex_automata::MatchKind;
 use regex_automata::meta::{self, Cache, Regex as MetaRegex};
 use regex_automata::util::captures::Captures;
 use regex_automata::util::syntax;
+use regex_automata::MatchKind;
 
 use super::{CompileError, StringArena};
 
-/// A compiled `REGEXP_EXTRACT` regular expression backed directly by [`regex_automata::meta::Regex`].
+/// A compiled `REGEXP_EXTRACT` regular expression backed directly by
+/// [`regex_automata::meta::Regex`].
 ///
 /// Storing the underlying `meta::Regex` directly lets callers execute searches via
 /// [`MetaRegex::search_captures_with`] using a per-[`EvalContext`] [`Cache`], avoiding the
