@@ -429,7 +429,9 @@ impl PluginWriter for InvertedIndexPluginWriter {
     }
 
     fn mem_usage(&self) -> usize {
-        self.ctx.mem_usage() + self.fieldnorms_writer.mem_usage()
+        self.ctx.mem_usage()
+            + self.fieldnorms_writer.mem_usage()
+            + self.per_field_postings_writers.mem_usage()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -542,6 +544,26 @@ fn estimate_total_num_tokens(readers: &[SegmentReader], field: Field) -> crate::
     Ok(total_num_tokens)
 }
 
+fn merge_trigram_counts(
+    field_readers: &[Arc<InvertedIndexReader>],
+) -> crate::Result<Option<Vec<u32>>> {
+    let mut merged: Option<Vec<u32>> = None;
+    for field_reader in field_readers {
+        let Some(counts) = field_reader.terms().trigram_counts()? else {
+            continue;
+        };
+        match &mut merged {
+            Some(total) => {
+                for (acc, count) in total.iter_mut().zip(counts) {
+                    *acc = acc.saturating_add(count);
+                }
+            }
+            None => merged = Some(counts),
+        }
+    }
+    Ok(merged)
+}
+
 fn write_postings_for_field(
     readers: &[SegmentReader],
     schema: &Schema,
@@ -589,6 +611,11 @@ fn write_postings_for_field(
         serializer.new_field(indexed_field, total_num_tokens, fieldnorm_reader)?;
 
     let field_entry = schema.get_field_entry(indexed_field);
+    if let Some(options) = field_entry.field_type().sstable_trigram_index_options() {
+        if let Some(trigram_counts) = merge_trigram_counts(&field_readers)? {
+            field_serializer.enable_trigram_index(options, trigram_counts);
+        }
+    }
 
     let segment_postings_option = field_entry.field_type().get_index_record_option().expect(
         "Encountered a field that is not supposed to be

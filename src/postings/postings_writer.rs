@@ -84,6 +84,15 @@ pub(crate) fn serialize_postings(
         let fieldnorm_reader = fieldnorm_readers.get_field(field)?;
         let mut field_serializer =
             serializer.new_field(field, postings_writer.total_num_tokens(), fieldnorm_reader)?;
+        if let (Some(options), Some(trigram_counts)) = (
+            schema
+                .get_field_entry(field)
+                .field_type()
+                .sstable_trigram_index_options(),
+            postings_writer.trigram_counts(),
+        ) {
+            field_serializer.enable_trigram_index(options, trigram_counts);
+        }
         postings_writer.serialize(
             &term_offsets[byte_offsets],
             &ordered_id_to_path,
@@ -155,6 +164,7 @@ pub(crate) trait PostingsWriter: Send + Sync {
             term_buffer.append_bytes(token.text.as_bytes());
             let start_position = indexing_position.end_position + token.position as u32;
             end_position = end_position.max(start_position + token.position_length as u32);
+            self.record_token_trigrams(doc_id, token.text.as_bytes());
             self.subscribe(doc_id, start_position, term_buffer, ctx);
             num_tokens += 1;
         });
@@ -162,6 +172,18 @@ pub(crate) trait PostingsWriter: Send + Sync {
         indexing_position.end_position = end_position + POSITION_GAP;
         indexing_position.num_tokens += num_tokens;
         term_buffer.truncate_value_bytes(end_of_path_idx);
+    }
+
+    fn enable_trigram_counter(&mut self) {}
+
+    fn record_token_trigrams(&mut self, _doc_id: DocId, _token: &[u8]) {}
+
+    fn trigram_counts(&self) -> Option<Vec<u32>> {
+        None
+    }
+
+    fn mem_usage(&self) -> usize {
+        0
     }
 
     fn total_num_tokens(&self) -> u64;
@@ -172,6 +194,8 @@ pub(crate) trait PostingsWriter: Send + Sync {
 #[derive(Default)]
 pub(crate) struct SpecializedPostingsWriter<Rec: Recorder> {
     total_num_tokens: u64,
+    #[cfg(feature = "quickwit")]
+    trigram_doc_counter: Vec<(u32, u32)>,
     _recorder_type: PhantomData<Rec>,
 }
 
@@ -245,6 +269,43 @@ impl<Rec: Recorder> PostingsWriter for SpecializedPostingsWriter<Rec> {
             Self::serialize_one_term(term, *addr, doc_id_map, &mut buffer_lender, ctx, serializer)?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "quickwit")]
+    fn enable_trigram_counter(&mut self) {
+        self.trigram_doc_counter = vec![(u32::MAX, 0); sstable::NUM_TRIGRAMS];
+    }
+
+    #[cfg(feature = "quickwit")]
+    #[inline]
+    fn record_token_trigrams(&mut self, doc_id: DocId, token: &[u8]) {
+        if self.trigram_doc_counter.is_empty() {
+            return;
+        }
+        for w in token.windows(3) {
+            if let Some(id) = sstable::trigram_to_id([w[0], w[1], w[2]]) {
+                let (last_doc_id, count) = &mut self.trigram_doc_counter[id as usize];
+                if *last_doc_id != doc_id {
+                    *last_doc_id = doc_id;
+                    *count += 1;
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "quickwit")]
+    fn trigram_counts(&self) -> Option<Vec<u32>> {
+        (!self.trigram_doc_counter.is_empty()).then(|| {
+            self.trigram_doc_counter
+                .iter()
+                .map(|&(_, count)| count)
+                .collect()
+        })
+    }
+
+    #[cfg(feature = "quickwit")]
+    fn mem_usage(&self) -> usize {
+        self.trigram_doc_counter.capacity() * std::mem::size_of::<(u32, u32)>()
     }
 
     fn total_num_tokens(&self) -> u64 {
