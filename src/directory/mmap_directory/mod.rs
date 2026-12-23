@@ -303,10 +303,9 @@ impl MmapDirectory {
     }
 }
 
-/// We rely on fs2 for file locking. On Windows & MacOS this
-/// uses BSD locks (`flock`). The lock is actually released when
-/// the `File` object is dropped and its associated file descriptor
-/// is closed.
+/// We rely on fs4 for file locking. The lock is released explicitly
+/// when this guard is dropped, as forked children can share the underlying
+/// open file description until they exec.
 struct ReleaseLockFile {
     _file: File,
     path: PathBuf,
@@ -315,6 +314,9 @@ struct ReleaseLockFile {
 impl Drop for ReleaseLockFile {
     fn drop(&mut self) {
         debug!("Releasing lock {:?}", self.path);
+        if let Err(err) = fs4::fs_std::FileExt::unlock(&self._file) {
+            warn!("Failed to unlock {:?}: {err:?}", self.path);
+        }
     }
 }
 
@@ -541,6 +543,69 @@ mod tests {
     use crate::indexer::LogMergePolicy;
     use crate::schema::{Schema, SchemaBuilder, TEXT};
     use crate::{Index, IndexSettings, IndexWriter, ReloadPolicy};
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lock_released_while_child_is_between_fork_and_exec() {
+        use std::mem::ManuallyDrop;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        use std::thread;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_text_field("body", TEXT);
+        let index = Index::create_in_dir(tempdir.path(), schema_builder.build()).unwrap();
+        let writer: IndexWriter = index.writer(15_000_000).unwrap();
+
+        let (mut sync_reader, sync_writer) = UnixStream::pair().unwrap();
+        let sync_writer_fd = sync_writer.as_raw_fd();
+        let spawner = thread::spawn(move || {
+            let mut command = Command::new("true");
+            unsafe {
+                command.pre_exec(move || {
+                    let mut sync_writer = ManuallyDrop::new(File::from_raw_fd(sync_writer_fd));
+                    sync_writer.write_all(&[1])?;
+                    thread::sleep(Duration::from_millis(300));
+                    Ok(())
+                });
+            }
+            command.status().unwrap();
+        });
+
+        sync_reader.set_nonblocking(true).unwrap();
+        let mut child_in_pre_exec = false;
+        for _ in 0..100 {
+            let mut byte = [0u8; 1];
+            match sync_reader.read(&mut byte) {
+                Ok(1) => {
+                    child_in_pre_exec = true;
+                    break;
+                }
+                Ok(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("failed to synchronize with child process: {err}"),
+            }
+        }
+        assert!(
+            child_in_pre_exec,
+            "timed out waiting for child process to reach pre_exec"
+        );
+
+        drop(writer);
+        let reopen_result: crate::Result<IndexWriter> = index.writer(15_000_000);
+        spawner.join().unwrap();
+        drop(sync_writer);
+        assert!(
+            reopen_result.is_ok(),
+            "failed to acquire writer lock after dropping the previous writer: {:?}",
+            reopen_result.err()
+        );
+    }
 
     #[test]
     fn test_open_non_existent_path() {
