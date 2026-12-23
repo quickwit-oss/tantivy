@@ -29,14 +29,7 @@ use crate::{FutureResult, Opstamp, TantivyError};
 
 const PANIC_CAUGHT: &str = "Panic caught in merge thread";
 
-/// Save the index meta file.
-/// This operation is atomic:
-/// Either
-/// - it fails, in which case an error is returned, and the `meta.json` remains untouched,
-/// - it success, and `meta.json` is written and flushed.
-///
-/// This method is not part of tantivy's public API
-pub(crate) fn save_metas(metas: &IndexMeta, directory: &dyn Directory) -> crate::Result<()> {
+fn write_metas(metas: &IndexMeta, directory: &dyn Directory) -> crate::Result<()> {
     debug!("save metas");
     let mut buffer = serde_json::to_vec_pretty(metas)?;
     // Just adding a new line at the end of the buffer.
@@ -47,6 +40,19 @@ pub(crate) fn save_metas(metas: &IndexMeta, directory: &dyn Directory) -> crate:
     directory.sync_directory()?;
     directory.atomic_write(&META_FILEPATH, &buffer[..])?;
     debug!("Saved metas {:?}", serde_json::to_string_pretty(&metas));
+    Ok(())
+}
+
+/// Save the index meta file.
+/// The file replacement itself is atomic, and the directory is synced both
+/// before (for newly written segment files) and after (for the `meta.json`
+/// rename). Note that an error from the trailing `sync_directory()` can be
+/// returned after `meta.json` has already been replaced.
+///
+/// This method is not part of tantivy's public API
+pub(crate) fn save_metas(metas: &IndexMeta, directory: &dyn Directory) -> crate::Result<()> {
+    write_metas(metas, directory)?;
+    directory.sync_directory()?;
     Ok(())
 }
 
@@ -437,8 +443,9 @@ impl SegmentUpdater {
                 payload: commit_message,
             };
             // TODO add context to the error.
-            save_metas(&index_meta, directory.box_clone().borrow_mut())?;
+            write_metas(&index_meta, directory.box_clone().borrow_mut())?;
             self.store_meta(&index_meta);
+            directory.sync_directory()?;
         }
         Ok(())
     }
@@ -1166,5 +1173,282 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    mod sync_tests {
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, Mutex};
+
+        use super::super::garbage_collect_files;
+        use super::*;
+        use crate::core::META_FILEPATH;
+        use crate::directory::error::{DeleteError, OpenReadError, OpenWriteError};
+        use crate::directory::{FileHandle, WatchCallback, WatchHandle, WritePtr};
+        use crate::index::list_segment_files;
+        use crate::IndexWriter;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum DirOp {
+            AtomicWrite(PathBuf),
+            SyncDirectory,
+            Delete(PathBuf),
+        }
+
+        #[derive(Debug, Default)]
+        struct RecordingState {
+            ops: Vec<DirOp>,
+            arm_post_meta_sync_failure: bool,
+            fail_next_sync: bool,
+        }
+
+        #[derive(Clone, Debug, Default)]
+        struct RecordingDirectory {
+            inner: RamDirectory,
+            state: Arc<Mutex<RecordingState>>,
+        }
+
+        impl RecordingDirectory {
+            fn clear_ops(&self) {
+                self.state.lock().unwrap().ops.clear();
+            }
+            fn ops(&self) -> Vec<DirOp> {
+                self.state.lock().unwrap().ops.clone()
+            }
+            fn arm_fail_next_post_meta_sync(&self) {
+                self.state.lock().unwrap().arm_post_meta_sync_failure = true;
+            }
+            fn fail_next_sync(&self) {
+                self.state.lock().unwrap().fail_next_sync = true;
+            }
+        }
+
+        impl Directory for RecordingDirectory {
+            fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+                self.inner.get_file_handle(path)
+            }
+            fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .ops
+                    .push(DirOp::Delete(path.to_path_buf()));
+                self.inner.delete(path)
+            }
+            fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+                self.inner.exists(path)
+            }
+            fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+                self.inner.open_write(path)
+            }
+            fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+                self.inner.atomic_read(path)
+            }
+            fn atomic_write(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+                self.inner.atomic_write(path, data)?;
+                let mut state = self.state.lock().unwrap();
+                state.ops.push(DirOp::AtomicWrite(path.to_path_buf()));
+                if path == *META_FILEPATH && state.arm_post_meta_sync_failure {
+                    state.arm_post_meta_sync_failure = false;
+                    state.fail_next_sync = true;
+                }
+                Ok(())
+            }
+            fn sync_directory(&self) -> std::io::Result<()> {
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if state.fail_next_sync {
+                        state.fail_next_sync = false;
+                        return Err(std::io::Error::other("injected sync failure"));
+                    }
+                }
+                self.inner.sync_directory()?;
+                self.state.lock().unwrap().ops.push(DirOp::SyncDirectory);
+                Ok(())
+            }
+            fn watch(&self, cb: WatchCallback) -> crate::Result<WatchHandle> {
+                self.inner.watch(cb)
+            }
+        }
+
+        fn is_non_dot_path(path: &Path) -> bool {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.'))
+        }
+
+        fn is_non_dot_delete(op: &DirOp) -> bool {
+            matches!(op, DirOp::Delete(path) if is_non_dot_path(path))
+        }
+
+        fn setup_index() -> crate::Result<(RecordingDirectory, Index, IndexWriter, Field)> {
+            let mut schema_builder = Schema::builder();
+            let text_field = schema_builder.add_text_field("text", TEXT);
+            let dir = RecordingDirectory::default();
+            let index = Index::create(
+                dir.clone(),
+                schema_builder.build(),
+                crate::IndexSettings::default(),
+            )?;
+            let writer = index.writer_for_tests()?;
+            writer.set_merge_policy(Box::new(crate::indexer::NoMergePolicy));
+            Ok((dir, index, writer, text_field))
+        }
+
+        #[test]
+        fn test_commit_syncs_directory_after_meta_write() -> crate::Result<()> {
+            let (dir, _index, mut writer, text_field) = setup_index()?;
+            writer.add_document(doc!(text_field => "first"))?;
+            writer.commit()?;
+
+            dir.clear_ops();
+            writer.add_document(doc!(text_field => "second"))?;
+            writer.commit()?;
+
+            let ops = dir.ops();
+            let meta_pos = ops
+                .iter()
+                .rposition(|op| *op == DirOp::AtomicWrite(META_FILEPATH.to_path_buf()))
+                .expect("commit must atomic_write meta.json");
+            assert!(ops[..meta_pos].contains(&DirOp::SyncDirectory));
+            assert!(ops[meta_pos + 1..].contains(&DirOp::SyncDirectory));
+            Ok(())
+        }
+
+        #[test]
+        fn test_merge_gc_syncs_directory_before_deleting_old_segments() -> crate::Result<()> {
+            let (dir, index, mut writer, text_field) = setup_index()?;
+            writer.add_document(doc!(text_field => "alpha"))?;
+            writer.commit()?;
+            writer.add_document(doc!(text_field => "beta"))?;
+            writer.commit()?;
+
+            let segment_ids = index.searchable_segment_ids()?;
+            dir.clear_ops();
+            writer.merge(&segment_ids).wait()?;
+
+            let ops = dir.ops();
+            let meta_pos = ops
+                .iter()
+                .position(|op| *op == DirOp::AtomicWrite(META_FILEPATH.to_path_buf()))
+                .expect("merge must atomic_write meta.json");
+            let delete_pos = ops[meta_pos + 1..]
+                .iter()
+                .position(is_non_dot_delete)
+                .map(|rel| meta_pos + 1 + rel)
+                .expect("post-merge GC must delete obsolete segment files");
+            assert!(ops[meta_pos + 1..delete_pos].contains(&DirOp::SyncDirectory));
+            Ok(())
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum GcLifecycle {
+            SameWriter,
+            AfterRollback,
+            AfterReopen,
+            RetiredUpdater,
+        }
+
+        fn assert_merge_sync_failure_gc_recovery(lifecycle: GcLifecycle) -> crate::Result<()> {
+            let (dir, index, mut writer, text_field) = setup_index()?;
+            let retired_updater = if matches!(lifecycle, GcLifecycle::RetiredUpdater) {
+                writer.add_document(doc!(text_field => "initial"))?;
+                writer.commit()?;
+                let retired = writer.segment_updater().clone();
+                writer.rollback()?;
+                Some(retired)
+            } else {
+                None
+            };
+
+            writer.add_document(doc!(text_field => "alpha"))?;
+            writer.commit()?;
+            writer.add_document(doc!(text_field => "beta"))?;
+            writer.commit()?;
+
+            let expected_docs = if retired_updater.is_some() { 3 } else { 2 };
+            let pre_merge_metas = index.searchable_segment_metas()?;
+            let segment_ids: Vec<SegmentId> = pre_merge_metas.iter().map(|m| m.id()).collect();
+            let pre_merge_files: Vec<PathBuf> = list_segment_files(&pre_merge_metas, &[])
+                .into_iter()
+                .filter(|p| is_non_dot_path(p) && dir.exists(p).unwrap_or(false))
+                .collect();
+            drop(pre_merge_metas);
+            assert!(!pre_merge_files.is_empty());
+
+            dir.clear_ops();
+            dir.arm_fail_next_post_meta_sync();
+            assert!(writer.merge(&segment_ids).wait().is_err());
+            assert!(!dir.ops().iter().any(is_non_dot_delete));
+
+            match lifecycle {
+                GcLifecycle::SameWriter | GcLifecycle::RetiredUpdater => {}
+                GcLifecycle::AfterRollback => {
+                    writer.rollback()?;
+                }
+                GcLifecycle::AfterReopen => {
+                    drop(writer);
+                    writer = index.writer_for_tests()?;
+                    writer.set_merge_policy(Box::new(crate::indexer::NoMergePolicy));
+                }
+            }
+
+            let run_gc = |writer: &IndexWriter| -> crate::Result<()> {
+                match &retired_updater {
+                    Some(retired) => garbage_collect_files(retired.clone()).map(|_| ()),
+                    None => writer.garbage_collect_files().wait().map(|_| ()),
+                }
+            };
+
+            dir.fail_next_sync();
+            assert!(run_gc(&writer).is_err());
+            assert!(pre_merge_files.iter().all(|p| dir.exists(p).unwrap()));
+
+            dir.clear_ops();
+            run_gc(&writer)?;
+            let ops = dir.ops();
+            let sync_pos = ops.iter().position(|op| *op == DirOp::SyncDirectory);
+            let delete_pos = ops.iter().position(is_non_dot_delete);
+            assert!(matches!((sync_pos, delete_pos), (Some(s), Some(d)) if s < d));
+            if !matches!(lifecycle, GcLifecycle::RetiredUpdater) {
+                assert!(pre_merge_files.iter().all(|p| !dir.exists(p).unwrap()));
+            }
+            assert_eq!(
+                index.reader()?.searcher().num_docs() as usize,
+                expected_docs
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_post_meta_sync_failure_preserves_files_until_sync_succeeds() -> crate::Result<()> {
+            let (dir, index, mut writer, text_field) = setup_index()?;
+            writer.add_document(doc!(text_field => "alpha"))?;
+            writer.commit()?;
+
+            dir.clear_ops();
+            dir.arm_fail_next_post_meta_sync();
+            writer.add_document(doc!(text_field => "beta"))?;
+            assert!(writer.commit().is_err());
+            assert!(!dir.ops().iter().any(is_non_dot_delete));
+
+            writer.delete_all_documents()?;
+            writer.garbage_collect_files().wait()?;
+            assert_eq!(index.reader()?.searcher().num_docs(), 2);
+
+            dir.clear_ops();
+            writer.commit()?;
+            assert_eq!(index.reader()?.searcher().num_docs(), 0);
+            assert!(dir.ops().iter().any(is_non_dot_delete));
+
+            for lifecycle in [
+                GcLifecycle::SameWriter,
+                GcLifecycle::AfterRollback,
+                GcLifecycle::AfterReopen,
+                GcLifecycle::RetiredUpdater,
+            ] {
+                assert_merge_sync_failure_gc_recovery(lifecycle)?;
+            }
+            Ok(())
+        }
     }
 }
