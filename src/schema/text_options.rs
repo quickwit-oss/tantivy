@@ -257,6 +257,8 @@ impl TextOptions {
 /// - The name of the `Tokenizer` that should be used to process the field.
 /// - Flag indicating, if fieldnorms should be stored (See [fieldnorm](crate::fieldnorm)). Defaults
 ///   to `true`.
+/// - Flag indicating if overlapping tokens are ignored in the fieldnorm (See
+///   [`set_discount_overlaps`](TextFieldIndexing::set_discount_overlaps)). Defaults to `false`.
 #[derive(Clone, PartialEq, Debug, Eq, Serialize, Deserialize)]
 pub struct TextFieldIndexing {
     #[serde(default)]
@@ -265,6 +267,9 @@ pub struct TextFieldIndexing {
     fieldnorms: bool,
     #[serde(default = "default_tokenizer")]
     tokenizer: Cow<'static, str>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "is_false")]
+    discount_overlaps: bool,
 }
 
 fn default_tokenizer() -> Cow<'static, str> {
@@ -281,6 +286,7 @@ impl Default for TextFieldIndexing {
             tokenizer: default_tokenizer(),
             record: IndexRecordOption::default(),
             fieldnorms: default_fieldnorms(),
+            discount_overlaps: false,
         }
     }
 }
@@ -310,6 +316,30 @@ impl TextFieldIndexing {
         self.fieldnorms
     }
 
+    /// If true, a token at the same position as the previous token (e.g. a synonym) does not count
+    /// in the [fieldnorm](crate::fieldnorm) of the document. This is the equivalent of
+    /// `discountOverlaps` in Lucene, where it is enabled by default.
+    ///
+    /// The total number of tokens of the field, and hence the average field length used by BM25,
+    /// still counts all of the tokens, as in Lucene.
+    ///
+    /// Do not enable this with a tokenizer that emits all of its tokens at the same position, like
+    /// [`NgramTokenizer`](crate::tokenizer::NgramTokenizer): every value would have a length of 1.
+    ///
+    /// This has no effect on JSON fields, which do not have fieldnorms.
+    #[must_use]
+    pub fn set_discount_overlaps(mut self, discount_overlaps: bool) -> TextFieldIndexing {
+        self.discount_overlaps = discount_overlaps;
+        self
+    }
+
+    /// Returns true if overlapping tokens are ignored in the fieldnorm.
+    ///
+    /// See [`set_discount_overlaps`](TextFieldIndexing::set_discount_overlaps).
+    pub fn discount_overlaps(&self) -> bool {
+        self.discount_overlaps
+    }
+
     /// Sets which information should be indexed with the tokens.
     ///
     /// See [`IndexRecordOption`] for more detail.
@@ -332,6 +362,7 @@ pub const STRING: TextOptions = TextOptions {
     indexing: Some(TextFieldIndexing {
         tokenizer: Cow::Borrowed(RAW_TOKENIZER_NAME),
         fieldnorms: true,
+        discount_overlaps: false,
         record: IndexRecordOption::Basic,
     }),
     stored: false,
@@ -344,6 +375,7 @@ pub const TEXT: TextOptions = TextOptions {
     indexing: Some(TextFieldIndexing {
         tokenizer: Cow::Borrowed(DEFAULT_TOKENIZER_NAME),
         fieldnorms: true,
+        discount_overlaps: false,
         record: IndexRecordOption::WithFreqsAndPositions,
     }),
     stored: false,
@@ -462,6 +494,25 @@ mod tests {
                 .tokenizer
                 .as_deref(),
             Some("default")
+        );
+    }
+
+    #[test]
+    fn test_discount_overlaps_serialization() {
+        let indexing = TextFieldIndexing::default();
+        let json = serde_json::to_string(&indexing).unwrap();
+        // The schema of an index that does not use the option is unchanged.
+        assert!(!json.contains("discount_overlaps"));
+        assert_eq!(
+            serde_json::from_str::<TextFieldIndexing>(&json).unwrap(),
+            indexing
+        );
+
+        let indexing = indexing.set_discount_overlaps(true);
+        let json = serde_json::to_string(&indexing).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TextFieldIndexing>(&json).unwrap(),
+            indexing
         );
     }
 
