@@ -13,6 +13,10 @@ use crate::DocId;
 
 /// Maximum input dictionary size eligible for per-term-ord memoization ([`TermOrdResults`]).
 const TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 5_000_000;
+/// Number of distinct evaluated input ordinals after which `PerTermOrd` switches from single-ord
+/// decoding to eager whole-SSTable-block evaluation. Keeps selective queries lazy while ensuring
+/// broad scans decompress each Zstd SSTable block at most once without a string cache.
+const EAGER_BLOCK_EVAL_THRESHOLD: usize = 16;
 /// Byte size of each lazily allocated [`TermOrdResults`] page.
 const MEMO_PAGE_SIZE: usize = 4_096;
 /// Number of [`MemoSlot`]s per page.
@@ -74,6 +78,8 @@ struct TermOrdResults {
     pages: Box<[Option<Box<[MemoSlot; MEMO_PAGE_ELEMS]>>]>,
     /// Cached result for null inputs.
     no_value: MemoSlot,
+    /// Number of distinct non-null input ordinals evaluated so far.
+    num_evaluated: usize,
 }
 
 impl TermOrdResults {
@@ -81,6 +87,7 @@ impl TermOrdResults {
         TermOrdResults {
             pages: vec![None; num_terms.div_ceil(MEMO_PAGE_ELEMS)].into_boxed_slice(),
             no_value: MemoSlot::Unknown,
+            num_evaluated: 0,
         }
     }
 
@@ -119,7 +126,14 @@ impl TermOrdResults {
     #[inline]
     fn set(&mut self, input_value: Option<u64>, value: Option<u64>) {
         match input_value {
-            Some(ord) => *self.get_slot_mut(ord) = MemoSlot::Value(value),
+            Some(ord) => {
+                let slot = self.get_slot_mut(ord);
+                let was_unknown = matches!(*slot, MemoSlot::Unknown);
+                *slot = MemoSlot::Value(value);
+                if was_unknown {
+                    self.num_evaluated += 1;
+                }
+            }
             None => self.no_value = MemoSlot::Value(value),
         }
     }
@@ -131,6 +145,7 @@ impl TermOrdResults {
         input_value: Option<u64>,
         eval: impl FnOnce() -> Option<u64>,
     ) -> Option<u64> {
+        let is_some = input_value.is_some();
         let slot: &mut MemoSlot = match input_value {
             Some(ord) => self.get_slot_mut(ord),
             None => &mut self.no_value,
@@ -140,6 +155,9 @@ impl TermOrdResults {
         }
         let val = eval();
         *slot = MemoSlot::Value(val);
+        if is_some {
+            self.num_evaluated += 1;
+        }
         val
     }
 
@@ -148,6 +166,7 @@ impl TermOrdResults {
             page.fill(MemoSlot::Unknown);
         }
         self.no_value = MemoSlot::Unknown;
+        self.num_evaluated = 0;
     }
 }
 
@@ -246,11 +265,11 @@ impl JitExprValueSource {
                 if let MemoSlot::Value(val) = results.get(term_ord) {
                     return val;
                 }
-                if compiled_fn.result_type() != VarType::Str {
+                if results.num_evaluated >= EAGER_BLOCK_EVAL_THRESHOLD {
                     if let Some(ord) = term_ord {
-                        // Amortize Zstd SSTable block decompression across every term in the block.
-                        // Non-`Str` results do not intern into `term_dictionary`, so eager block
-                        // evaluation preserves exact semantics and needs zero string-cache memory.
+                        // Amortize Zstd SSTable block decompression across every term in the block
+                        // directly into `TermOrdResults`, avoiding string-cache thrashing on large
+                        // dictionaries.
                         input.for_each_term_in_block(ord, |block_ord, term_str| {
                             if results.is_unknown(block_ord) {
                                 let val = unsafe {
@@ -339,7 +358,7 @@ impl ValueSource for JitExprValueSource {
         match evaluation {
             Evaluation::PerTermOrd(results) => {
                 let input = expect_dictionary_encoded(inputs);
-                if compiled_fn.result_type() != VarType::Str {
+                if results.num_evaluated >= EAGER_BLOCK_EVAL_THRESHOLD {
                     if input.collect_missing_block_ords(docs, |ord| results.is_unknown(ord)) {
                         input.for_each_term_in_collected_blocks(|block_ord, term_str| {
                             if results.is_unknown(block_ord) {

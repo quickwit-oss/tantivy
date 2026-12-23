@@ -544,6 +544,16 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         }
     }
 
+    /// Returns `(block_id, first_ordinal)` for the SSTable block containing `ord`, or `None` if
+    /// `ord` is out of bounds (`ord >= self.num_terms`).
+    pub fn locate_block(&self, ord: TermOrdinal) -> Option<(u64, TermOrdinal)> {
+        if ord >= self.num_terms {
+            return None;
+        }
+        let (block_addr, block_id) = self.sstable_index.get_and_locate_with_ord(ord);
+        Some((block_id, block_addr.first_ordinal))
+    }
+
     /// Decodes every term in the SSTable block containing `ord`, invoking `cb(term_ord, term)` in
     /// ascending ordinal order.
     ///

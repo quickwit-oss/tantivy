@@ -1,16 +1,18 @@
 //! Resolves the term ords of a text input into terms.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-use columnar::{Dictionary, StrTermCache};
+use columnar::{Dictionary, StrTermCache, TermCache};
 use rustc_hash::FxHashMap;
 
 use crate::{TantivyError, COLLECT_BLOCK_BUFFER_LEN};
 
-const MISSING_TERM_ORD_SENTINEL: usize = usize::MAX;
+const MISSING_BLOCK_SENTINEL: u64 = u64::MAX;
 /// Dictionaries with at most this many terms are decoded entirely when the column is opened.
 const FULL_DECODE_MAX_NUM_TERMS: usize = 1024;
-/// The cache of decoded terms is cleared when its terms exceed this many bytes...
+/// The cache of decoded SSTable blocks evicts oldest blocks when its terms exceed this many
+/// bytes...
 const CACHE_MAX_NUM_BYTES: usize = 16_000_000; // 16 MB
 /// ... or when it holds more than this many terms.
 const CACHE_MAX_NUM_TERMS: usize = 64_000_000;
@@ -19,7 +21,7 @@ const CACHE_MAX_NUM_TERMS: usize = 64_000_000;
 pub(super) enum TermResolver {
     /// All of the terms of the dictionary, decoded upfront. The arena index is the term ord.
     Full(StrTermCache),
-    /// Terms decoded on demand, cached across blocks.
+    /// Terms decoded on demand, cached by SSTable block across blocks.
     Cached(CachedTerms),
 }
 
@@ -46,8 +48,8 @@ impl TermResolver {
         }
     }
 
-    /// Decodes `ords` into the cache (no-op for `Full`; invalidates `load()`). Read afterwards
-    /// with `get_decoded_term()`.
+    /// Decodes `ords` into the block cache (no-op for `Full`; invalidates `load()`). Read
+    /// afterwards with `get_decoded_term()`.
     pub(super) fn decode_ords(&mut self, ords: impl Iterator<Item = u64>) {
         if let TermResolver::Cached(cached_terms) = self {
             cached_terms.decode_ords(ords);
@@ -169,27 +171,40 @@ fn corrupted_dictionary() -> TantivyError {
     TantivyError::InternalError("fast-field string dictionary is corrupted".to_string())
 }
 
-/// Terms decoded on demand, cached across blocks.
-///
-/// The cache is cleared when it gets too large, before loading a block. A block has at most
-/// `COLLECT_BLOCK_BUFFER_LEN` distinct term ords, so the cache size is bounded by the limits plus
-/// one block.
+/// Raw terms of one decoded SSTable block. UTF-8 validation is deferred to individual term reads so
+/// unrequested sibling terms in the block incur zero `from_utf8` overhead.
+struct CachedBlock {
+    first_ord: u64,
+    terms: TermCache,
+}
+
+impl CachedBlock {
+    #[inline]
+    fn get_str(&self, term_ord: u64) -> &str {
+        let bytes = self.terms.get((term_ord - self.first_ord) as usize);
+        std::str::from_utf8(bytes).expect("fast-field string dictionary is corrupted")
+    }
+}
+
+/// Decoded SSTable blocks cached on demand across blocks, with FIFO per-block eviction.
 pub(super) struct CachedTerms {
     term_dictionary: Arc<Dictionary>,
-    /// The cache is cleared when `arena.num_bytes() > max_num_bytes`...
+    /// Oldest blocks are evicted before inserting new ones when `total_bytes > max_num_bytes`...
     max_num_bytes: usize,
-    /// ... or when `ord_to_idx.len() > max_num_terms`.
+    /// ... or when `total_terms > max_num_terms`.
     max_num_terms: usize,
-    /// Term ord -> index of its term in `arena`.
-    ord_to_idx: FxHashMap<u64, usize>,
-    arena: StrTermCache,
-    /// Scratch buffer: the term ords of the block missing from the cache.
+    /// SSTable block ID -> decoded terms of that block.
+    blocks: FxHashMap<u64, CachedBlock>,
+    /// FIFO eviction queue of block IDs currently in `blocks`.
+    block_order: VecDeque<u64>,
+    total_bytes: usize,
+    total_terms: usize,
+    /// Scratch buffer: ordinals needing block decode.
     missing_ords: Vec<u64>,
-    /// Scratch buffer: the bytes of a term decoded by `term_for_ord` or `decode_single_term`.
+    /// Scratch buffer: the bytes of a term decoded by `decode_single_term`.
     term_bytes: Vec<u8>,
-    /// `doc_term_idx[doc_pos]` is the index in `arena` of the term of the doc at `doc_pos` in the
-    /// last block. Meaningless for the docs without a value.
-    doc_term_idx: Vec<usize>,
+    /// `(block_id, term_ord)` for each doc in the last `load` block.
+    doc_term_loc: Vec<(u64, u64)>,
 }
 
 impl CachedTerms {
@@ -202,95 +217,97 @@ impl CachedTerms {
             term_dictionary,
             max_num_bytes,
             max_num_terms,
-            ord_to_idx: FxHashMap::default(),
-            arena: StrTermCache::default(),
+            blocks: FxHashMap::default(),
+            block_order: VecDeque::new(),
+            total_bytes: 0,
+            total_terms: 0,
             missing_ords: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
             term_bytes: Vec::new(),
-            doc_term_idx: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
+            doc_term_loc: Vec::with_capacity(COLLECT_BLOCK_BUFFER_LEN),
         }
     }
 
-    /// Clears the cache if it exceeds one of its limits.
+    /// Evicts oldest SSTable blocks until cache size is within budget (or empty).
     fn evict_if_too_large(&mut self) {
-        if self.arena.num_bytes() > self.max_num_bytes || self.ord_to_idx.len() > self.max_num_terms
-        {
-            self.ord_to_idx.clear();
-            self.arena.clear();
+        while self.total_bytes > self.max_num_bytes || self.total_terms > self.max_num_terms {
+            let Some(oldest_block_id) = self.block_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.blocks.remove(&oldest_block_id) {
+                self.total_bytes -= removed.terms.num_bytes();
+                self.total_terms -= removed.terms.num_terms();
+            }
         }
     }
 
-    /// Sorts, deduplicates, and decodes the SSTable blocks containing `self.missing_ords` into
-    /// `self.arena` and `self.ord_to_idx`.
-    ///
-    /// Decoding the full SSTable block on a miss amortizes Zstd block decompression across every
-    /// term in that block.
+    /// Ensures the SSTable block containing `term_ord` is decoded into `self.blocks` and returns
+    /// its `block_id`.
     ///
     /// # Panics
     ///
-    /// Panics if the dictionary is corrupted (I/O error, missing ord, or invalid UTF-8).
-    fn decode_missing_ords(&mut self) {
-        if self.missing_ords.is_empty() {
-            return;
-        }
-        self.missing_ords.sort_unstable();
-        self.missing_ords.dedup();
-        let all_found = self
+    /// Panics if the dictionary is corrupted.
+    fn ensure_block_loaded(&mut self, term_ord: u64) -> u64 {
+        let (block_id, first_ord) = self
             .term_dictionary
-            .for_each_term_in_blocks(&self.missing_ords, |term_ord, term| {
-                if !self.ord_to_idx.contains_key(&term_ord) {
-                    let term_str = std::str::from_utf8(term)
-                        .expect("fast-field string dictionary is corrupted");
-                    let idx = self.arena.push(term_str);
-                    self.ord_to_idx.insert(term_ord, idx);
-                }
+            .locate_block(term_ord)
+            .expect("fast-field string dictionary is corrupted");
+        if self.blocks.contains_key(&block_id) {
+            return block_id;
+        }
+        let mut terms = TermCache::default();
+        let found = self
+            .term_dictionary
+            .for_each_term_in_block(term_ord, |_ord, term_bytes| {
+                terms.push(term_bytes);
             })
             .expect("fast-field string dictionary is corrupted");
-        assert!(all_found, "fast-field string dictionary is corrupted");
+        assert!(found, "fast-field string dictionary is corrupted");
+        self.total_bytes += terms.num_bytes();
+        self.total_terms += terms.num_terms();
+        self.blocks
+            .insert(block_id, CachedBlock { first_ord, terms });
+        self.block_order.push_back(block_id);
+        block_id
     }
 
     /// Panics if the dictionary is corrupted.
     fn load(&mut self, term_ords: &[Option<u64>]) {
-        // Evicting before resolving the block ensures that all of its terms are in the cache.
+        // Evict before loading the block so all blocks needed by this block stay resident.
         self.evict_if_too_large();
-        self.missing_ords.clear();
-        for &term_ord in term_ords.iter().flatten() {
-            if !self.ord_to_idx.contains_key(&term_ord) {
-                self.missing_ords.push(term_ord);
-            }
-        }
-        self.decode_missing_ords();
-        self.doc_term_idx.clear();
+        self.doc_term_loc.clear();
         for term_ord_opt in term_ords {
-            let idx: usize = match term_ord_opt {
-                Some(term_ord) => self.ord_to_idx[term_ord],
-                None => MISSING_TERM_ORD_SENTINEL,
-            };
-            self.doc_term_idx.push(idx);
+            match *term_ord_opt {
+                Some(term_ord) => {
+                    let block_id = self.ensure_block_loaded(term_ord);
+                    self.doc_term_loc.push((block_id, term_ord));
+                }
+                None => self.doc_term_loc.push((MISSING_BLOCK_SENTINEL, 0)),
+            }
         }
     }
 
     /// Precondition: the doc at `doc_pos` in the last block has a value.
     #[inline]
     fn term(&self, doc_pos: usize) -> &str {
-        self.arena.get(self.doc_term_idx[doc_pos])
+        let (block_id, term_ord) = self.doc_term_loc[doc_pos];
+        self.blocks[&block_id].get_str(term_ord)
     }
 
-    /// Ensures every ordinal in `ords` is present in the cache, retaining cached SSTable blocks
-    /// across blocks until the cache budget is exceeded.
+    /// Ensures every SSTable block needed by `ords` is present in the cache.
     fn decode_ords(&mut self, ords: impl Iterator<Item = u64>) {
         self.evict_if_too_large();
-        self.missing_ords.clear();
         for term_ord in ords {
-            if !self.ord_to_idx.contains_key(&term_ord) {
-                self.missing_ords.push(term_ord);
-            }
+            self.ensure_block_loaded(term_ord);
         }
-        self.decode_missing_ords();
     }
 
     #[inline]
     fn get_decoded_term(&self, term_ord: u64) -> &str {
-        self.arena.get(self.ord_to_idx[&term_ord])
+        let (block_id, _) = self
+            .term_dictionary
+            .locate_block(term_ord)
+            .expect("fast-field string dictionary is corrupted");
+        self.blocks[&block_id].get_str(term_ord)
     }
 
     /// Decodes a single term into `self.term_bytes` without inserting it into the cache.
@@ -298,32 +315,15 @@ impl CachedTerms {
         decode_term_into(&self.term_dictionary, term_ord, &mut self.term_bytes)
     }
 
-    /// Returns the term of `term_ord`, decoding its entire SSTable block into the cache on miss.
+    /// Returns the term of `term_ord`, decoding its SSTable block into the cache on miss.
     ///
-    /// May evict the cache: invalidates the last `load` call.
+    /// May evict older blocks from the cache: invalidates the last `load` call.
     ///
     /// Panics if the dictionary is corrupted.
     fn term_for_ord(&mut self, term_ord: u64) -> &str {
         self.evict_if_too_large();
-        let idx: usize = match self.ord_to_idx.get(&term_ord) {
-            Some(&idx) => idx,
-            None => {
-                let all_found = self
-                    .term_dictionary
-                    .for_each_term_in_block(term_ord, |ord, term| {
-                        if !self.ord_to_idx.contains_key(&ord) {
-                            let term_str = std::str::from_utf8(term)
-                                .expect("fast-field string dictionary is corrupted");
-                            let idx = self.arena.push(term_str);
-                            self.ord_to_idx.insert(ord, idx);
-                        }
-                    })
-                    .expect("fast-field string dictionary is corrupted");
-                assert!(all_found, "fast-field string dictionary is corrupted");
-                self.ord_to_idx[&term_ord]
-            }
-        };
-        self.arena.get(idx)
+        let block_id = self.ensure_block_loaded(term_ord);
+        self.blocks[&block_id].get_str(term_ord)
     }
 }
 
@@ -410,10 +410,9 @@ mod tests {
         let TermResolver::Cached(cached_terms) = &term_resolver else {
             panic!("expected cached terms");
         };
-        let cached_after_first = cached_terms.ord_to_idx.len();
-        assert!(cached_after_first >= 3);
-        assert_eq!(cached_terms.arena.num_terms(), cached_after_first);
-        // Ordinal 7 lives in the same SSTable block as ordinal 0, so it is already cached.
+        let blocks_after_first = cached_terms.blocks.len();
+        assert!(blocks_after_first >= 2);
+        // Ordinal 7 lives in the same SSTable block as ordinal 0, so no new block is loaded.
         check_block(
             &mut term_resolver,
             &terms,
@@ -422,8 +421,7 @@ mod tests {
         let TermResolver::Cached(cached_terms) = &term_resolver else {
             panic!("expected cached terms");
         };
-        assert_eq!(cached_terms.ord_to_idx.len(), cached_after_first);
-        assert_eq!(cached_terms.arena.num_terms(), cached_after_first);
+        assert_eq!(cached_terms.blocks.len(), blocks_after_first);
     }
 
     #[test]
@@ -440,28 +438,26 @@ mod tests {
         let TermResolver::Cached(cached_terms) = &term_resolver else {
             panic!("expected cached terms");
         };
-        let block0_size = cached_terms.ord_to_idx.len();
-        assert!(block0_size > 2);
-        // The cache is cleared before this block, then repopulated with only block 0.
+        assert_eq!(cached_terms.blocks.len(), 1);
+        // Evicted before the next load, then only block 0 is loaded again.
         check_block(&mut term_resolver, &terms, &[Some(4), Some(5)]);
         let TermResolver::Cached(cached_terms) = &term_resolver else {
             panic!("expected cached terms");
         };
-        assert_eq!(cached_terms.ord_to_idx.len(), block0_size);
-        // Byte limit: triggers eviction before decoding the next block.
+        assert_eq!(cached_terms.blocks.len(), 1);
+        // Byte limit: FIFO eviction removes old blocks before decoding the next load.
         let cached_terms = CachedTerms::new(build_dictionary(&terms), 10, usize::MAX);
         let mut term_resolver = TermResolver::Cached(cached_terms);
         check_block(&mut term_resolver, &terms, &[Some(10), Some(2999)]);
         let TermResolver::Cached(cached_terms) = &term_resolver else {
             panic!("expected cached terms");
         };
-        let two_blocks_size = cached_terms.ord_to_idx.len();
+        assert!(cached_terms.blocks.len() >= 2);
         check_block(&mut term_resolver, &terms, &[Some(12), Some(10)]);
         let TermResolver::Cached(cached_terms) = &term_resolver else {
             panic!("expected cached terms");
         };
-        assert!(cached_terms.ord_to_idx.len() < two_blocks_size);
-        assert_eq!(cached_terms.ord_to_idx.len(), block0_size);
+        assert_eq!(cached_terms.blocks.len(), 1);
     }
 
     #[test]
@@ -482,26 +478,19 @@ mod tests {
         let terms = sorted_terms(3000);
         let cached_terms = CachedTerms::new(build_dictionary(&terms), usize::MAX, 2);
         let mut term_resolver = TermResolver::Cached(cached_terms);
-        // First lookup decodes the entire SSTable block containing 1500.
+        // First lookup decodes the SSTable block containing 1500.
         assert_eq!(term_resolver.term_for_ord(1500), terms[1500]);
         let TermResolver::Cached(cached_terms) = &term_resolver else {
             panic!("expected cached terms");
         };
-        let block0_size = cached_terms.ord_to_idx.len();
-        assert!(block0_size > 2);
-        // Because block0_size > 2, the next lookup evicts first and decodes the block of 2999.
+        assert_eq!(cached_terms.blocks.len(), 1);
+        // Over limit: evicts block 0 before loading the block of 2999.
         assert_eq!(term_resolver.term_for_ord(2999), terms[2999]);
         let TermResolver::Cached(cached_terms) = &term_resolver else {
             panic!("expected cached terms");
         };
-        assert!(!cached_terms.ord_to_idx.contains_key(&0));
-        assert!(cached_terms.ord_to_idx.contains_key(&2999));
-        // Over the limit again: evicts and decodes block 0.
+        assert_eq!(cached_terms.blocks.len(), 1);
         assert_eq!(term_resolver.term_for_ord(0), terms[0]);
-        let TermResolver::Cached(cached_terms) = &term_resolver else {
-            panic!("expected cached terms");
-        };
-        assert_eq!(cached_terms.ord_to_idx.len(), block0_size);
         // The block path still works after the single ord path.
         check_block(
             &mut term_resolver,
