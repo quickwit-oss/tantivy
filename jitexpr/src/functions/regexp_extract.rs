@@ -22,12 +22,12 @@ use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{AbiParam, InstBuilder};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
-use regex::Regex;
+use regex_automata::Input;
 
 use crate::ast::{Function, InferredTypeSet, Literal, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, EvalContext, LoweredValue, LoweringContext, TypedExpr,
-    TypedExprAst,
+    CompileError, CompileFnBuilder, CompiledRegex, EvalContext, LoweredValue, LoweringContext,
+    TypedExpr, TypedExprAst,
 };
 use crate::functions::{FnCall, FnCallEnum, InvalidFnCall};
 use crate::types::VarType;
@@ -41,7 +41,7 @@ const MAX_SHARED_GROUPS: usize = 64;
 #[derive(Clone, Debug)]
 pub(crate) struct RegexpExtractFnCall {
     regex_id: usize,
-    regex: Arc<Regex>,
+    regex: Arc<CompiledRegex>,
     haystack: Box<TypedExpr>,
     capture_index: u64,
 }
@@ -318,7 +318,7 @@ pub(crate) struct SharedRegexMatches {
 
 struct SharedMatch {
     haystack: TypedExpr,
-    regex: Arc<Regex>,
+    regex: Arc<CompiledRegex>,
     /// One more than the highest capture index extracted in this group.
     num_groups: usize,
     /// The stack slot holding `0..num_groups`, once emitted by the first call.
@@ -327,7 +327,7 @@ struct SharedMatch {
 
 struct RegexCallGroup {
     haystack: TypedExpr,
-    regex: Arc<Regex>,
+    regex: Arc<CompiledRegex>,
     num_groups: usize,
     num_calls: usize,
 }
@@ -479,15 +479,15 @@ impl RawStr {
 ///
 /// # Safety
 ///
-/// - `regex_ptr` must be an [`Arc::as_ptr`] pointer to a live `Arc<Regex>` (strong count >= 1) for
-///   the duration of this call.
-/// - `eval_context` must point to a valid [`EvalContext`] whose `capture_locations` field is
-///   exclusively accessible for the duration of this call.
+/// - `regex_ptr` must be an [`Arc::as_ptr`] pointer to a live `Arc<CompiledRegex>` (strong count >=
+///   1) for the duration of this call.
+/// - `eval_context` must point to a valid [`EvalContext`] whose `regex_states` field is exclusively
+///   accessible for the duration of this call.
 /// - If `haystack_ptr` is non-null, it must point to `haystack_len` valid UTF-8 bytes that remain
 ///   live for the duration of this call (and at least as long as the caller uses the returned
 ///   `RawStr`).
 unsafe extern "C" fn regexp_extract(
-    regex_ptr: *const Regex,
+    regex_ptr: *const CompiledRegex,
     eval_context: *mut EvalContext,
     regex_id: usize,
     haystack_ptr: *const u8,
@@ -497,28 +497,28 @@ unsafe extern "C" fn regexp_extract(
     if haystack_ptr.is_null() {
         return RawStr::none();
     }
-    // SAFETY: Generated code embeds `Arc::as_ptr` for an `Arc<Regex>` stored in
+    // SAFETY: Generated code embeds `Arc::as_ptr` for an `Arc<CompiledRegex>` stored in
     // `CompiledFn::typed_expr`, so it is live with strong count >= 1 during this call.
     let regex = unsafe { &*regex_ptr };
-    // SAFETY: Project directly to `capture_locations` without creating `&mut EvalContext`,
+    // SAFETY: Project directly to `regex_states` without creating `&mut EvalContext`,
     // keeping any `string_arena`-backed `haystack_ptr` valid under Stacked Borrows.
-    let locations = unsafe {
-        (*eval_context)
-            .capture_locations
-            .get_mut(regex_id, regex_ptr)
-    };
+    let state = unsafe { (*eval_context).regex_states.get_mut(regex_id, regex_ptr) };
     // SAFETY: The contract of CompiledFn::call requires a live UTF-8 string
     // pointer and its exact byte length for every present string input.
     let haystack = unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(haystack_ptr, haystack_len))
     };
-    if regex.captures_read(locations, haystack).is_none() {
+    let input = Input::new(haystack);
+    regex
+        .meta()
+        .search_captures_with(&mut state.cache, &input, &mut state.captures);
+    if !state.captures.is_match() {
         return RawStr::none();
     }
-    let Some((start, end)) = locations.get(capture_index) else {
+    let Some(span) = state.captures.get_group(capture_index) else {
         return RawStr::none();
     };
-    RawStr::some(&haystack[start..end])
+    RawStr::some(&haystack[span.start..span.end])
 }
 
 /// Runtime implementation called by generated code for the match shared by several
@@ -529,10 +529,10 @@ unsafe extern "C" fn regexp_extract(
 ///
 /// # Safety
 ///
-/// - `regex_ptr` must be an [`Arc::as_ptr`] pointer to a live `Arc<Regex>` (strong count >= 1) for
-///   the duration of this call.
-/// - `eval_context` must point to a valid [`EvalContext`] whose `capture_locations` field is
-///   exclusively accessible for the duration of this call.
+/// - `regex_ptr` must be an [`Arc::as_ptr`] pointer to a live `Arc<CompiledRegex>` (strong count >=
+///   1) for the duration of this call.
+/// - `eval_context` must point to a valid [`EvalContext`] whose `regex_states` field is exclusively
+///   accessible for the duration of this call.
 /// - If `haystack_ptr` is non-null, it must point to `haystack_len` valid UTF-8 bytes that remain
 ///   live for the duration of this call (and at least as long as the caller reads the written
 ///   `RawStr` results).
@@ -540,7 +540,7 @@ unsafe extern "C" fn regexp_extract(
 ///   (the memory need not be initialized on entry; all `num_groups` slots are initialized on
 ///   return).
 unsafe extern "C" fn regexp_extract_groups(
-    regex_ptr: *const Regex,
+    regex_ptr: *const CompiledRegex,
     eval_context: *mut EvalContext,
     regex_id: usize,
     haystack_ptr: *const u8,
@@ -555,31 +555,32 @@ unsafe extern "C" fn regexp_extract_groups(
         groups.fill(MaybeUninit::new(RawStr::none()));
         return;
     }
-    // SAFETY: Generated code embeds `Arc::as_ptr` for an `Arc<Regex>` stored in
+    // SAFETY: Generated code embeds `Arc::as_ptr` for an `Arc<CompiledRegex>` stored in
     // `CompiledFn::typed_expr`, so it is live with strong count >= 1 during this call.
     let regex = unsafe { &*regex_ptr };
-    // SAFETY: Project directly to `capture_locations` without creating `&mut EvalContext`,
+    // SAFETY: Project directly to `regex_states` without creating `&mut EvalContext`,
     // keeping any `string_arena`-backed `haystack_ptr` valid under Stacked Borrows.
-    let locations = unsafe {
-        (*eval_context)
-            .capture_locations
-            .get_mut(regex_id, regex_ptr)
-    };
+    let state = unsafe { (*eval_context).regex_states.get_mut(regex_id, regex_ptr) };
     // SAFETY: The contract of CompiledFn::call requires a live UTF-8 string
     // pointer and its exact byte length for every present string input.
     let haystack = unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(haystack_ptr, haystack_len))
     };
-    if regex.captures_read(locations, haystack).is_none() {
+    let input = Input::new(haystack);
+    regex
+        .meta()
+        .search_captures_with(&mut state.cache, &input, &mut state.captures);
+    if !state.captures.is_match() {
         groups.fill(MaybeUninit::new(RawStr::none()));
         return;
     }
     for (index, group) in groups.iter_mut().enumerate() {
         group.write(
-            locations
-                .get(index)
-                .map_or_else(RawStr::none, |(start, end)| {
-                    RawStr::some(&haystack[start..end])
+            state
+                .captures
+                .get_group(index)
+                .map_or_else(RawStr::none, |span| {
+                    RawStr::some(&haystack[span.start..span.end])
                 }),
         );
     }

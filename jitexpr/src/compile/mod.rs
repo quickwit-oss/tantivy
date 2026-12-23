@@ -19,6 +19,7 @@ use cranelift::codegen::ir::{
 };
 use cranelift::frontend::FunctionBuilder;
 pub use error::CompileError;
+pub(crate) use eval_context::CompiledRegex;
 pub use eval_context::EvalContext;
 pub(crate) use str_to_f64::{
     declare_native_function as declare_str_to_f64, register_jit_symbol as register_str_to_f64,
