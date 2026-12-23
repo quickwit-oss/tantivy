@@ -10,6 +10,7 @@ use crate::fastfield::plain_codec_not_supported;
 use crate::index::SegmentReader;
 use crate::query::explanation::does_not_match;
 use crate::query::range_query::is_type_valid_for_fastfield_range_query;
+use crate::query::weight::REFUTATION_COST_SCAN;
 use crate::query::{BitSetDocSet, ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use crate::schema::{Field, FieldType, IndexRecordOption, StrColumnCodec, Term, Type};
 use crate::termdict::{TermDictionary, TermStreamer, WithoutKeys};
@@ -253,6 +254,10 @@ impl InvertedIndexRangeWeight {
 }
 
 impl Weight for InvertedIndexRangeWeight {
+    fn refutation_cost(&self) -> u64 {
+        REFUTATION_COST_SCAN
+    }
+
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
         let max_doc = reader.max_doc();
         let mut doc_bitset = BitSet::with_max_value(max_doc);
