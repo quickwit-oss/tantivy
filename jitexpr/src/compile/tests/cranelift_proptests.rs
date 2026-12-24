@@ -24,7 +24,7 @@ use common::{
 };
 
 use super::super::compile_fn_builder::CompileFnBuilder;
-use super::super::{STRING_ARENA_CAPACITY, StringArena};
+use super::super::{EvalContext, STRING_ARENA_CAPACITY, StringArena};
 use crate::ast::{Function, UntypedExpr};
 use crate::types::{VarType, VariableValue};
 
@@ -156,7 +156,13 @@ fn assert_clif_ir_invariants(
                 arena_reset_count += 1;
                 arena_reset_block = Some(block);
             }
-            if opcode == Opcode::Call && func.dfg.inst_args(inst).contains(&string_arena_ptr) {
+            // `string_arena_ptr` shares the same base address as `eval_context_ptr`; string-arena
+            // helpers pass it as their last argument, whereas `regexp_extract*` pass
+            // `eval_context_ptr` at index 1 to access `capture_locations` without touching the
+            // arena.
+            if opcode == Opcode::Call
+                && func.dfg.inst_args(inst).last() == Some(&string_arena_ptr)
+            {
                 arena_use_blocks.push(block);
             }
 
@@ -289,10 +295,10 @@ fn prop_cranelift_opt_level_equivalence_and_abi(batch: EvalBatch) {
     assert_eq!(fn_none.result_type(), fn_speed.result_type());
     assert_eq!(fn_none.result_type(), fn_size.result_type());
 
-    let mut shared_arena_none = StringArena::new();
-    let mut shared_arena_speed = StringArena::new();
-    let mut shared_arena_size = StringArena::new();
-    let mut shared_arena_poisoned = StringArena::new();
+    let mut shared_arena_none = EvalContext::new();
+    let mut shared_arena_speed = EvalContext::new();
+    let mut shared_arena_size = EvalContext::new();
+    let mut shared_arena_poisoned = EvalContext::new();
 
     for (row_idx, row) in batch.rows.iter().enumerate() {
         let (v_none, raw_none) =
@@ -305,7 +311,7 @@ fn prop_cranelift_opt_level_equivalence_and_abi(batch: EvalBatch) {
             eval_compiled_checked(&fn_speed, row, &mut shared_arena_poisoned, true);
 
         // Fresh-arena isolation check: shared arena across rows must never drift.
-        let mut fresh_arena = StringArena::new();
+        let mut fresh_arena = EvalContext::new();
         let (v_fresh, _) = eval_compiled_checked(&fn_speed, row, &mut fresh_arena, false);
 
         assert!(
@@ -338,9 +344,9 @@ fn prop_cranelift_opt_level_equivalence_and_abi(batch: EvalBatch) {
         );
 
         assert!(
-            shared_arena_speed.used_bytes() <= STRING_ARENA_CAPACITY,
+            shared_arena_speed.string_arena.used_bytes() <= STRING_ARENA_CAPACITY,
             "arena used_bytes {} exceeds capacity {} for `{expr_str}`",
-            shared_arena_speed.used_bytes(),
+            shared_arena_speed.string_arena.used_bytes(),
             STRING_ARENA_CAPACITY
         );
     }
@@ -457,7 +463,7 @@ fn test_string_arena_exhaustion_and_recovery_across_rows() {
     let compiled = super::super::compile(&expr, &var_types).unwrap();
 
     let huge = "a".repeat(STRING_ARENA_CAPACITY / 2 + 100);
-    let mut arena = StringArena::new();
+    let mut arena = EvalContext::new();
 
     // Row 1: normal small strings succeed.
     let row_ok = vec![

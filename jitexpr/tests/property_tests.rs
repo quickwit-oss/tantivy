@@ -37,7 +37,7 @@ use jitexpr::ast::{
     Function, Literal, UntypedExpr, VariablePresenceCondition, deserialize, infer_types,
     required_presence_for_true, serialize,
 };
-use jitexpr::compile::{ExprCompilationCache, StringArena, compile};
+use jitexpr::compile::{EvalContext, ExprCompilationCache, compile};
 use jitexpr::types::{SafeF64, VarType};
 use reference::Reference;
 
@@ -516,8 +516,8 @@ fn test_exhaustive_function_and_coercion_matrix() {
 
         let compiled = compile(expr, &var_types)
             .unwrap_or_else(|e| panic!("matrix expr failed compile: `{expr}`: {e}"));
-        let mut arena_clean = StringArena::new();
-        let mut arena_poison = StringArena::new();
+        let mut arena_clean = EvalContext::new();
+        let mut arena_poison = EvalContext::new();
         for row in &rows {
             let (v1, _) = eval_compiled_checked(&compiled, row, &mut arena_clean, false);
             let (v2, _) = eval_compiled_checked(&compiled, row, &mut arena_poison, true);
@@ -531,7 +531,7 @@ fn test_exhaustive_function_and_coercion_matrix() {
             VarType::I64 | VarType::U64 | VarType::F64 | VarType::Str
         ) {
             let coerced = compiled.coerce_result_to_f64().unwrap();
-            let mut arena = StringArena::new();
+            let mut arena = EvalContext::new();
             for row in &rows {
                 let _ = eval_compiled_checked(&coerced, row, &mut arena, true);
             }
@@ -684,9 +684,9 @@ fn prop_compile_and_eval_sound_matching_types(batch: EvalBatch) {
         .collect();
     let compiled = compile(&batch.expr, &var_types).expect("valid expr must compile");
     classify(compiled.result_type() == VarType::None, "result_none");
-    let mut arena = StringArena::new();
-    let mut poisoned_arena = StringArena::new();
-    let mut coerced_arena = StringArena::new();
+    let mut arena = EvalContext::new();
+    let mut poisoned_arena = EvalContext::new();
+    let mut coerced_arena = EvalContext::new();
 
     let coerced_res = compiled.coerce_result_to_f64();
     match compiled.result_type() {
@@ -764,8 +764,8 @@ fn prop_compile_and_eval_sound_mismatched_types(batch: EvalBatch) {
             batch.expr, batch.var_types
         )
     });
-    let mut arena = StringArena::new();
-    let mut poisoned_arena = StringArena::new();
+    let mut arena = EvalContext::new();
+    let mut poisoned_arena = EvalContext::new();
     for row in &batch.rows {
         let (v1, _) = eval_compiled_checked(&compiled, row, &mut arena, false);
         let (v2, _) = eval_compiled_checked(&compiled, row, &mut poisoned_arena, true);
@@ -786,7 +786,7 @@ fn prop_required_presence_for_true_sound(batch: EvalBatch) {
         .collect();
     let compiled = compile(&batch.expr, &var_types).expect("bool expr must compile");
     let cond = required_presence_for_true(&batch.expr);
-    let mut arena = StringArena::new();
+    let mut arena = EvalContext::new();
     for row in &batch.rows {
         let (result, _) = eval_compiled_checked(&compiled, row, &mut arena, false);
         if result == OwnedValue::Bool(true) {
@@ -865,7 +865,7 @@ fn prop_compile_matches_reference_evaluator(batch: EvalBatch) {
         .map(|(name, ty)| (name.as_str(), *ty))
         .collect();
     let compiled = compile(&batch.expr, &var_types).expect("valid expr must compile");
-    let mut arena = StringArena::new();
+    let mut arena = EvalContext::new();
     for row in &batch.rows {
         let (actual, _) = eval_compiled_checked(&compiled, row, &mut arena, true);
         let values: HashMap<&str, OwnedValue> =
@@ -1015,7 +1015,7 @@ fn prop_mixed_numeric_comparisons_exact(batch: EvalBatch) {
         .map(|(name, ty)| (name.as_str(), *ty))
         .collect();
     let compiled = compile(&batch.expr, &var_types).unwrap();
-    let mut arena = StringArena::new();
+    let mut arena = EvalContext::new();
 
     for row in &batch.rows {
         let (actual, _) = eval_compiled_checked(&compiled, row, &mut arena, true);
@@ -1162,7 +1162,7 @@ fn has_repeated_variable(expr: &UntypedExpr) -> bool {
 fn eval_expr(expr: &UntypedExpr, batch: &EvalBatch) -> Option<Vec<OwnedValue>> {
     infer_types(expr).ok()?;
     let compiled = compile(expr, &var_type_map(batch)).expect("valid expr must compile");
-    let mut arena = StringArena::new();
+    let mut arena = EvalContext::new();
     Some(
         batch
             .rows
@@ -1364,8 +1364,8 @@ fn prop_compilation_cache_matches_compile(batch: EvalBatch) {
         &cache.compile(&reparsed, &var_types).unwrap()
     ));
     assert_eq!(cached.result_type(), direct.result_type());
-    let mut cached_arena = StringArena::new();
-    let mut direct_arena = StringArena::new();
+    let mut cached_arena = EvalContext::new();
+    let mut direct_arena = EvalContext::new();
     for row in &batch.rows {
         let (cached_value, _) = eval_compiled_checked(&cached, row, &mut cached_arena, true);
         let (direct_value, _) = eval_compiled_checked(&direct, row, &mut direct_arena, false);

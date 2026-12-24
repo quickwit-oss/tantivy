@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 use ephyra::{BoxGen, Config, GenExt, Source};
 
 use super::jitexpr::ast::{Function, Literal, UntypedExpr, infer_types};
-use super::jitexpr::compile::{CompiledFn, StringArena};
+use super::jitexpr::compile::{CompiledFn, EvalContext};
 use super::jitexpr::types::{VarType, VariablePrimitive, VariablePrimitiveOpt, VariableValue};
 
 /// Target kind used to generate well-typed expressions by construction.
@@ -1552,7 +1552,7 @@ pub fn shrink_eval_batch(batch: &EvalBatch) -> Vec<EvalBatch> {
 pub fn eval_compiled_checked(
     compiled: &CompiledFn,
     row: &[(String, OwnedValue)],
-    arena: &mut StringArena,
+    arena: &mut EvalContext,
     poison_absent: bool,
 ) -> (OwnedValue, [u64; 2]) {
     let value_map: HashMap<&str, &OwnedValue> = row
