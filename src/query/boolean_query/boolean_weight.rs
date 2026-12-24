@@ -5,7 +5,7 @@ use crate::docset::{SeekDangerResult, COLLECT_BLOCK_BUFFER_LEN};
 use crate::index::SegmentReader;
 use crate::postings::FreqReadingOption;
 use crate::query::disjunction::Disjunction;
-use crate::query::explanation::does_not_match;
+use crate::query::explanation::{does_not_match, is_does_not_match};
 use crate::query::score_combiner::{DoNothingCombiner, ScoreCombiner};
 use crate::query::term_query::TermScorer;
 use crate::query::weight::{for_each_docset_buffered, for_each_pruning_scorer, for_each_scorer};
@@ -588,8 +588,12 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
         let mut explanation = Explanation::new("BooleanClause. sum of ...", scorer.score());
         for (occur, subweight) in self.per_occur_weights.iter() {
             if is_include_occur(occur) {
-                if let Ok(child_explanation) = subweight.explain(reader, doc) {
-                    explanation.add_detail(child_explanation);
+                match subweight.explain(reader, doc) {
+                    Ok(child_explanation) => explanation.add_detail(child_explanation),
+                    // A clause that does not match this document is simply omitted from the
+                    // explanation. Any other error is a real failure and must reach the caller.
+                    Err(err) if is_does_not_match(&err) => {}
+                    Err(err) => return Err(err),
                 }
             }
         }
