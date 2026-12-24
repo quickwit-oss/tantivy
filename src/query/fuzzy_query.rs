@@ -6,32 +6,65 @@ use crate::query::{AutomatonWeight, EnableScoring, Query, Weight};
 use crate::schema::{Term, Type};
 use crate::TantivyError::InvalidArgument;
 
+/// Sentinel state entered by a prefix automaton as soon as any prefix matches within the edit
+/// distance, so every subsequent suffix matches as well.
+const PREFIX_MATCHED_STATE: u32 = u32::MAX;
+
 /// The Levenshtein automaton a [`FuzzyTermQuery`] matches terms with.
 ///
 /// Obtained from [`FuzzyTermQuery::automaton`], e.g. to stream the term dictionary
 /// and collect the terms the query expands to.
-pub struct DfaWrapper(pub(crate) DFA);
+pub struct DfaWrapper {
+    dfa: DFA,
+    prefix: bool,
+}
+
+impl DfaWrapper {
+    pub(crate) fn new(dfa: DFA, prefix: bool) -> Self {
+        debug_assert!(dfa.num_states() < PREFIX_MATCHED_STATE as usize);
+        DfaWrapper { dfa, prefix }
+    }
+
+    #[inline]
+    fn is_exact(&self, state: u32) -> bool {
+        matches!(self.dfa.distance(state), Distance::Exact(_))
+    }
+}
 
 impl Automaton for DfaWrapper {
     type State = u32;
 
     fn start(&self) -> Self::State {
-        self.0.initial_state()
-    }
-
-    fn is_match(&self, state: &Self::State) -> bool {
-        match self.0.distance(*state) {
-            Distance::Exact(_) => true,
-            Distance::AtLeast(_) => false,
+        let initial = self.dfa.initial_state();
+        if self.prefix && self.is_exact(initial) {
+            PREFIX_MATCHED_STATE
+        } else {
+            initial
         }
     }
 
-    fn can_match(&self, state: &u32) -> bool {
+    fn is_match(&self, state: &Self::State) -> bool {
+        *state == PREFIX_MATCHED_STATE || self.is_exact(*state)
+    }
+
+    fn can_match(&self, state: &Self::State) -> bool {
         *state != levenshtein_automata::SINK_STATE
     }
 
+    fn will_always_match(&self, state: &Self::State) -> bool {
+        *state == PREFIX_MATCHED_STATE
+    }
+
     fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
-        self.0.transition(*state, byte)
+        if *state == PREFIX_MATCHED_STATE {
+            return PREFIX_MATCHED_STATE;
+        }
+        let next = self.dfa.transition(*state, byte);
+        if self.prefix && self.is_exact(next) {
+            PREFIX_MATCHED_STATE
+        } else {
+            next
+        }
     }
 }
 
@@ -171,12 +204,11 @@ impl FuzzyTermQuery {
                 InvalidArgument("The fuzzy term query requires a string term.".to_string())
             })?
         };
-        let automaton = if self.prefix {
-            automaton_builder.build_prefix_dfa(term_text)
-        } else {
-            automaton_builder.build_dfa(term_text)
-        };
-        Ok(DfaWrapper(automaton))
+        // Always build the full-term DFA and track prefix matches in `DfaWrapper`:
+        // `levenshtein_automata::build_prefix_dfa` can lose a match at distance 2 when a shorter
+        // distance remains reachable from a non-sink state.
+        let automaton = automaton_builder.build_dfa(term_text);
+        Ok(DfaWrapper::new(automaton, self.prefix))
     }
 
     fn specialized_weight(&self) -> crate::Result<AutomatonWeight<DfaWrapper>> {
@@ -201,11 +233,13 @@ impl Query for FuzzyTermQuery {
 
 #[cfg(test)]
 mod test {
+    use tantivy_fst::Automaton;
+
     use super::FuzzyTermQuery;
     use crate::collector::{Count, TopDocs};
     use crate::indexer::NoMergePolicy;
     use crate::query::QueryParser;
-    use crate::schema::{Schema, STORED, TEXT};
+    use crate::schema::{Schema, STORED, STRING, TEXT};
     use crate::{assert_nearly_equals, Index, IndexWriter, TantivyDocument, Term};
 
     #[test]
@@ -389,6 +423,156 @@ mod test {
             let fuzzy_query_transposition = FuzzyTermQuery::new(term_jaapn, 1, false);
             let count = searcher.search(&fuzzy_query_transposition, &Count)?;
             assert_eq!(count, 0);
+        }
+        Ok(())
+    }
+
+    /// Minimum optimal string alignment (when `transposition_cost_one` is true) or Levenshtein
+    /// distance from `query` to any prefix of `term`.
+    fn prefix_edit_distance(query: &str, term: &str, transposition_cost_one: bool) -> usize {
+        let a: Vec<char> = query.chars().collect();
+        let b: Vec<char> = term.chars().collect();
+        let (m, n) = (a.len(), b.len());
+        let mut dp = vec![vec![0usize; n + 1]; m + 1];
+        for (i, row) in dp.iter_mut().enumerate() {
+            row[0] = i;
+        }
+        for (j, cell) in dp[0].iter_mut().enumerate() {
+            *cell = j;
+        }
+        for i in 1..=m {
+            for j in 1..=n {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                let mut best = (dp[i - 1][j] + 1)
+                    .min(dp[i][j - 1] + 1)
+                    .min(dp[i - 1][j - 1] + cost);
+                if transposition_cost_one
+                    && i > 1
+                    && j > 1
+                    && a[i - 1] == b[j - 2]
+                    && a[i - 2] == b[j - 1]
+                {
+                    best = best.min(dp[i - 2][j - 2] + 1);
+                }
+                dp[i][j] = best;
+            }
+        }
+        dp[m].iter().copied().min().unwrap()
+    }
+
+    #[test]
+    pub fn test_fuzzy_prefix_distance_two_repro() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let name = schema_builder.add_text_field("name", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        writer.add_document(doc!(name => "bda"))?;
+        writer.add_document(doc!(name => "bdaa"))?;
+        writer.add_document(doc!(name => "ödd"))?;
+        writer.add_document(doc!(name => "ädd"))?;
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+
+        // "bd" (prefix of "bda" and "bdaa") is 2 deletions from "bacd".
+        let query = FuzzyTermQuery::new_prefix(Term::from_field_text(name, "bacd"), 2, true);
+        assert_eq!(searcher.search(&query, &Count)?, 2);
+
+        // "ö" (prefix of "ödd") is 2 deletions from "caö"; "ädd" shares the UTF-8 leading byte
+        // 0xC3 with "ödd" but has prefix distance 3 and must not match.
+        let query = FuzzyTermQuery::new_prefix(Term::from_field_text(name, "caö"), 2, false);
+        assert_eq!(searcher.search(&query, &Count)?, 1);
+
+        // Once a prefix matches, the automaton stays matched and reports `will_always_match`.
+        let automaton =
+            FuzzyTermQuery::new_prefix(Term::from_field_text(name, "bacd"), 2, true).automaton()?;
+        let mut state = automaton.start();
+        assert!(!automaton.will_always_match(&state));
+        for &b in b"bd" {
+            state = automaton.accept(&state, b);
+        }
+        assert!(automaton.is_match(&state));
+        assert!(automaton.will_always_match(&state));
+        state = automaton.accept(&state, b'a');
+        assert!(automaton.is_match(&state));
+        assert!(automaton.will_always_match(&state));
+
+        // Non-prefix automaton never reports `will_always_match`.
+        let exact_automaton =
+            FuzzyTermQuery::new(Term::from_field_text(name, "bacd"), 2, true).automaton()?;
+        let mut state = exact_automaton.start();
+        for &b in b"bd" {
+            state = exact_automaton.accept(&state, b);
+        }
+        assert!(exact_automaton.is_match(&state));
+        assert!(!exact_automaton.will_always_match(&state));
+        Ok(())
+    }
+
+    #[test]
+    pub fn test_fuzzy_prefix_matches_oracle() -> crate::Result<()> {
+        const ALPHABET: [char; 4] = ['a', 'b', 'c', 'ö'];
+        let mut terms = Vec::new();
+        fn gen_terms(alphabet: &[char], max_len: usize, cur: &mut String, out: &mut Vec<String>) {
+            if !cur.is_empty() {
+                out.push(cur.clone());
+            }
+            if cur.chars().count() == max_len {
+                return;
+            }
+            for &ch in alphabet {
+                cur.push(ch);
+                gen_terms(alphabet, max_len, cur, out);
+                cur.pop();
+            }
+        }
+        gen_terms(&ALPHABET, 4, &mut String::new(), &mut terms);
+        terms.sort();
+
+        let mut schema_builder = Schema::builder();
+        let field = schema_builder.add_text_field("word", STRING);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        for term in &terms {
+            writer.add_document(doc!(field => term.as_str()))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let inverted_index = searcher.segment_reader(0).inverted_index(field)?;
+
+        let queries = ["", "a", "ab", "abc", "abca", "bcöa", "caö", "öba"];
+        for query_str in queries {
+            for distance in 0..=2u8 {
+                for transposition_cost_one in [false, true] {
+                    let query = FuzzyTermQuery::new_prefix(
+                        Term::from_field_text(field, query_str),
+                        distance,
+                        transposition_cost_one,
+                    );
+                    let mut actual = Vec::new();
+                    let mut stream = inverted_index
+                        .terms()
+                        .search(query.automaton()?)
+                        .into_stream()?;
+                    while stream.advance() {
+                        actual.push(String::from_utf8(stream.key().to_vec()).unwrap());
+                    }
+
+                    let expected: Vec<String> = terms
+                        .iter()
+                        .filter(|t| {
+                            prefix_edit_distance(query_str, t, transposition_cost_one)
+                                <= distance as usize
+                        })
+                        .cloned()
+                        .collect();
+
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for query={query_str:?} distance={distance} \
+                         transposition={transposition_cost_one}"
+                    );
+                }
+            }
         }
         Ok(())
     }
