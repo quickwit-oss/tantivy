@@ -104,6 +104,11 @@ pub trait Weight: Send + Sync + 'static {
     }
 
     /// Returns an [`Explanation`] for the given document.
+    ///
+    /// When the document does not match the query, implementations return the
+    /// conventional `InvalidArgument("Document #(doc) does not match")` error.
+    /// Composite weights, such as `BooleanWeight`, use that error to skip non-matching
+    /// clauses and propagate any other error to the caller.
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> crate::Result<Explanation>;
 
     /// Returns the number documents within the given [`SegmentReader`].
