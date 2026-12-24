@@ -11,8 +11,9 @@ use crate::columnar::{ColumnType, ColumnTypeCategory};
 use crate::dynamic_column::{DynamicColumn, DynamicColumnHandle};
 use crate::value::{Coerce, NumericalValue};
 use crate::{
-    BytesColumn, Cardinality, Column, ColumnarReader, ColumnarWriter, DictionaryEncodedBytesColumn,
-    RowAddr, RowId, ShuffleMergeOrder, StackMergeOrder, StrColumn,
+    BytesColumn, Cardinality, Column, ColumnIndex, ColumnarReader, ColumnarWriter,
+    DictionaryEncodedBytesColumn, DocId, RowAddr, RowId, ShuffleMergeOrder, StackMergeOrder,
+    StrColumn,
 };
 
 #[test]
@@ -384,6 +385,8 @@ enum ColumnValue {
     IpAddr(Ipv6Addr),
     Bool(bool),
     DateTime(DateTime),
+    // An empty array, in a column of the given type.
+    EmptyArray(ColumnType),
 }
 
 impl<T: Into<NumericalValue>> From<T> for ColumnValue {
@@ -401,6 +404,7 @@ impl ColumnValue {
             ColumnValue::IpAddr(_) => ColumnTypeCategory::IpAddr,
             ColumnValue::Bool(_) => ColumnTypeCategory::Bool,
             ColumnValue::DateTime(_) => ColumnTypeCategory::DateTime,
+            ColumnValue::EmptyArray(column_type) => (*column_type).into(),
         }
     }
 }
@@ -415,6 +419,18 @@ fn string_strategy() -> impl Strategy<Value = &'static str> {
 
 fn bytes_strategy() -> impl Strategy<Value = &'static [u8]> {
     prop_oneof![Just(&[0u8][..]), Just(&[1u8][..])]
+}
+
+fn empty_array_strategy() -> impl Strategy<Value = ColumnValue> {
+    prop_oneof![
+        4 => Just(ColumnType::I64),
+        2 => Just(ColumnType::Str),
+        1 => Just(ColumnType::Bytes),
+        1 => Just(ColumnType::Bool),
+        1 => Just(ColumnType::IpAddr),
+        1 => Just(ColumnType::DateTime),
+    ]
+    .prop_map(ColumnValue::EmptyArray)
 }
 
 // A random column value
@@ -435,7 +451,8 @@ fn column_value_strategy() -> impl Strategy<Value = ColumnValue> {
         ))),
         1 => any::<bool>().prop_map(ColumnValue::Bool),
         1 => (679_723_993i64..1_679_723_995i64)
-            .prop_map(|val| { ColumnValue::DateTime(DateTime::from_timestamp_secs(val)) })
+            .prop_map(|val| { ColumnValue::DateTime(DateTime::from_timestamp_secs(val)) }),
+        10 => empty_array_strategy(),
     ]
 }
 
@@ -504,6 +521,13 @@ fn build_columnar_with_mapping(
                 ColumnValue::DateTime(date_time) => {
                     columnar_writer.record_datetime(doc_id as u32, column_name, date_time);
                 }
+                ColumnValue::EmptyArray(_) => {}
+            }
+        }
+        // The arrays are recorded after the values, like the fast field writer does.
+        for (column_name, col_val) in vals {
+            if let ColumnValue::EmptyArray(column_type) = *col_val {
+                columnar_writer.record_array(doc_id as u32, column_name, column_type);
             }
         }
     }
@@ -551,6 +575,10 @@ fn assert_column_eq<T: Copy + PartialOrd + Debug + Send + Sync + 'static>(
         assert_eq!(
             left.index.value_row_ids(doc),
             right.index.value_row_ids(doc)
+        );
+        assert_eq!(
+            left.index.value_row_ids_opt(doc),
+            right.index.value_row_ids_opt(doc)
         );
     }
     assert_eq!(left.values.num_vals(), right.values.num_vals());
@@ -686,20 +714,23 @@ fn assert_column_values<
     col: &Column<T>,
     expected: &HashMap<u32, Vec<&ColumnValue>>,
 ) {
-    let mut num_non_empty_rows = 0;
+    let mut num_non_null_rows = 0;
     for doc in 0..col.num_docs() {
-        let doc_vals: Vec<T> = col.values_for_doc(doc).collect();
-        if doc_vals.is_empty() {
+        let Some(doc_vals) = col.values_for_doc_opt(doc) else {
+            assert!(!expected.contains_key(&doc));
+            assert_eq!(col.values_for_doc(doc).count(), 0);
             continue;
-        }
-        num_non_empty_rows += 1;
+        };
+        let doc_vals: Vec<T> = doc_vals.collect();
+        assert!(col.values_for_doc(doc).eq(doc_vals.iter().copied()));
+        num_non_null_rows += 1;
         let expected_vals = expected.get(&doc).unwrap();
         assert_eq!(doc_vals.len(), expected_vals.len());
         for (val, &expected) in doc_vals.iter().zip(expected_vals.iter()) {
             val.assert_equal_to_column_value(expected)
         }
     }
-    assert_eq!(num_non_empty_rows, expected.len());
+    assert_eq!(num_non_null_rows, expected.len());
 }
 
 fn assert_bytes_column_values(
@@ -707,13 +738,14 @@ fn assert_bytes_column_values(
     expected: &HashMap<u32, Vec<&ColumnValue>>,
     is_str: bool,
 ) {
-    let mut num_non_empty_rows = 0;
+    let mut num_non_null_rows = 0;
     let mut buffer = Vec::new();
     for doc in 0..col.term_ord_column.num_docs() {
-        let doc_vals: Vec<u64> = col.term_ords(doc).collect();
-        if doc_vals.is_empty() {
+        let Some(doc_vals) = col.term_ord_column.values_for_doc_opt(doc) else {
+            assert!(!expected.contains_key(&doc));
             continue;
-        }
+        };
+        let doc_vals: Vec<u64> = doc_vals.collect();
         let expected_vals = expected.get(&doc).unwrap();
         assert_eq!(doc_vals.len(), expected_vals.len());
         for (&expected_col_val, &ord) in expected_vals.iter().zip(&doc_vals) {
@@ -732,9 +764,9 @@ fn assert_bytes_column_values(
                 }
             }
         }
-        num_non_empty_rows += 1;
+        num_non_null_rows += 1;
     }
-    assert_eq!(num_non_empty_rows, expected.len());
+    assert_eq!(num_non_null_rows, expected.len());
 }
 
 // This proptest attempts to create a tiny columnar based of up to 3 rows, and checks that the
@@ -748,12 +780,14 @@ proptest! {
         let mut expected_columns: HashMap<(&str, ColumnTypeCategory), HashMap<u32, Vec<&ColumnValue>> > = Default::default();
         for (doc_id, doc_vals) in docs.iter().enumerate() {
             for (col_name, col_val) in doc_vals {
-                expected_columns
+                let expected_vals = expected_columns
                     .entry((col_name, col_val.column_type_category()))
                     .or_default()
                     .entry(doc_id as u32)
-                    .or_default()
-                    .push(col_val);
+                    .or_default();
+                if !matches!(col_val, ColumnValue::EmptyArray(_)) {
+                    expected_vals.push(col_val);
+                }
             }
         }
         let column_list = columnar.list_columns().unwrap();
@@ -797,12 +831,14 @@ proptest! {
         let mut expected_columns: HashMap<(&str, ColumnTypeCategory), HashMap<u32, Vec<&ColumnValue>> > = Default::default();
         for (doc_id, doc_vals) in docs.iter().enumerate() {
             for (col_name, col_val) in doc_vals {
-                expected_columns
+                let expected_vals = expected_columns
                     .entry((col_name, col_val.column_type_category()))
                     .or_default()
                     .entry(mapping[doc_id])
-                    .or_default()
-                    .push(col_val);
+                    .or_default();
+                if !matches!(col_val, ColumnValue::EmptyArray(_)) {
+                    expected_vals.push(col_val);
+                }
             }
         }
         let column_list = columnar.list_columns().unwrap();
@@ -1094,4 +1130,118 @@ fn test_delete_decrease_cardinality() {
     assert_eq!(cols.len(), 1);
     assert_eq!(cols[0].column_type(), ColumnType::I64);
     assert_eq!(cols[0].open().unwrap().get_cardinality(), Cardinality::Full);
+}
+
+#[test]
+fn test_empty_array_is_not_null() {
+    let mut columnar_writer = ColumnarWriter::default();
+    // doc 0 is null, doc 1 is [], doc 2 is [7, 8], doc 3 is [], doc 4 is null, doc 5 is [9].
+    columnar_writer.record_array(1u32, "vals", ColumnType::I64);
+    columnar_writer.record_numerical(2u32, "vals", 7i64);
+    columnar_writer.record_numerical(2u32, "vals", 8i64);
+    // This is a no-op, as doc 2 already has values.
+    columnar_writer.record_array(2u32, "vals", ColumnType::I64);
+    columnar_writer.record_array(3u32, "vals", ColumnType::I64);
+    columnar_writer.record_numerical(5u32, "vals", 9i64);
+    let mut buffer = Vec::new();
+    columnar_writer.serialize(6u32, None, &mut buffer).unwrap();
+    let columnar = ColumnarReader::open(buffer).unwrap();
+    let DynamicColumn::I64(column) = columnar.read_columns("vals").unwrap()[0].open().unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(column.get_cardinality(), Cardinality::Multivalued);
+    let vals_opt: Vec<Option<Vec<i64>>> = (0..6)
+        .map(|doc| column.values_for_doc_opt(doc).map(Iterator::collect))
+        .collect();
+    assert_eq!(
+        vals_opt,
+        vec![
+            None,
+            Some(vec![]),
+            Some(vec![7, 8]),
+            Some(vec![]),
+            None,
+            Some(vec![9])
+        ]
+    );
+    // The other accessors do not make the difference.
+    let vals: Vec<Vec<i64>> = (0..6)
+        .map(|doc| column.values_for_doc(doc).collect())
+        .collect();
+    assert_eq!(
+        vals,
+        vec![vec![], vec![], vec![7, 8], vec![], vec![], vec![9]]
+    );
+    let docs_with_value: Vec<bool> = (0..6).map(|doc| column.index.has_value(doc)).collect();
+    assert_eq!(
+        docs_with_value,
+        vec![false, false, true, false, false, true]
+    );
+    let ColumnIndex::Multivalued(multivalued_index) = &column.index else {
+        panic!();
+    };
+    assert_eq!(
+        multivalued_index.iter_non_null_docs().collect::<Vec<_>>(),
+        vec![2, 5]
+    );
+    let next_docs: Vec<Option<DocId>> = (0..7)
+        .map(|doc| multivalued_index.next_non_null_doc(doc))
+        .collect();
+    assert_eq!(
+        next_docs,
+        vec![Some(2), Some(2), Some(2), Some(5), Some(5), Some(5), None]
+    );
+}
+
+#[test]
+fn test_value_range_after_empty_arrays() {
+    // The rank of doc 10 among the non-null docs is larger than the row id of its value.
+    let mut columnar_writer = ColumnarWriter::default();
+    for doc in 0u32..10u32 {
+        columnar_writer.record_array(doc, "vals", ColumnType::U64);
+    }
+    columnar_writer.record_numerical(10u32, "vals", 5u64);
+    columnar_writer.record_array(11u32, "vals", ColumnType::U64);
+    columnar_writer.record_numerical(12u32, "vals", 6u64);
+    let mut buffer = Vec::new();
+    columnar_writer.serialize(13u32, None, &mut buffer).unwrap();
+    let columnar = ColumnarReader::open(buffer).unwrap();
+    let DynamicColumn::I64(column) = columnar.read_columns("vals").unwrap()[0].open().unwrap()
+    else {
+        panic!();
+    };
+    for doc_start in 0u32..=10u32 {
+        let mut docs = Vec::new();
+        column.get_docids_for_value_range(0..=10, doc_start..13, &mut docs);
+        assert_eq!(&docs, &[10, 12]);
+    }
+}
+
+#[test]
+fn test_merge_column_with_only_empty_arrays_does_not_change_the_numerical_type() {
+    // Without values, the stats of the second column are meaningless and should be ignored.
+    for empty_array_column_type in [ColumnType::I64, ColumnType::U64, ColumnType::F64] {
+        let columnar_with_values =
+            build_columnar(&[vec![("c", ColumnValue::Numerical(u64::MAX.into()))]]);
+        let mut columnar_writer = ColumnarWriter::default();
+        columnar_writer.record_column_type("c", empty_array_column_type, false);
+        columnar_writer.record_array(0u32, "c", empty_array_column_type);
+        let mut buffer = Vec::new();
+        columnar_writer.serialize(1u32, None, &mut buffer).unwrap();
+        let columnar_with_empty_array = ColumnarReader::open(buffer).unwrap();
+        let columnars = [&columnar_with_values, &columnar_with_empty_array];
+        let mut output: Vec<u8> = Vec::new();
+        let merge_order = StackMergeOrder::stack(&columnars[..]).into();
+        crate::merge_columnar(&columnars[..], &[], merge_order, &mut output).unwrap();
+        let merged_columnar = ColumnarReader::open(output).unwrap();
+        let DynamicColumn::U64(column) = merged_columnar.read_columns("c").unwrap()[0]
+            .open()
+            .unwrap()
+        else {
+            panic!("expected a u64 column");
+        };
+        assert!(column.values_for_doc_opt(0).unwrap().eq([u64::MAX]));
+        assert_eq!(column.values_for_doc_opt(1).unwrap().count(), 0);
+    }
 }

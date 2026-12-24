@@ -4,8 +4,11 @@ use crate::iterable::Iterable;
 
 /// The `IndexBuilder` interprets a sequence of
 /// calls of the form:
-/// (record_doc,record_value+)*
+/// (record_row,record_value*)*
 /// and can then serialize the results into an index to associate docids with their value[s].
+///
+/// A row without any value is an empty array. It is only allowed for the multivalued
+/// implementation.
 ///
 /// It has different implementation depending on whether the
 /// cardinality is required, optional, or multivalued.
@@ -62,17 +65,15 @@ impl IndexBuilder for OptionalIndexBuilder {
 
 #[derive(Default)]
 pub struct MultivaluedIndexBuilder {
-    doc_with_values: Vec<RowId>,
+    non_null_docs: Vec<RowId>,
     start_offsets: Vec<u32>,
     total_num_vals_seen: u32,
-    current_row: RowId,
-    current_row_has_value: bool,
 }
 
 impl MultivaluedIndexBuilder {
     pub fn finish(&mut self, num_docs: RowId) -> SerializableMultivalueIndex<'_> {
         self.start_offsets.push(self.total_num_vals_seen);
-        let non_null_row_ids: Box<dyn Iterable<RowId>> = Box::new(&self.doc_with_values[..]);
+        let non_null_row_ids: Box<dyn Iterable<RowId>> = Box::new(&self.non_null_docs[..]);
         SerializableMultivalueIndex {
             doc_ids_with_values: SerializableOptionalIndex {
                 non_null_row_ids,
@@ -83,26 +84,19 @@ impl MultivaluedIndexBuilder {
     }
 
     fn reset(&mut self) {
-        self.doc_with_values.clear();
+        self.non_null_docs.clear();
         self.start_offsets.clear();
         self.total_num_vals_seen = 0;
-        self.current_row = 0;
-        self.current_row_has_value = false;
     }
 }
 
 impl IndexBuilder for MultivaluedIndexBuilder {
     fn record_row(&mut self, row_id: RowId) {
-        self.current_row = row_id;
-        self.current_row_has_value = false;
+        self.non_null_docs.push(row_id);
+        self.start_offsets.push(self.total_num_vals_seen);
     }
 
     fn record_value(&mut self) {
-        if !self.current_row_has_value {
-            self.current_row_has_value = true;
-            self.doc_with_values.push(self.current_row);
-            self.start_offsets.push(self.total_num_vals_seen);
-        }
         self.total_num_vals_seen += 1;
     }
 }
@@ -204,5 +198,23 @@ mod tests {
         assert_eq!(&doc_ids_with_values, &[1u32, 2u32]);
         let start_offsets: Vec<u32> = start_offsets.boxed_iter().collect();
         assert_eq!(&start_offsets[..], &[0, 2, 3]);
+    }
+
+    #[test]
+    fn test_multivalued_value_index_builder_empty_arrays() {
+        let mut multivalued_value_index_builder = MultivaluedIndexBuilder::default();
+        multivalued_value_index_builder.record_row(0u32);
+        multivalued_value_index_builder.record_row(2u32);
+        multivalued_value_index_builder.record_value();
+        multivalued_value_index_builder.record_value();
+        multivalued_value_index_builder.record_row(3u32);
+        let SerializableMultivalueIndex {
+            doc_ids_with_values,
+            start_offsets,
+        } = multivalued_value_index_builder.finish(5u32);
+        let non_null_docs: Vec<u32> = doc_ids_with_values.non_null_row_ids.boxed_iter().collect();
+        assert_eq!(&non_null_docs, &[0u32, 2u32, 3u32]);
+        let start_offsets: Vec<u32> = start_offsets.boxed_iter().collect();
+        assert_eq!(&start_offsets, &[0, 0, 2, 2]);
     }
 }
