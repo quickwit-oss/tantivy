@@ -341,3 +341,56 @@ fn test_optional_index_for_tests() {
     assert!(!optional_index.contains(3));
     assert_eq!(optional_index.num_docs(), 4);
 }
+
+#[test]
+fn test_for_each_rank_if_exists_sparse_dense_duplicates_unsorted() {
+    let mut non_nulls = vec![5u32, 100, 1000];
+    non_nulls.extend((0..10_000).map(|i| ELEMENTS_PER_BLOCK + i * 2));
+    let num_docs = 3 * ELEMENTS_PER_BLOCK;
+    let index = OptionalIndex::for_test(num_docs, &non_nulls);
+    for doc_ids in [
+        &[
+            0,
+            5,
+            5,
+            100,
+            1000,
+            1000,
+            ELEMENTS_PER_BLOCK,
+            ELEMENTS_PER_BLOCK + 1,
+            ELEMENTS_PER_BLOCK + 20,
+            ELEMENTS_PER_BLOCK + 20,
+            2 * ELEMENTS_PER_BLOCK + 7,
+            num_docs + 5,
+        ][..],
+        &[ELEMENTS_PER_BLOCK + 20, 5, 100, 0, ELEMENTS_PER_BLOCK, 5],
+        &[],
+        &[1, 2, 3, ELEMENTS_PER_BLOCK + 1],
+    ] {
+        let mut got = vec![None; doc_ids.len()];
+        index.for_each_rank_if_exists(doc_ids, |pos, row_id| got[pos] = Some(row_id));
+        let expected: Vec<Option<u32>> = doc_ids.iter().map(|&d| index.rank_if_exists(d)).collect();
+        assert_eq!(got, expected, "doc_ids={doc_ids:?}");
+
+        let mut retained = doc_ids.to_vec();
+        index.retain_present(&mut retained);
+        let expected_retained: Vec<u32> = doc_ids
+            .iter()
+            .copied()
+            .filter(|&d| index.rank_if_exists(d).is_some())
+            .collect();
+        assert_eq!(
+            retained, expected_retained,
+            "retain_present doc_ids={doc_ids:?}"
+        );
+    }
+    // Also exercise multi-chunk (>64 docs) within a single sparse block.
+    let mut wide_sparse: Vec<u32> = (0..150).map(|i| i * 10).collect();
+    let expected_wide: Vec<u32> = wide_sparse
+        .iter()
+        .copied()
+        .filter(|&d| index.contains(d))
+        .collect();
+    index.retain_present(&mut wide_sparse);
+    assert_eq!(wide_sparse, expected_wide);
+}

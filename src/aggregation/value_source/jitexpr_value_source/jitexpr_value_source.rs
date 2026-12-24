@@ -2,7 +2,8 @@
 
 use columnar::{Cardinality, ColumnIndex, ColumnType, MonotonicallyMappableToU64, RowId};
 use common::VersatileBuffer;
-use jitexpr::compile::CompiledFnCtx;
+use jitexpr::ast::VariablePresenceCondition;
+use jitexpr::compile::{CompiledFnCtx, TypedVariable};
 use jitexpr::types::{VarType, VariableValue};
 
 use super::dynamic_term_dictionary::DynamicTermDictionary;
@@ -46,6 +47,10 @@ pub(crate) struct JitExprValueSource {
     /// each block.
     args: VersatileBuffer<VariableValue<'static>>,
     evaluation: Evaluation,
+    /// Sparse required input positions in `inputs` (`<= 50%` populated), ordered sparsest-first.
+    filter_inputs: Box<[usize]>,
+    /// Scratch buffer holding the filtered doc IDs of the current block.
+    present_docs: Vec<DocId>,
 }
 
 /// How `compiled_fn` is evaluated on a segment.
@@ -177,14 +182,120 @@ fn select_evaluation(inputs: &[InputColumn], max_num_terms: usize) -> Evaluation
     }
 }
 
+/// Maximum fill ratio (`1 / PRESENCE_FILTER_MAX_FILL_DENOM`, i.e. 50%) for pre-filtering a
+/// required input in `load_block`.
+///
+/// Above 50%, `Column::first_vals` already batches optional lookups in one pass. Pre-filtering
+/// would scan the index twice for little gain.
+const PRESENCE_FILTER_MAX_FILL_DENOM: u64 = 2;
+
+/// Segment-level presence-filter plan produced by [`plan_presence_filter`].
+///
+/// Presence filtering runs in three phases:
+/// 1. Query setup (`JitExprValueSourceProvider::new`): computes `required_presence` once.
+/// 2. Segment open (`open_segment` -> [`plan_presence_filter`]): collapses segments with an empty
+///    required input to `AlwaysNull`, or selects sparse required inputs to pre-filter.
+/// 3. Block load (`JitExprValueSource::load_block` -> [`filter_present_docs`]): narrows each block
+///    before reading input columns or calling the compiled function.
+pub(super) enum SegmentPresenceFilter {
+    /// A required input is empty on this segment, or the condition is `Never`. The segment
+    /// collapses to `AlwaysNull`.
+    AlwaysNull,
+    /// Sparse required input positions (`inputs[pos]`), ordered sparsest-first. Empty when no
+    /// input needs pre-filtering.
+    Filter(Box<[usize]>),
+}
+
+/// Returns whether `variable_name` is required by the top-level conjunction of `condition`
+/// (ignoring disjunctions).
+fn is_required_var(condition: &VariablePresenceCondition, variable_name: &str) -> bool {
+    match condition {
+        VariablePresenceCondition::Present(name) => name.as_ref() == variable_name,
+        VariablePresenceCondition::All(conds) => {
+            conds.iter().any(|c| is_required_var(c, variable_name))
+        }
+        _ => false,
+    }
+}
+
+/// Plans block-level presence filtering for a segment from `required_presence` and its opened
+/// `inputs`.
+pub(super) fn plan_presence_filter(
+    compiled_inputs: &[TypedVariable],
+    inputs: &[InputColumn],
+    required_presence: &VariablePresenceCondition,
+) -> SegmentPresenceFilter {
+    if *required_presence == VariablePresenceCondition::Never {
+        return SegmentPresenceFilter::AlwaysNull;
+    }
+    let mut sparse: Vec<(usize, u32)> = Vec::new();
+    for (pos, compiled_input) in compiled_inputs.iter().enumerate() {
+        if !is_required_var(required_presence, &compiled_input.variable_name) {
+            continue;
+        }
+        let (num_vals, num_docs) = match inputs[pos].column_index() {
+            ColumnIndex::Full => continue,
+            ColumnIndex::Empty { .. } => return SegmentPresenceFilter::AlwaysNull,
+            ColumnIndex::Optional(opt) => (opt.num_non_nulls(), opt.num_docs()),
+            ColumnIndex::Multivalued(mv) => {
+                (mv.get_start_index_column().max_value(), mv.num_docs())
+            }
+        };
+        if num_vals == 0 {
+            return SegmentPresenceFilter::AlwaysNull;
+        }
+        if u64::from(num_vals) * PRESENCE_FILTER_MAX_FILL_DENOM <= u64::from(num_docs) {
+            sparse.push((pos, num_vals));
+        }
+    }
+    sparse.sort_unstable_by_key(|&(_, num_vals)| num_vals);
+    SegmentPresenceFilter::Filter(sparse.into_iter().map(|(pos, _)| pos).collect())
+}
+
+/// Filters `docs` to documents present in every input of `filter_inputs`.
+///
+/// Returns `docs` directly when `filter_inputs` is empty; otherwise writes surviving doc IDs into
+/// `present_docs` and returns it as a slice.
+fn filter_present_docs<'a>(
+    docs: &'a [DocId],
+    inputs: &[InputColumn],
+    filter_inputs: &[usize],
+    present_docs: &'a mut Vec<DocId>,
+) -> &'a [DocId] {
+    let Some((&first, rest)) = filter_inputs.split_first() else {
+        return docs;
+    };
+    present_docs.clear();
+    // Seed `present_docs` from the sparsest required input without copying `docs`.
+    match inputs[first].column_index() {
+        ColumnIndex::Optional(opt) => {
+            opt.for_each_rank_if_exists(docs, |pos, _| present_docs.push(docs[pos]));
+        }
+        index => present_docs.extend(docs.iter().copied().filter(|&d| index.has_value(d))),
+    }
+    // Intersect in place with any remaining sparse required inputs.
+    for &input_pos in rest {
+        if present_docs.is_empty() {
+            break;
+        }
+        match inputs[input_pos].column_index() {
+            ColumnIndex::Optional(opt) => opt.retain_present(present_docs),
+            index => present_docs.retain(|&d| index.has_value(d)),
+        }
+    }
+    present_docs
+}
+
 impl JitExprValueSource {
-    /// Precondition: `column_type` is the column type of the result type of `compiled_fn`.
+    /// Precondition: `column_type` matches `compiled_fn`, and every doc producing a value is
+    /// present in all `filter_inputs`.
     ///
     /// Panics if `inputs` do not match the inputs of `compiled_fn`.
     pub(super) fn new(
         compiled_fn: CompiledFnCtx,
         column_type: ColumnType,
         inputs: Vec<InputColumn>,
+        filter_inputs: Box<[usize]>,
     ) -> JitExprValueSource {
         // Evaluating the function with inputs of the wrong type is undefined behavior.
         assert_eq!(compiled_fn.inputs().len(), inputs.len());
@@ -200,6 +311,8 @@ impl JitExprValueSource {
             term_dictionary: DynamicTermDictionary::default(),
             args: VersatileBuffer::with_capacity(num_inputs),
             evaluation,
+            filter_inputs,
+            present_docs: Vec::new(),
         }
     }
 
@@ -280,19 +393,28 @@ impl ValueSource for JitExprValueSource {
     ) -> Cardinality {
         values.clear();
         docids.clear();
+        if docs.is_empty() {
+            return Cardinality::Full;
+        }
         let JitExprValueSource {
             compiled_fn,
             inputs,
             term_dictionary,
             args,
             evaluation,
+            filter_inputs,
+            present_docs,
             ..
         } = self;
+        let eval_docs = filter_present_docs(docs, inputs, filter_inputs, present_docs);
+        if eval_docs.is_empty() {
+            return Cardinality::Optional;
+        }
         match evaluation {
             Evaluation::PerTermOrd(results) => {
                 let input = expect_dictionary_encoded(inputs);
-                input.load_block_ords(docs, |ord| results.is_unknown(ord));
-                for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
+                input.load_block_ords(eval_docs, |ord| results.is_unknown(ord));
+                for (&doc, &term_ord) in eval_docs.iter().zip(input.first_values()) {
                     let value_opt = results.get_or_eval(term_ord, || {
                         let value = input.get_decoded_str(term_ord);
                         // SAFETY: `PerTermOrd` is only selected for a single `Str` input.
@@ -306,11 +428,11 @@ impl ValueSource for JitExprValueSource {
             }
             Evaluation::PerDoc => {
                 for input in inputs.iter_mut() {
-                    input.load_block(docs);
+                    input.load_block(eval_docs);
                 }
                 let result_type: VarType = compiled_fn.result_type();
                 let mut args = args.borrow::<VariableValue>();
-                for (doc_pos, &doc) in docs.iter().enumerate() {
+                for (doc_pos, &doc) in eval_docs.iter().enumerate() {
                     args.clear();
                     for input in inputs.iter() {
                         args.push(input.value(doc_pos));
@@ -874,5 +996,144 @@ mod tests {
                 assert_eq!(decoded, vec![10.0, 12.0]);
             }
         }
+    }
+
+    fn create_sparse_index(docs: &[(Option<u64>, Option<u64>)]) -> Index {
+        let mut schema_builder = Schema::builder();
+        let (a, b) = (
+            schema_builder.add_u64_field("a", FAST),
+            schema_builder.add_u64_field("b", FAST),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        for &(av, bv) in docs {
+            let mut doc = crate::TantivyDocument::default();
+            if let Some(v) = av {
+                doc.add_u64(a, v);
+            }
+            if let Some(v) = bv {
+                doc.add_u64(b, v);
+            }
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+        index
+    }
+
+    #[test]
+    fn test_presence_filter_threshold_and_equivalence() {
+        let sparse = create_sparse_index(&[
+            (Some(1), Some(10)),
+            (Some(2), None),
+            (None, Some(30)),
+            (None, None),
+            (Some(5), Some(50)),
+            (None, None),
+        ]);
+        let req_len = |idx: &Index, expr: &str| open_value_source(idx, expr).filter_inputs.len();
+        assert_eq!(req_len(&sparse, "(ADD a b)"), 2);
+        assert_eq!(req_len(&sparse, "(ADD a 1u64)"), 1);
+        assert_eq!(req_len(&sparse, "(IS_NULL a)"), 0);
+        assert_eq!(req_len(&sparse, "(IF (IS_NULL a) b a)"), 0);
+
+        // Full `a` and >50%-dense Optional `a` are skipped; <=50% `b` is kept.
+        let full_a = create_sparse_index(&[(Some(1), Some(10)), (Some(2), None)]);
+        assert_eq!(req_len(&full_a, "(ADD a b)"), 1);
+        let dense_a = create_sparse_index(&[
+            (Some(1), Some(10)),
+            (Some(2), None),
+            (Some(3), None),
+            (None, None),
+        ]);
+        assert_eq!(req_len(&dense_a, "(ADD a 1u64)"), 0);
+        assert_eq!(req_len(&dense_a, "(ADD a b)"), 1);
+
+        // Filtered output matches unfiltered across full, partial, empty, and unsorted blocks.
+        for expr in [
+            "(ADD a b)",
+            "(ADD a 1u64)",
+            "(IS_NULL a)",
+            "(IF (IS_NULL a) b a)",
+        ] {
+            let mut filtered = open_value_source(&sparse, expr);
+            let mut unfiltered = open_value_source(&sparse, expr);
+            unfiltered.filter_inputs = Box::new([]);
+            for docs in [
+                &[0, 1, 2, 3, 4, 5][..],
+                &[1, 2, 3],
+                &[0, 4],
+                &[4, 1, 0, 3],
+                &[],
+            ] {
+                assert_eq!(
+                    load_block(&mut filtered, docs),
+                    load_block(&mut unfiltered, docs),
+                    "`{expr}` on {docs:?}"
+                );
+            }
+        }
+        let mut src = open_value_source(&sparse, "(ADD a b)");
+        assert_eq!(load_block(&mut src, &[0, 4]).0, Cardinality::Full);
+        assert_eq!(load_block(&mut src, &[1, 2, 3]).0, Cardinality::Optional);
+    }
+
+    #[test]
+    fn test_presence_filter_empty_multivalued_and_to_f64() {
+        // Empty required input collapses segment source to `AlwaysNull`.
+        let empty = create_sparse_index(&[(None, Some(10)), (None, Some(20))]);
+        let provider =
+            JitExprValueSourceProvider::new(jitexpr::ast::deserialize("(ADD a b)").unwrap())
+                .unwrap();
+        let searcher = empty.reader().unwrap().searcher();
+        assert!(matches!(
+            provider
+                .open_segment(searcher.segment_reader(0), None)
+                .unwrap(),
+            JitExprSegmentSource::AlwaysNull(ColumnType::U64)
+        ));
+
+        // Sparse multivalued text input (3 vals / 6 docs) with PerTermOrd + mixed All/Any + to_f64.
+        let mut sb = Schema::builder();
+        let (tags, a, b, c) = (
+            sb.add_text_field("tags", STRING | FAST),
+            sb.add_u64_field("a", FAST),
+            sb.add_u64_field("b", FAST),
+            sb.add_u64_field("c", FAST),
+        );
+        let index = Index::create_in_ram(sb.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer
+            .add_document(doc!(tags => "b", tags => "a", a => 1u64, b => 10u64))
+            .unwrap();
+        writer.add_document(doc!(b => 20u64, c => 30u64)).unwrap();
+        writer
+            .add_document(doc!(tags => "c", a => 3u64, c => 40u64))
+            .unwrap();
+        for _ in 0..3 {
+            writer.add_document(doc!()).unwrap();
+        }
+        writer.commit().unwrap();
+
+        for expr in ["(UPPER tags)", "(ADD a (IF (IS_NULL b) c b))"] {
+            let mut filtered = open_value_source(&index, expr);
+            assert_eq!(filtered.filter_inputs.len(), 1);
+            let mut unfiltered = open_value_source(&index, expr);
+            unfiltered.filter_inputs = Box::new([]);
+            for docs in [&[0, 1, 2, 3, 4, 5][..], &[3, 0, 2, 1], &[1, 3]] {
+                assert_eq!(
+                    load_block(&mut filtered, docs),
+                    load_block(&mut unfiltered, docs),
+                    "`{expr}` on {docs:?}"
+                );
+            }
+        }
+        let mut coerced =
+            Box::new(open_value_source(&index, "(ADD a (IF (IS_NULL b) c b))")).to_f64();
+        let (_, vals, docids) = load_block(&mut *coerced, &[0, 1, 2, 3]);
+        assert_eq!(docids, vec![0, 2]);
+        assert_eq!(
+            vals.into_iter().map(f64::from_u64).collect::<Vec<_>>(),
+            vec![11.0, 43.0]
+        );
     }
 }
