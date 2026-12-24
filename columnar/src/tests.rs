@@ -1245,3 +1245,43 @@ fn test_merge_column_with_only_empty_arrays_does_not_change_the_numerical_type()
         assert_eq!(column.values_for_doc_opt(1).unwrap().count(), 0);
     }
 }
+
+#[test]
+fn test_merge_deleted_values_do_not_change_the_numerical_type() {
+    // Only the empty array of the first columnar survives. Its deleted value (-1) is not
+    // compatible with u64, and should not turn the merged column into a f64 column.
+    let mut columnar_writer = ColumnarWriter::default();
+    columnar_writer.record_numerical(0u32, "c", -1i64);
+    columnar_writer.record_array(1u32, "c", ColumnType::I64);
+    let mut buffer = Vec::new();
+    columnar_writer.serialize(2u32, None, &mut buffer).unwrap();
+    let columnar_with_empty_array = ColumnarReader::open(buffer).unwrap();
+    let large_val = (1u64 << 63) + 1;
+    let columnar_with_values =
+        build_columnar(&[vec![("c", ColumnValue::Numerical(large_val.into()))]]);
+    let columnars = [&columnar_with_empty_array, &columnar_with_values];
+    let merge_order = ShuffleMergeOrder::for_test(
+        &[2, 1],
+        vec![
+            RowAddr {
+                segment_ord: 0u32,
+                row_id: 1u32,
+            },
+            RowAddr {
+                segment_ord: 1u32,
+                row_id: 0u32,
+            },
+        ],
+    );
+    let mut output: Vec<u8> = Vec::new();
+    crate::merge_columnar(&columnars[..], &[], merge_order.into(), &mut output).unwrap();
+    let merged_columnar = ColumnarReader::open(output).unwrap();
+    let DynamicColumn::U64(column) = merged_columnar.read_columns("c").unwrap()[0]
+        .open()
+        .unwrap()
+    else {
+        panic!("expected a u64 column");
+    };
+    assert_eq!(column.values_for_doc_opt(0).unwrap().count(), 0);
+    assert!(column.values_for_doc_opt(1).unwrap().eq([large_val]));
+}

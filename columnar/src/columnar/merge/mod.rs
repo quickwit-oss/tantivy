@@ -452,6 +452,20 @@ impl GroupedColumnsHandle {
 
                 if is_empty_after_merge(merge_row_order, &column, columnar_id) {
                     columns.push(None);
+                } else if column.is_numerical()
+                    && !has_values_after_merge(merge_row_order, &column, columnar_id)
+                {
+                    // Only empty arrays are left. The values that are being deleted should not
+                    // influence the merge type either.
+                    let column_index = column.column_index().clone();
+                    let numerical_type = column
+                        .column_type()
+                        .numerical_type()
+                        .expect("the column is numerical");
+                    columns.push(Some(retype_numerical_column_without_values(
+                        numerical_type,
+                        column_index,
+                    )));
                 } else {
                     columns.push(Some(column));
                 }
@@ -573,6 +587,32 @@ fn is_empty_after_merge(
     }
 }
 
+/// Returns false if all of the values of the column are deleted by the merge.
+///
+/// This should only be called on columns for which `is_empty_after_merge` returned false.
+fn has_values_after_merge(
+    merge_row_order: &MergeRowOrder,
+    column: &DynamicColumn,
+    columnar_ord: usize,
+) -> bool {
+    if column.num_values() == 0u32 {
+        return false;
+    }
+    let MergeRowOrder::Shuffled(shuffled) = merge_row_order else {
+        return true;
+    };
+    let Some(alive_bitset) = &shuffled.alive_bitsets[columnar_ord] else {
+        return true;
+    };
+    let ColumnIndex::Multivalued(multivalued_index) = column.column_index() else {
+        // In the other indexes, all of the non-null rows have a value.
+        return true;
+    };
+    alive_bitset
+        .iter()
+        .any(|alive_docid| !multivalued_index.range(alive_docid).is_empty())
+}
+
 /// Groups the columns of the columnar readers by column name and type category.
 /// Key functionality is that `open` of the Columns is done lazy per group.
 ///
@@ -645,7 +685,7 @@ fn coerce_column(column_type: ColumnType, column: DynamicColumn) -> io::Result<D
 
 /// Returns a numerical column without any value.
 ///
-/// A column that only contains empty arrays can be coerced to any numerical type.
+/// A column whose rows are all null or empty arrays can be coerced to any numerical type.
 fn retype_numerical_column_without_values(
     numerical_type: NumericalType,
     index: ColumnIndex,
