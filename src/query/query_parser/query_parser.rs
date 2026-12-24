@@ -7,7 +7,7 @@ use std::sync::Arc;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use itertools::Itertools;
-use query_grammar::{UserInputAst, UserInputBound, UserInputLeaf, UserInputLiteral};
+use query_grammar::{Delimiter, UserInputAst, UserInputBound, UserInputLeaf, UserInputLiteral};
 use rustc_hash::FxHashMap;
 use tantivy_fst::Regex;
 
@@ -16,8 +16,9 @@ use crate::index::Index;
 use crate::json_utils::convert_to_fast_value_and_append_to_json_term;
 use crate::query::range_query::{is_type_valid_for_fastfield_range_query, RangeQuery};
 use crate::query::{
-    AllQuery, BooleanQuery, BoostQuery, EmptyQuery, ExistsQuery, FuzzyTermQuery, Occur,
-    PhrasePrefixQuery, PhraseQuery, Query, RegexQuery, TermQuery, TermSetQuery,
+    wildcard_query_to_regex_str, AllQuery, BooleanQuery, BoostQuery, EmptyQuery, ExistsQuery,
+    FuzzyTermQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, RegexPhraseQuery, RegexQuery,
+    TermQuery, TermSetQuery,
 };
 use crate::schema::{
     Facet, FacetParseError, Field, FieldType, IndexRecordOption, IntoIpv6Addr, JsonObjectOptions,
@@ -204,6 +205,10 @@ fn trim_ast(logical_ast: LogicalAst) -> Option<LogicalAst> {
 /// Phrase terms also support the `*` prefix operator which switches the phrase's matching
 /// to consider all documents which contain the last term as a prefix, e.g. `"big bad wo"*` will
 /// match `"big bad wolf"`.
+///
+/// Finally, [`QueryParser::allow_phrase_regex`] makes quoted phrases containing regex
+/// metacharacters build a [`RegexPhraseQuery`], e.g. `"pa.* time"` matches a term starting with
+/// `pa` directly followed by `time`.
 #[derive(Clone)]
 pub struct QueryParser {
     schema: Schema,
@@ -213,6 +218,7 @@ pub struct QueryParser {
     boost: FxHashMap<Field, Score>,
     fuzzy: FxHashMap<Field, Fuzzy>,
     regexes_allowed: bool,
+    phrase_regexes_allowed: bool,
 }
 
 #[derive(Clone)]
@@ -268,6 +274,7 @@ impl QueryParser {
             boost: Default::default(),
             fuzzy: Default::default(),
             regexes_allowed: false,
+            phrase_regexes_allowed: false,
         }
     }
 
@@ -331,6 +338,30 @@ impl QueryParser {
     /// Allow regexes in queries
     pub fn allow_regexes(&mut self) {
         self.regexes_allowed = true;
+    }
+
+    /// Allow regex phrases in queries.
+    ///
+    /// When enabled, a quoted phrase made of at least two whitespace-separated tokens, one of
+    /// which contains a regex metacharacter (`*`, `.`, `?`, `[`, `(`, `+`, ...), is parsed into
+    /// a [`RegexPhraseQuery`] instead of a [`PhraseQuery`]:
+    ///
+    /// - a token containing a regex metacharacter other than `*` is used as a regex pattern
+    ///   as is, e.g. `"pa.* time"` becomes the patterns `pa.*` and `time`;
+    /// - any other token is escaped, and `*` is turned into `.*`, e.g. `"big wo* wolf"` becomes
+    ///   the patterns `big`, `wo.*` and `wolf`.
+    ///
+    /// The `~` slop operator applies as usual, e.g. `"pa.* time"~1`.
+    ///
+    /// Notes:
+    /// - only `Str` fields are supported; JSON fields keep their regular phrase behavior;
+    /// - phrases using the `*` phrase-prefix operator (`"pa.* time"*`) keep their phrase-prefix
+    ///   behavior;
+    /// - tokens are not normalized by the field tokenizer, and backslashes are consumed by the
+    ///   query grammar: write `\\d` to pass `\d` to the regex engine;
+    /// - a phrase with fewer than two tokens, or without any metacharacter, is parsed as before.
+    pub fn allow_phrase_regex(&mut self) {
+        self.phrase_regexes_allowed = true;
     }
 
     /// Parse a query
@@ -541,6 +572,7 @@ impl QueryParser {
         field: Field,
         json_path: &str,
         phrase: &str,
+        delimiter: Delimiter,
         slop: u32,
         prefix: bool,
     ) -> Result<Vec<LogicalLiteral>, QueryParserError> {
@@ -587,6 +619,16 @@ impl QueryParser {
                     // This should have been seen earlier really.
                     QueryParserError::FieldNotIndexed(field_name.to_string())
                 })?;
+                if self.phrase_regexes_allowed && delimiter != Delimiter::None && !prefix {
+                    if let Some(regex_phrase) = build_regex_phrase(field, phrase, slop)? {
+                        if !indexing_options.index_option().has_positions() {
+                            return Err(QueryParserError::FieldDoesNotHavePositionsIndexed(
+                                field_name.to_string(),
+                            ));
+                        }
+                        return Ok(vec![regex_phrase]);
+                    }
+                }
                 let mut text_analyzer = self
                     .tokenizer_manager
                     .get(indexing_options.tokenizer())
@@ -781,6 +823,7 @@ impl QueryParser {
                         field,
                         json_path,
                         phrase,
+                        literal.delimiter,
                         literal.slop,
                         literal.prefix,
                     ) {
@@ -960,6 +1003,9 @@ fn convert_literal_to_query(
                 Box::new(PhraseQuery::new_with_offset_and_slop(terms, slop))
             }
         }
+        LogicalLiteral::RegexPhrase { field, terms, slop } => {
+            Box::new(RegexPhraseQuery::from_regexes(field, terms, slop))
+        }
         LogicalLiteral::Range { lower, upper } => Box::new(RangeQuery::new(lower, upper)),
         LogicalLiteral::Set { elements, .. } => Box::new(TermSetQuery::new(elements)),
         LogicalLiteral::All => Box::new(AllQuery),
@@ -1076,6 +1122,65 @@ fn generate_literals_for_json_object(
         prefix,
     });
     Ok(logical_literals)
+}
+
+/// Returns true if the token contains a regex metacharacter other than `*`.
+///
+/// `*` is handled separately as the wildcard operator of the query syntax.
+fn has_regex_metacharacter(token: &str) -> bool {
+    token.chars().any(|c| {
+        matches!(
+            c,
+            '.' | '?' | '[' | ']' | '(' | ')' | '+' | '{' | '}' | '|' | '^' | '$' | '\\'
+        )
+    })
+}
+
+/// Returns true if the token contains a character that has a special meaning in a regex.
+fn contains_regex_metacharacter(token: &str) -> bool {
+    has_regex_metacharacter(token) || token.contains('*')
+}
+
+/// Converts a token of a regex phrase into a regex pattern.
+///
+/// Tokens that contain a regex metacharacter other than `*` are used as regex patterns as is.
+/// Other tokens are escaped and `*` is turned into `.*` (wildcard syntax), so that `wo*`
+/// matches any term starting with `wo`.
+fn regex_phrase_token_to_pattern(token: &str) -> String {
+    if has_regex_metacharacter(token) {
+        token.to_string()
+    } else {
+        wildcard_query_to_regex_str(token)
+    }
+}
+
+/// Builds a [`LogicalLiteral::RegexPhrase`] if `phrase` qualifies for regex phrase parsing.
+///
+/// Returns `None` when the phrase has fewer than two whitespace-separated tokens, or when none of
+/// the tokens contains a regex metacharacter. In that case the phrase is handled as a regular
+/// phrase.
+fn build_regex_phrase(
+    field: Field,
+    phrase: &str,
+    slop: u32,
+) -> Result<Option<LogicalLiteral>, QueryParserError> {
+    let tokens: Vec<&str> = phrase.split_whitespace().collect();
+    if tokens.len() < 2
+        || !tokens
+            .iter()
+            .any(|token| contains_regex_metacharacter(token))
+    {
+        return Ok(None);
+    }
+    let mut terms = Vec::with_capacity(tokens.len());
+    for (offset, token) in tokens.into_iter().enumerate() {
+        let pattern = regex_phrase_token_to_pattern(token);
+        let regex = Regex::new(&pattern).map_err(|e| {
+            QueryParserError::UnsupportedQuery(format!("Invalid regex in phrase: {e}"))
+        })?;
+        terms.push((offset, pattern, Arc::new(regex)));
+    }
+    Ok(Some(LogicalLiteral::RegexPhrase { field, terms, slop }))
 }
 
 fn convert_to_query(fuzzy: &FxHashMap<Field, Fuzzy>, logical_ast: LogicalAst) -> Box<dyn Query> {
@@ -2088,6 +2193,102 @@ mod test {
         assert_eq!(searcher.search(&*phrase_slop, &Count)?, 4);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_phrase_regex_matches_quoted_phrase_with_metacharacters() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let text = schema_builder.add_text_field("text", TEXT);
+        let schema = schema_builder.build();
+        let index = Index::create_in_ram(schema);
+
+        let mut index_writer = index.writer_for_tests()?;
+        index_writer.add_document(doc!(text => "Alan just got a part time job"))?;
+        index_writer.add_document(doc!(text => "the park time was fun"))?;
+        index_writer.add_document(doc!(text => "a part of time"))?;
+        index_writer.commit()?;
+
+        let searcher = index.reader()?.searcher();
+
+        // Without `allow_phrase_regex`, the metacharacters are dropped by the tokenizer and the
+        // query is the plain phrase "pa time".
+        let query_parser = QueryParser::for_index(&index, vec![text]);
+        let phrase = query_parser.parse_query("\"pa.* time\"")?;
+        assert_eq!(searcher.search(&*phrase, &Count)?, 0);
+
+        let mut regex_phrase_parser = QueryParser::for_index(&index, vec![text]);
+        regex_phrase_parser.allow_phrase_regex();
+
+        // `pa.*` matches both `part` and `park`.
+        let regex_phrase = regex_phrase_parser.parse_query("\"pa.* time\"")?;
+        assert!(
+            format!("{regex_phrase:?}").starts_with("RegexPhraseQuery"),
+            "expected a RegexPhraseQuery, got {regex_phrase:?}"
+        );
+        assert_eq!(searcher.search(&*regex_phrase, &Count)?, 2);
+
+        // Slop still applies: "a part of time" only matches once a gap of one term is allowed.
+        let regex_phrase_slop = regex_phrase_parser.parse_query("\"pa.* time\"~1")?;
+        assert_eq!(searcher.search(&*regex_phrase_slop, &Count)?, 3);
+
+        // A token without regex syntax is matched literally, `*` being a wildcard.
+        index_writer.add_document(doc!(text => "wonderful wolf"))?;
+        index_writer.add_document(doc!(text => "big wolf"))?;
+        index_writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let wildcard_phrase = regex_phrase_parser.parse_query("\"wo* wolf\"")?;
+        assert_eq!(searcher.search(&*wildcard_phrase, &Count)?, 1);
+        let regex_meta_phrase = regex_phrase_parser.parse_query("\"b.* wolf\"")?;
+        assert_eq!(searcher.search(&*regex_meta_phrase, &Count)?, 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_phrase_regex_single_token_falls_back_to_regular_parsing() {
+        let mut query_parser = make_query_parser();
+        query_parser.allow_phrase_regex();
+        let query = query_parser.parse_query("\"pa.*\"").unwrap();
+        assert_eq!(
+            format!("{query:?}"),
+            "BooleanQuery { subqueries: [(Should, TermQuery(Term(field=0, type=Str, \"pa\"))), \
+             (Should, TermQuery(Term(field=1, type=Str, \"pa\")))], minimum_number_should_match: \
+             1 }"
+        );
+    }
+
+    #[test]
+    fn test_phrase_regex_unquoted_term_is_unchanged() {
+        let mut query_parser = make_query_parser();
+        query_parser.allow_phrase_regex();
+        // Unquoted literals are not quoted phrases: the regex phrase syntax does not apply.
+        let query = query_parser.parse_query("title:pa.*").unwrap();
+        assert_eq!(
+            format!("{query:?}"),
+            "TermQuery(Term(field=0, type=Str, \"pa\"))"
+        );
+    }
+
+    #[test]
+    fn test_phrase_regex_invalid_regex_returns_error() {
+        let mut query_parser = make_query_parser();
+        query_parser.allow_phrase_regex();
+        let err = query_parser.parse_query("title:\"a[ b\"").unwrap_err();
+        assert_matches!(err, QueryParserError::UnsupportedQuery(_));
+    }
+
+    #[test]
+    fn test_phrase_regex_without_positions_returns_error() {
+        let mut query_parser = make_query_parser();
+        query_parser.allow_phrase_regex();
+        // `nottokenized` is a STRING field: indexed without positions.
+        let err = query_parser
+            .parse_query("nottokenized:\"pa.* time\"")
+            .unwrap_err();
+        assert_eq!(
+            err,
+            QueryParserError::FieldDoesNotHavePositionsIndexed("nottokenized".to_string())
+        );
     }
 
     #[test]
