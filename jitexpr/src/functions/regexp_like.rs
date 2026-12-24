@@ -18,7 +18,7 @@ use regex::Regex;
 
 use crate::ast::{Function, InferredTypeSet, Literal, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -73,25 +73,18 @@ impl FnCall for RegexpLikeFnCall {
         crate::ast::infer_types_aux(&args[1], InferredTypeSet::STRING, inferred)?;
         Ok(InferredTypeSet::BOOLEAN)
     }
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let input_target = match &args[0] {
-            UntypedExpr::Literal(literal) => literal.types(),
-            _ => InferredTypeSet::ALL,
-        };
-        let input = context.apply_types(&args[0], input_target)?;
-        let UntypedExpr::Literal(Literal::String(pattern)) = &args[1] else {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let input = iter.next().unwrap();
+        let pattern = iter.next().unwrap();
+        let TypedExprAst::Literal(TypedLiteral::String(pattern)) = pattern.ast else {
             return Err(super::InvalidFnCall::ExpectedLiteral {
                 argument: 2,
                 expected: VarType::Str,
             }
             .into());
         };
-        let converted = convert_pattern(pattern);
+        let converted = convert_pattern(&pattern);
         let regex =
             Arc::new(
                 Regex::new(&converted).map_err(|source| CompileError::InvalidRegex {

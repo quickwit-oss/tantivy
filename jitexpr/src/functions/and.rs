@@ -10,9 +10,7 @@ use std::collections::HashMap;
 use cranelift::prelude::{FunctionBuilder, InstBuilder, types};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
-};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst};
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
 
@@ -50,18 +48,17 @@ impl FnCall for AndFnCall {
         Ok(InferredTypeSet::BOOLEAN)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        debug_assert!(target_type_set.contains(VarType::Bool));
-
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
         let args = args
-            .iter()
-            .map(|arg| context.apply_types(arg, InferredTypeSet::BOOLEAN))
-            .collect::<Result<Vec<_>, _>>()?;
+            .into_iter()
+            .map(|arg| {
+                if arg.return_type == VarType::Bool {
+                    arg
+                } else {
+                    TypedExpr::none()
+                }
+            })
+            .collect::<Vec<_>>();
         Ok(TypedExpr {
             return_type: VarType::Bool,
             ast: TypedExprAst::from_fn_call(AndFnCall {

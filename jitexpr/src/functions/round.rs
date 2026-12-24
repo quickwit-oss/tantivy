@@ -20,7 +20,7 @@ use cranelift_module::{Linkage, Module};
 
 use crate::ast::{Function, InferredTypeSet, Literal, TypeError, UntypedExpr};
 use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
+    CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral,
 };
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
@@ -107,34 +107,41 @@ impl FnCall for RoundFnCall {
         }
         let precision = constant_precision(args.get(1))?.unwrap_or(0);
         let return_types = InferredTypeSet::singleton(return_type_for_precision(precision));
-        if return_types == InferredTypeSet::I64 {
-            super::infer_i64_return_type(Function::Round, target_type)
-        } else if target_type.f64 {
-            Ok(InferredTypeSet::F64)
-        } else {
-            Err(TypeError::WrongFunctionReturnType {
+        if target_type.intersect(return_types).is_none() {
+            return Err(TypeError::WrongFunctionReturnType {
                 function: Function::Round,
                 expected: target_type,
                 got: return_types,
-            })
+            });
         }
+        Ok(return_types)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        _target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        let Some(precision) = constant_precision(args.get(1))? else {
+    fn build_typed(args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let mut iter = args.into_iter();
+        let arg = iter.next().unwrap();
+        let precision = match iter.next() {
+            None => 0,
+            Some(expr) => match expr.ast {
+                TypedExprAst::Literal(TypedLiteral::I64(p)) => p,
+                TypedExprAst::Literal(TypedLiteral::None) => return Ok(TypedExpr::none()),
+                _ => {
+                    return Err(super::InvalidFnCall::ExpectedLiteral {
+                        argument: 2,
+                        expected: VarType::I64,
+                    }
+                    .into());
+                }
+            },
+        };
+        let arg = if arg.is_str_fn() {
+            arg.coerce(VarType::F64)
+        } else if arg.return_type.is_numerical() {
+            arg
+        } else {
             return Ok(TypedExpr::none());
         };
         let return_type = return_type_for_precision(precision);
-        let arg = context.apply_types(&args[0], InferredTypeSet::NUMERICAL)?;
-        // Guard against absent or incompatible argument types before emitting IR.
-        if !arg.return_type.is_numerical() {
-            return Ok(TypedExpr::none());
-        }
         Ok(TypedExpr {
             return_type,
             ast: TypedExprAst::from_fn_call(RoundFnCall {

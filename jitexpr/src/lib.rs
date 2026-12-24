@@ -13,9 +13,7 @@ pub(crate) fn typed_expr_from_str(
 ) -> compile::TypedExpr {
     let untyped_expr = ast::deserialize(untyped_expr).unwrap();
     let mut context = compile::CompileFnBuilder::new(variable_types);
-    context
-        .apply_types(&untyped_expr, ast::InferredTypeSet::ALL)
-        .unwrap()
+    context.build_typed_expr(&untyped_expr).unwrap()
 }
 
 #[cfg(test)]

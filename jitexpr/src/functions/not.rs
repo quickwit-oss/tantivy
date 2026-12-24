@@ -13,9 +13,7 @@ use std::collections::HashMap;
 use cranelift::prelude::{FunctionBuilder, InstBuilder, types};
 
 use crate::ast::{Function, InferredTypeSet, TypeError, UntypedExpr};
-use crate::compile::{
-    CompileError, CompileFnBuilder, LoweredValue, LoweringContext, TypedExpr, TypedExprAst,
-};
+use crate::compile::{CompileError, LoweredValue, LoweringContext, TypedExpr, TypedExprAst};
 use crate::functions::{FnCall, FnCallEnum};
 use crate::types::VarType;
 
@@ -51,15 +49,13 @@ impl FnCall for NotFnCall {
         Ok(InferredTypeSet::BOOLEAN)
     }
 
-    fn call_with_types(
-        args: &[UntypedExpr],
-        target_type_set: InferredTypeSet,
-        context: &mut CompileFnBuilder<'_, '_>,
-    ) -> Result<TypedExpr, CompileError> {
-        Self::ARG_COUNT.validate(args)?;
-        debug_assert!(target_type_set.contains(VarType::Bool));
-
-        let arg = context.apply_types(&args[0], InferredTypeSet::BOOLEAN)?;
+    fn build_typed(mut args: Vec<TypedExpr>) -> Result<TypedExpr, CompileError> {
+        let arg = args.pop().unwrap();
+        let arg = if arg.return_type == VarType::Bool {
+            arg
+        } else {
+            TypedExpr::none()
+        };
         Ok(TypedExpr {
             return_type: VarType::Bool,
             ast: TypedExprAst::from_fn_call(NotFnCall {
