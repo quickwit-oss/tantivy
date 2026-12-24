@@ -16,6 +16,11 @@ pub enum LogicalLiteral {
         slop: u32,
         prefix: bool,
     },
+    RegexPhrase {
+        field: Field,
+        terms: Vec<(usize, String, Arc<Regex>)>,
+        slop: u32,
+    },
     Range {
         lower: Bound<Term>,
         upper: Bound<Term>,
@@ -128,6 +133,17 @@ impl fmt::Debug for LogicalLiteral {
                     write!(formatter, "~{slop:?}")
                 } else if prefix {
                     write!(formatter, "*")
+                } else {
+                    Ok(())
+                }
+            }
+            LogicalLiteral::RegexPhrase {
+                ref terms, slop, ..
+            } => {
+                let patterns: Vec<&String> = terms.iter().map(|(_, pattern, _)| pattern).collect();
+                write!(formatter, "\"{patterns:?}\"")?;
+                if slop > 0 {
+                    write!(formatter, "~{slop:?}")
                 } else {
                     Ok(())
                 }
