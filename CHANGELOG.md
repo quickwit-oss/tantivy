@@ -5,6 +5,10 @@ Tantivy Upcoming Release
 - MSRV is now 1.91, required by the `onpair` crate [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
 - `DynamicColumn` has new `PlainStr` and `PlainBytes` variants; exhaustive matches on `DynamicColumn` need new arms [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
 
+## Features/Improvements
+- **Fast fields**
+    - Fast fields now make the difference between an empty array and a missing value for typed fields. It is exposed by `Column::values_for_doc_opt` and `ColumnIndex::value_row_ids_opt`, and recorded by `ColumnarWriter::record_array`. The format is unchanged [#3235](https://github.com/quickwit-oss/tantivy/issues/3235)(@jssrom)
+
 
 Tantivy 0.27.0
 ================================

@@ -82,12 +82,16 @@ impl IndexMerger {
     /// A segment can report `Optional` but have zero live NULLs if every NULL doc was
     /// deleted. We scan alive docs to distinguish this case, because deleted NULLs
     /// are excluded from the merge and shouldn't block the disjunct-stack path.
+    ///
+    /// A `Multivalued` column does not tell whether it has docs without any value (NULLs or empty
+    /// arrays, which are sorted like NULLs), so its docs are always scanned.
     fn segment_has_live_nulls(&self, segment_ord: SegmentOrdinal, col: &Column<u64>) -> bool {
-        if col.get_cardinality() != columnar::Cardinality::Optional {
+        let cardinality = col.get_cardinality();
+        if cardinality == columnar::Cardinality::Full {
             return false;
         }
         let reader = &self.readers[segment_ord as usize];
-        if !reader.has_deletes() {
+        if cardinality == columnar::Cardinality::Optional && !reader.has_deletes() {
             return true;
         }
         reader

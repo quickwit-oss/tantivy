@@ -336,6 +336,82 @@ impl ColumnarWriter {
             .insert(column_name.as_bytes().to_vec());
     }
 
+    /// Records that `doc` holds an array in the given column.
+    ///
+    /// This makes it possible to tell an empty array from a missing value: see
+    /// [`Column::values_for_doc_opt`](crate::Column::values_for_doc_opt). The elements of the
+    /// array, if any, are recorded with the other `record_*` methods. If something was already
+    /// recorded for `doc` in this column, this method does nothing. Otherwise, the column
+    /// becomes multivalued.
+    ///
+    /// The column is created if it does not exist. Like for `record_numerical`, the type of a
+    /// numerical column is detected from its values, unless it was set by `record_column_type`.
+    pub fn record_array(&mut self, doc: RowId, column_name: &str, column_type: ColumnType) {
+        // Makes sure that the column exists.
+        if matches!(column_type, ColumnType::Str | ColumnType::Bytes) {
+            self.mutate_or_create_str_or_bytes_column(column_name, column_type, |_| {});
+        }
+        let arena = &mut self.arena;
+        let column_name = column_name.as_bytes();
+        match column_type {
+            ColumnType::I64 | ColumnType::U64 | ColumnType::F64 => {
+                self.numerical_field_hash_map.mutate_or_create(
+                    column_name,
+                    |column_opt: Option<NumericalColumnWriter>| {
+                        let mut column = column_opt.unwrap_or_default();
+                        column.record_array(doc, arena);
+                        column
+                    },
+                );
+            }
+            ColumnType::Str | ColumnType::Bytes => {
+                let hash_map = if column_type == ColumnType::Str {
+                    &mut self.str_field_hash_map
+                } else {
+                    &mut self.bytes_field_hash_map
+                };
+                hash_map.mutate_or_create(
+                    column_name,
+                    |column_opt: Option<StrOrBytesColumnWriter>| {
+                        let mut column = column_opt.expect("the column was just created");
+                        column.record_array(doc, arena);
+                        column
+                    },
+                );
+            }
+            ColumnType::Bool => {
+                self.bool_field_hash_map.mutate_or_create(
+                    column_name,
+                    |column_opt: Option<ColumnWriter>| {
+                        let mut column = column_opt.unwrap_or_default();
+                        column.record_array::<bool>(doc, arena);
+                        column
+                    },
+                );
+            }
+            ColumnType::IpAddr => {
+                self.ip_addr_field_hash_map.mutate_or_create(
+                    column_name,
+                    |column_opt: Option<ColumnWriter>| {
+                        let mut column = column_opt.unwrap_or_default();
+                        column.record_array::<Ipv6Addr>(doc, arena);
+                        column
+                    },
+                );
+            }
+            ColumnType::DateTime => {
+                self.datetime_field_hash_map.mutate_or_create(
+                    column_name,
+                    |column_opt: Option<ColumnWriter>| {
+                        let mut column = column_opt.unwrap_or_default();
+                        column.record_array::<NumericalValue>(doc, arena);
+                        column
+                    },
+                );
+            }
+        }
+    }
+
     pub fn record_numerical<T: Into<NumericalValue> + Copy>(
         &mut self,
         doc: RowId,

@@ -143,6 +143,17 @@ impl<T: PartialOrd + Copy + Debug + Send + Sync + 'static> Column<T> {
             .map(|value_row_id: RowId| self.values.get_val(value_row_id))
     }
 
+    /// Get an iterator over the values for the provided docid, or `None` if the document is null.
+    ///
+    /// Contrary to `values_for_doc`, this makes it possible to tell an empty array (an empty
+    /// iterator) from a missing value (`None`). Empty arrays are recorded with
+    /// [`ColumnarWriter::record_array`](crate::ColumnarWriter::record_array).
+    #[inline]
+    pub fn values_for_doc_opt(&self, doc_id: DocId) -> Option<impl Iterator<Item = T> + '_> {
+        let value_row_ids = self.index.value_row_ids_opt(doc_id)?;
+        Some(value_row_ids.map(|value_row_id: RowId| self.values.get_val(value_row_id)))
+    }
+
     /// Get the docids of values which are in the provided value and docid range.
     #[inline]
     pub fn get_docids_for_value_range(

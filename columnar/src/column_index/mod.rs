@@ -99,6 +99,19 @@ impl ColumnIndex {
         }
     }
 
+    /// Returns the row ids of the values of the document, or `None` if the document is null.
+    ///
+    /// Contrary to `value_row_ids`, this makes it possible to tell an empty array (an empty range)
+    /// from a missing value (`None`).
+    pub fn value_row_ids_opt(&self, doc_id: DocId) -> Option<Range<RowId>> {
+        match self {
+            ColumnIndex::Empty { .. } | ColumnIndex::Full | ColumnIndex::Optional(_) => {
+                Some(self.value_row_ids(doc_id)).filter(|row_ids| !row_ids.is_empty())
+            }
+            ColumnIndex::Multivalued(multivalued_index) => multivalued_index.range_opt(doc_id),
+        }
+    }
+
     /// Translates a block of docis to row_ids.
     ///
     /// returns the row_ids and the matching docids on the same index
@@ -152,7 +165,7 @@ impl ColumnIndex {
                     // In this case we will use the optional_index select the next values
                     // that are valid. There are different cases to consider:
                     // Not exists below means does not exist in the optional
-                    // index, because it has no values.
+                    // index, because it is null.
                     // * doc_id_range may cover a range of docids which are non existent
                     // => rank
                     //   will give us the next document outside the range with a value. They both

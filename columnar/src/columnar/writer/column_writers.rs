@@ -94,7 +94,21 @@ impl ColumnWriter {
         self.write_symbol(ColumnOperation::Value(value), arena);
     }
 
-    /// Returns true if no value has been recorded yet.
+    /// Records that `doc` holds an array, without recording any value.
+    ///
+    /// This is a no-op if something was already recorded for `doc`. Otherwise, the operation
+    /// recorded is a `NewDoc` that is not followed by any `Value`. Only a multivalued index can
+    /// represent such a row, hence the cardinality.
+    pub(super) fn record_array<S: SymbolValue>(&mut self, doc: RowId, arena: &mut MemoryArena) {
+        if delta_with_last_doc(self.last_doc_opt, doc) == DocumentStep::Same {
+            return;
+        }
+        self.cardinality = Cardinality::Multivalued;
+        self.last_doc_opt = Some(doc);
+        self.write_symbol::<S>(ColumnOperation::NewDoc(doc), arena);
+    }
+
+    /// Returns true if nothing has been recorded yet.
     pub(crate) fn is_empty(&self) -> bool {
         self.last_doc_opt.is_none()
     }
@@ -234,6 +248,12 @@ impl NumericalColumnWriter {
         self.column_writer.record(doc, value, arena);
     }
 
+    /// See [`ColumnWriter::record_array`].
+    pub fn record_array(&mut self, doc: RowId, arena: &mut MemoryArena) {
+        self.column_writer
+            .record_array::<NumericalValue>(doc, arena);
+    }
+
     pub(super) fn operation_iterator<'a>(
         self,
         arena: &MemoryArena,
@@ -326,6 +346,19 @@ impl StrOrBytesColumnWriter {
                 value_bytes.writer(arena).extend_from_slice(bytes);
                 *num_bytes += len as u64;
                 self.column_writer.record(doc, span, arena);
+            }
+        }
+    }
+
+    /// See [`ColumnWriter::record_array`].
+    pub(crate) fn record_array(&mut self, doc: RowId, arena: &mut MemoryArena) {
+        match self.values {
+            StrOrBytesValues::Dictionary { .. } => {
+                self.column_writer.record_array::<UnorderedId>(doc, arena);
+            }
+            StrOrBytesValues::Plain { .. } => {
+                self.column_writer
+                    .record_array::<PlainValueSpan>(doc, arena);
             }
         }
     }
