@@ -1,6 +1,8 @@
 //! The value sources of a jitexpr expression on a segment.
 
-use columnar::{Cardinality, ColumnIndex, ColumnType, MonotonicallyMappableToU64, RowId};
+use std::io;
+
+use columnar::{Cardinality, Column, ColumnIndex, ColumnType, MonotonicallyMappableToU64, RowId};
 use common::VersatileBuffer;
 use jitexpr::compile::CompiledFnCtx;
 use jitexpr::types::{VarType, VariableValue};
@@ -8,17 +10,31 @@ use jitexpr::types::{VarType, VariableValue};
 use super::dynamic_term_dictionary::DynamicTermDictionary;
 use super::input_column::{DictionaryEncodedValues, InputColumn};
 use crate::aggregation::f64_from_fastfield_u64;
-use crate::aggregation::value_source::{coerce_to_f64, ValueSource, ValueSourceDictionary};
+use crate::aggregation::value_source::{
+    coerce_to_f64, DeferredSingleDictStr, ValueSource, ValueSourceDictionary,
+};
 use crate::DocId;
 
-/// Maximum input dictionary size eligible for per-term-ord memoization ([`TermOrdResults`]).
+/// Maximum input dictionary size eligible for per-term-ord memoization of general results
+/// ([`TermOrdResults`]).
 const TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 5_000_000;
+/// Maximum input dictionary size eligible for 2-bit per-term-ord memoization of `Bool` results
+/// (e.g. `JitExprPredicate` filters). At 2 bits per ordinal, 100M terms take at most 25 MiB when
+/// every page is touched.
+const BOOL_TERM_ORD_RESULTS_MAX_NUM_TERMS: usize = 100_000_000;
+/// Number of distinct evaluated input ordinals after which `PerTermOrd` switches from single-ord
+/// decoding to eager whole-SSTable-block evaluation. Keeps selective queries lazy while ensuring
+/// broad scans decompress each Zstd SSTable block at most once without a string cache.
+const EAGER_BLOCK_EVAL_THRESHOLD: usize = 16;
 /// Byte size of each lazily allocated [`TermOrdResults`] page.
 const MEMO_PAGE_SIZE: usize = 4_096;
 /// Number of [`MemoSlot`]s per page.
 const MEMO_PAGE_ELEMS: usize = MEMO_PAGE_SIZE / std::mem::size_of::<MemoSlot>();
+/// Number of 2-bit `Bool` memo slots per 4 KiB page.
+const BOOL_MEMO_PAGE_ELEMS: usize = MEMO_PAGE_SIZE * 4;
 // Keep `/` and `%` compiling to bit-shift and mask.
 const _: () = assert!(MEMO_PAGE_ELEMS.is_power_of_two());
+const _: () = assert!(BOOL_MEMO_PAGE_ELEMS.is_power_of_two());
 
 /// The value source of a jitexpr expression on a segment.
 ///
@@ -69,38 +85,123 @@ enum MemoSlot {
     Value(Option<u64>),
 }
 
+#[inline]
+fn encode_bool_slot(value: Option<u64>) -> u8 {
+    match value {
+        None => 0b01,
+        Some(0) => 0b10,
+        Some(1) => 0b11,
+        Some(other) => unreachable!("invalid Bool encoding: {other}"),
+    }
+}
+
+#[inline]
+fn decode_bool_slot(bits: u8) -> MemoSlot {
+    match bits {
+        0b00 => MemoSlot::Unknown,
+        0b01 => MemoSlot::Value(None),
+        0b10 => MemoSlot::Value(Some(0)),
+        0b11 => MemoSlot::Value(Some(1)),
+        _ => unreachable!(),
+    }
+}
+
+enum TermOrdStorage {
+    /// 16-byte [`MemoSlot`] per ordinal, lazily allocated in 4 KiB pages (`MEMO_PAGE_ELEMS`).
+    General(Box<[Option<Box<[MemoSlot; MEMO_PAGE_ELEMS]>>]>),
+    /// 2-bit slot per ordinal (`00`=Unknown, `01`=None, `10`=false, `11`=true), lazily allocated
+    /// in 4 KiB pages (`BOOL_MEMO_PAGE_ELEMS` = 16,384 ordinals per page).
+    Bool(Box<[Option<Box<[u8; MEMO_PAGE_SIZE]>>]>),
+}
+
 struct TermOrdResults {
     /// Directory of lazily allocated 4 KiB pages.
-    pages: Box<[Option<Box<[MemoSlot; MEMO_PAGE_ELEMS]>>]>,
+    storage: TermOrdStorage,
     /// Cached result for null inputs.
     no_value: MemoSlot,
+    /// Number of distinct non-null input ordinals evaluated so far.
+    num_evaluated: usize,
 }
 
 impl TermOrdResults {
-    fn new(num_terms: usize) -> TermOrdResults {
+    fn new(column_type: ColumnType, num_terms: usize) -> TermOrdResults {
+        let storage = if column_type == ColumnType::Bool {
+            TermOrdStorage::Bool(
+                vec![None; num_terms.div_ceil(BOOL_MEMO_PAGE_ELEMS)].into_boxed_slice(),
+            )
+        } else {
+            TermOrdStorage::General(
+                vec![None; num_terms.div_ceil(MEMO_PAGE_ELEMS)].into_boxed_slice(),
+            )
+        };
         TermOrdResults {
-            pages: vec![None; num_terms.div_ceil(MEMO_PAGE_ELEMS)].into_boxed_slice(),
+            storage,
             no_value: MemoSlot::Unknown,
+            num_evaluated: 0,
+        }
+    }
+
+    #[inline]
+    fn get_ord(&self, term_ord: u64) -> MemoSlot {
+        let idx = term_ord as usize;
+        match &self.storage {
+            TermOrdStorage::General(pages) => pages[idx / MEMO_PAGE_ELEMS]
+                .as_deref()
+                .map_or(MemoSlot::Unknown, |page| page[idx % MEMO_PAGE_ELEMS]),
+            TermOrdStorage::Bool(pages) => {
+                let Some(page) = pages[idx / BOOL_MEMO_PAGE_ELEMS].as_deref() else {
+                    return MemoSlot::Unknown;
+                };
+                let in_page = idx % BOOL_MEMO_PAGE_ELEMS;
+                let bits = (page[in_page >> 2] >> ((in_page & 3) << 1)) & 0b11;
+                decode_bool_slot(bits)
+            }
         }
     }
 
     #[inline]
     fn is_unknown(&self, term_ord: u64) -> bool {
-        let idx = term_ord as usize;
-        self.pages[idx / MEMO_PAGE_ELEMS]
-            .as_deref()
-            .is_none_or(|page| matches!(page[idx % MEMO_PAGE_ELEMS], MemoSlot::Unknown))
+        matches!(self.get_ord(term_ord), MemoSlot::Unknown)
     }
 
     #[inline]
-    fn get_or_create_page(&mut self, page_id: usize) -> &mut [MemoSlot; MEMO_PAGE_ELEMS] {
-        self.pages[page_id].get_or_insert_with(|| Box::new([MemoSlot::Unknown; MEMO_PAGE_ELEMS]))
+    fn get(&self, input_value: Option<u64>) -> MemoSlot {
+        match input_value {
+            Some(ord) => self.get_ord(ord),
+            None => self.no_value,
+        }
     }
 
     #[inline]
-    fn get_slot_mut(&mut self, term_ord: u64) -> &mut MemoSlot {
-        let idx = term_ord as usize;
-        &mut self.get_or_create_page(idx / MEMO_PAGE_ELEMS)[idx % MEMO_PAGE_ELEMS]
+    fn set(&mut self, input_value: Option<u64>, value: Option<u64>) {
+        let Some(ord) = input_value else {
+            self.no_value = MemoSlot::Value(value);
+            return;
+        };
+        let idx = ord as usize;
+        let was_unknown = match &mut self.storage {
+            TermOrdStorage::General(pages) => {
+                let page = pages[idx / MEMO_PAGE_ELEMS]
+                    .get_or_insert_with(|| Box::new([MemoSlot::Unknown; MEMO_PAGE_ELEMS]));
+                let slot = &mut page[idx % MEMO_PAGE_ELEMS];
+                let unknown = matches!(*slot, MemoSlot::Unknown);
+                *slot = MemoSlot::Value(value);
+                unknown
+            }
+            TermOrdStorage::Bool(pages) => {
+                let page = pages[idx / BOOL_MEMO_PAGE_ELEMS]
+                    .get_or_insert_with(|| Box::new([0u8; MEMO_PAGE_SIZE]));
+                let in_page = idx % BOOL_MEMO_PAGE_ELEMS;
+                let byte = &mut page[in_page >> 2];
+                let shift = (in_page & 3) << 1;
+                let unknown = ((*byte >> shift) & 0b11) == 0;
+                *byte = (*byte & !(0b11 << shift)) | (encode_bool_slot(value) << shift);
+                unknown
+            }
+        };
+        if was_unknown {
+            self.num_evaluated += 1;
+        }
     }
 
     /// Returns the memoized result for `input_value`, computing it with `eval` on first access.
@@ -110,23 +211,45 @@ impl TermOrdResults {
         input_value: Option<u64>,
         eval: impl FnOnce() -> Option<u64>,
     ) -> Option<u64> {
-        let slot: &mut MemoSlot = match input_value {
-            Some(ord) => self.get_slot_mut(ord),
-            None => &mut self.no_value,
-        };
-        if let MemoSlot::Value(val) = *slot {
+        if let MemoSlot::Value(val) = self.get(input_value) {
             return val;
         }
         let val = eval();
-        *slot = MemoSlot::Value(val);
+        self.set(input_value, val);
         val
     }
 
     fn clear(&mut self) {
-        for page in self.pages.iter_mut().flatten() {
-            page.fill(MemoSlot::Unknown);
+        match &mut self.storage {
+            TermOrdStorage::General(pages) => {
+                for page in pages.iter_mut().flatten() {
+                    page.fill(MemoSlot::Unknown);
+                }
+            }
+            TermOrdStorage::Bool(pages) => {
+                for page in pages.iter_mut().flatten() {
+                    page.fill(0);
+                }
+            }
         }
         self.no_value = MemoSlot::Unknown;
+        self.num_evaluated = 0;
+    }
+
+    #[cfg(test)]
+    fn num_pages(&self) -> usize {
+        match &self.storage {
+            TermOrdStorage::General(pages) => pages.len(),
+            TermOrdStorage::Bool(pages) => pages.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn num_allocated_pages(&self) -> usize {
+        match &self.storage {
+            TermOrdStorage::General(pages) => pages.iter().filter(|p| p.is_some()).count(),
+            TermOrdStorage::Bool(pages) => pages.iter().filter(|p| p.is_some()).count(),
+        }
     }
 }
 
@@ -164,11 +287,15 @@ fn expect_dictionary_encoded(inputs: &mut [InputColumn]) -> &mut DictionaryEncod
     }
 }
 
-fn select_evaluation(inputs: &[InputColumn], max_num_terms: usize) -> Evaluation {
+fn select_evaluation(
+    inputs: &[InputColumn],
+    column_type: ColumnType,
+    max_num_terms: usize,
+) -> Evaluation {
     match inputs {
         [input] => match input.as_dictionary_encoded() {
             Some(values) if values.num_terms() <= max_num_terms => {
-                Evaluation::PerTermOrd(TermOrdResults::new(values.num_terms()))
+                Evaluation::PerTermOrd(TermOrdResults::new(column_type, values.num_terms()))
             }
             // Not a dictionary-encoded text input, or a large dictionary.
             _ => Evaluation::PerDoc,
@@ -192,7 +319,12 @@ impl JitExprValueSource {
             assert_eq!(compiled_input.r#type, input.var_type());
         }
         let num_inputs = inputs.len();
-        let evaluation = select_evaluation(&inputs, TERM_ORD_RESULTS_MAX_NUM_TERMS);
+        let max_num_terms = if column_type == ColumnType::Bool {
+            BOOL_TERM_ORD_RESULTS_MAX_NUM_TERMS
+        } else {
+            TERM_ORD_RESULTS_MAX_NUM_TERMS
+        };
+        let evaluation = select_evaluation(&inputs, column_type, max_num_terms);
         JitExprValueSource {
             compiled_fn,
             column_type,
@@ -222,6 +354,33 @@ impl JitExprValueSource {
             Evaluation::PerTermOrd(results) => {
                 let input = expect_dictionary_encoded(inputs);
                 let term_ord = input.first_value(doc);
+                if let MemoSlot::Value(val) = results.get(term_ord) {
+                    return val;
+                }
+                if results.num_evaluated >= EAGER_BLOCK_EVAL_THRESHOLD {
+                    if let Some(ord) = term_ord {
+                        // Amortize Zstd SSTable block decompression across every term in the block
+                        // directly into `TermOrdResults`, avoiding string-cache thrashing on large
+                        // dictionaries.
+                        input.for_each_term_in_block(ord, |block_ord, term_str| {
+                            if results.is_unknown(block_ord) {
+                                let val = unsafe {
+                                    eval_single_value(
+                                        compiled_fn,
+                                        args,
+                                        term_dictionary,
+                                        VariableValue::from(term_str),
+                                    )
+                                };
+                                results.set(Some(block_ord), val);
+                            }
+                        });
+                        let MemoSlot::Value(val) = results.get(Some(ord)) else {
+                            unreachable!("block containing `ord` must have populated `ord`");
+                        };
+                        return val;
+                    }
+                }
                 results.get_or_eval(term_ord, || {
                     let value = input.decode_single_str(term_ord);
                     // SAFETY: `PerTermOrd` is only selected for a single `Str` input (see `new`).
@@ -291,16 +450,44 @@ impl ValueSource for JitExprValueSource {
         match evaluation {
             Evaluation::PerTermOrd(results) => {
                 let input = expect_dictionary_encoded(inputs);
-                input.load_block_ords(docs, |ord| results.is_unknown(ord));
-                for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
-                    let value_opt = results.get_or_eval(term_ord, || {
-                        let value = input.get_decoded_str(term_ord);
-                        // SAFETY: `PerTermOrd` is only selected for a single `Str` input.
-                        unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
-                    });
-                    if let Some(value) = value_opt {
-                        values.push(value);
-                        docids.push(doc);
+                if results.num_evaluated >= EAGER_BLOCK_EVAL_THRESHOLD {
+                    if input.collect_missing_block_ords(docs, |ord| results.is_unknown(ord)) {
+                        input.for_each_term_in_collected_blocks(|block_ord, term_str| {
+                            if results.is_unknown(block_ord) {
+                                let val = unsafe {
+                                    eval_single_value(
+                                        compiled_fn,
+                                        args,
+                                        term_dictionary,
+                                        VariableValue::from(term_str),
+                                    )
+                                };
+                                results.set(Some(block_ord), val);
+                            }
+                        });
+                    }
+                    for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
+                        let value_opt = results.get_or_eval(term_ord, || {
+                            let value = input.get_decoded_str(term_ord);
+                            unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
+                        });
+                        if let Some(value) = value_opt {
+                            values.push(value);
+                            docids.push(doc);
+                        }
+                    }
+                } else {
+                    input.load_block_ords(docs, |ord| results.is_unknown(ord));
+                    for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
+                        let value_opt = results.get_or_eval(term_ord, || {
+                            let value = input.get_decoded_str(term_ord);
+                            // SAFETY: `PerTermOrd` is only selected for a single `Str` input.
+                            unsafe { eval_single_value(compiled_fn, args, term_dictionary, value) }
+                        });
+                        if let Some(value) = value_opt {
+                            values.push(value);
+                            docids.push(doc);
+                        }
                     }
                 }
             }
@@ -364,6 +551,69 @@ impl ValueSource for JitExprValueSource {
             return None;
         }
         Some(&self.term_dictionary)
+    }
+
+    fn supports_deferred_single_dict_str(&self) -> bool {
+        self.column_type == ColumnType::Str
+            && matches!(self.inputs.as_slice(), [input] if input.as_dictionary_encoded().is_some())
+    }
+
+    fn as_deferred_single_dict_str(&mut self) -> Option<&mut dyn DeferredSingleDictStr> {
+        if self.supports_deferred_single_dict_str() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl DeferredSingleDictStr for JitExprValueSource {
+    fn input_column(&self) -> &Column<u64> {
+        self.inputs[0]
+            .as_dictionary_encoded()
+            .expect("`DeferredSingleDictStr` requires a single dictionary-encoded text input")
+            .term_ords_column()
+    }
+
+    fn input_num_terms(&self) -> u64 {
+        self.inputs[0]
+            .as_dictionary_encoded()
+            .expect("`DeferredSingleDictStr` requires a single dictionary-encoded text input")
+            .num_terms() as u64
+    }
+
+    fn eval_sorted_input_ords(
+        &mut self,
+        sorted_input_ords: &[u64],
+        cb: &mut dyn FnMut(u64, Option<&str>),
+    ) -> io::Result<()> {
+        debug_assert_eq!(self.column_type, ColumnType::Str);
+        let JitExprValueSource {
+            compiled_fn,
+            inputs,
+            ..
+        } = self;
+        let input = inputs[0]
+            .as_dictionary_encoded()
+            .expect("`DeferredSingleDictStr` requires a single dictionary-encoded text input");
+        input.for_each_sorted_ord(sorted_input_ords, |ord, term_str| {
+            let arg = [VariableValue::from(term_str)];
+            // SAFETY: `supports_deferred_single_dict_str` guarantees a single `Str` input and a
+            // `Str` output. `term_str` stays live for the duration of `call` and `cb`.
+            let result = unsafe { compiled_fn.call(&arg) };
+            let out_str = unsafe { result.as_str() };
+            cb(ord, out_str);
+        })
+    }
+
+    fn eval_null_input(&mut self, cb: &mut dyn FnMut(Option<&str>)) {
+        debug_assert_eq!(self.column_type, ColumnType::Str);
+        let arg = [VariableValue::none()];
+        // SAFETY: `supports_deferred_single_dict_str` guarantees a single `Str` input and a `Str`
+        // output.
+        let result = unsafe { self.compiled_fn.call(&arg) };
+        let out_str = unsafe { result.as_str() };
+        cb(out_str);
     }
 }
 
@@ -670,12 +920,19 @@ mod tests {
         // At and above the dictionary size limit (`small` has 3 distinct terms: "a", "b", "c").
         let single_text = open_value_source(&small, "(UPPER label)");
         assert!(matches!(
-            select_evaluation(&single_text.inputs, 3),
+            select_evaluation(&single_text.inputs, ColumnType::Str, 3),
             Evaluation::PerTermOrd(_)
         ));
         assert!(matches!(
-            select_evaluation(&single_text.inputs, 2),
+            select_evaluation(&single_text.inputs, ColumnType::Str, 2),
             Evaluation::PerDoc
+        ));
+        assert!(matches!(
+            select_evaluation(&single_text.inputs, ColumnType::Bool, 3),
+            Evaluation::PerTermOrd(TermOrdResults {
+                storage: TermOrdStorage::Bool(_),
+                ..
+            })
         ));
     }
 
@@ -786,7 +1043,7 @@ mod tests {
         assert!(memoized.inputs[0].is_cached_terms());
         // Pages are lazily allocated: none allocated before the first non-null lookup.
         if let Evaluation::PerTermOrd(ref results) = memoized.evaluation {
-            assert!(results.pages.iter().all(Option::is_none));
+            assert_eq!(results.num_allocated_pages(), 0);
         }
         let mut per_doc = open_value_source(&index, "(UPPER label)");
         per_doc.evaluation = Evaluation::PerDoc;
@@ -816,9 +1073,79 @@ mod tests {
         assert_eq!(terms(&memoized, &all_ords), terms(&per_doc, &all_ords));
         // Only touched 256-slot pages (0, 1, 3, 5 out of 6) should be allocated.
         if let Evaluation::PerTermOrd(ref results) = memoized.evaluation {
-            let allocated = results.pages.iter().filter(|p| p.is_some()).count();
-            assert_eq!(allocated, 4);
-            assert_eq!(results.pages.len(), 6);
+            assert_eq!(results.num_allocated_pages(), 4);
+            assert_eq!(results.num_pages(), 6);
+        }
+    }
+
+    #[test]
+    fn test_bool_term_ord_results_packed_storage_and_eager_block_eval() {
+        // Direct unit test of 2-bit packed `Bool` storage across page boundaries.
+        let mut results = TermOrdResults::new(ColumnType::Bool, BOOL_MEMO_PAGE_ELEMS * 2 + 7);
+        assert_eq!(results.num_pages(), 3);
+        assert_eq!(results.num_allocated_pages(), 0);
+        let probes: [(u64, Option<u64>); 7] = [
+            (0, None),
+            (1, Some(0)),
+            (2, Some(1)),
+            (3, None),
+            (BOOL_MEMO_PAGE_ELEMS as u64 - 1, Some(1)),
+            (BOOL_MEMO_PAGE_ELEMS as u64, Some(0)),
+            ((BOOL_MEMO_PAGE_ELEMS * 2 + 6) as u64, Some(1)),
+        ];
+        for &(ord, val) in &probes {
+            assert!(results.is_unknown(ord));
+            results.set(Some(ord), val);
+            assert!(!results.is_unknown(ord));
+        }
+        assert_eq!(results.num_evaluated, probes.len());
+        assert_eq!(results.num_allocated_pages(), 3);
+        for &(ord, expected) in &probes {
+            assert!(matches!(results.get(Some(ord)), MemoSlot::Value(v) if v == expected));
+        }
+        results.clear();
+        assert_eq!(results.num_evaluated, 0);
+        for &(ord, _) in &probes {
+            assert!(results.is_unknown(ord));
+        }
+
+        // End-to-end `eval_single_doc` over a >1024-term cached dictionary past
+        // `EAGER_BLOCK_EVAL_THRESHOLD` (matching `JitExprPredicate`'s hot path).
+        let mut schema_builder = Schema::builder();
+        let label = schema_builder.add_text_field("label", STRING | FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_with_num_threads(1, 50_000_000).unwrap();
+        for i in 0..1_500u32 {
+            let val = if i % 3 == 0 {
+                format!("https://a.com/v1/ep{i}")
+            } else {
+                format!("plain-{i}")
+            };
+            writer.add_document(doc!(label => val)).unwrap();
+        }
+        writer.add_document(doc!()).unwrap();
+        writer.commit().unwrap();
+
+        let expr = r#"(IS_NOT_NULL (REGEXP_EXTRACT label "https://[^/]+/v1/(ep\\d+)" 1u64))"#;
+        let mut memoized = open_value_source(&index, expr);
+        assert!(matches!(
+            memoized.evaluation,
+            Evaluation::PerTermOrd(TermOrdResults {
+                storage: TermOrdStorage::Bool(_),
+                ..
+            })
+        ));
+        let mut per_doc = open_value_source(&index, expr);
+        per_doc.evaluation = Evaluation::PerDoc;
+
+        // Visit docs in scattered order so eager whole-block eval triggers after 16 misses.
+        for step in 0..200u32 {
+            let doc = (step * 37) % 1_501;
+            assert_eq!(
+                memoized.eval_single_doc(doc),
+                per_doc.eval_single_doc(doc),
+                "doc {doc}"
+            );
         }
     }
 
@@ -843,7 +1170,7 @@ mod tests {
         assert_eq!(cardinality, Cardinality::Full);
         assert_eq!(values, vec![1, 1]);
         if let Evaluation::PerTermOrd(ref results) = source.evaluation {
-            assert!(results.pages.is_empty());
+            assert_eq!(results.num_pages(), 0);
         }
     }
 

@@ -544,6 +544,82 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         }
     }
 
+    /// Returns `(block_id, first_ordinal)` for the SSTable block containing `ord`, or `None` if
+    /// `ord` is out of bounds (`ord >= self.num_terms`).
+    pub fn locate_block(&self, ord: TermOrdinal) -> Option<(u64, TermOrdinal)> {
+        if ord >= self.num_terms {
+            return None;
+        }
+        let (block_addr, block_id) = self.sstable_index.get_and_locate_with_ord(ord);
+        Some((block_id, block_addr.first_ordinal))
+    }
+
+    /// Decodes every term in the SSTable block containing `ord`, invoking `cb(term_ord, term)` in
+    /// ascending ordinal order.
+    ///
+    /// Returns `Ok(false)` if `ord` is out of bounds (`ord >= self.num_terms`).
+    pub fn for_each_term_in_block(
+        &self,
+        ord: TermOrdinal,
+        mut cb: impl FnMut(TermOrdinal, &[u8]),
+    ) -> io::Result<bool> {
+        if ord >= self.num_terms {
+            return Ok(false);
+        }
+        let block_addr = self.sstable_index.get_block_with_ord(ord);
+        let mut current_ord = block_addr.first_ordinal;
+        let mut reader = self.sstable_delta_reader_block(block_addr)?;
+        let mut bytes = Vec::new();
+        while reader.advance()? {
+            bytes.truncate(reader.common_prefix_len());
+            bytes.extend_from_slice(reader.suffix());
+            cb(current_ord, &bytes);
+            current_ord += 1;
+        }
+        Ok(true)
+    }
+
+    /// Decodes every term in each distinct SSTable block containing at least one ordinal from
+    /// sorted `ords`, invoking `cb(term_ord, term)` once per term in ascending ordinal order.
+    ///
+    /// Returns `Ok(false)` if any ordinal in `ords` is out of bounds (`>= self.num_terms`).
+    pub fn for_each_term_in_blocks(
+        &self,
+        ords: &[TermOrdinal],
+        mut cb: impl FnMut(TermOrdinal, &[u8]),
+    ) -> io::Result<bool> {
+        assert!(ords.is_sorted());
+        let mut bytes = Vec::new();
+        let mut next_block_start: u64 = 0;
+        let mut has_prev_block = false;
+        for &ord in ords {
+            if ord >= self.num_terms {
+                return Ok(false);
+            }
+            if has_prev_block && ord < next_block_start {
+                continue;
+            }
+            let (block_addr, block_id) = self.sstable_index.get_and_locate_with_ord(ord);
+            let mut current_ord = block_addr.first_ordinal;
+            next_block_start = self
+                .sstable_index
+                .get_block(block_id + 1)
+                .map(|next| next.first_ordinal)
+                .unwrap_or(self.num_terms);
+            has_prev_block = true;
+
+            let mut reader = self.sstable_delta_reader_block(block_addr)?;
+            bytes.clear();
+            while reader.advance()? {
+                bytes.truncate(reader.common_prefix_len());
+                bytes.extend_from_slice(reader.suffix());
+                cb(current_ord, &bytes);
+                current_ord += 1;
+            }
+        }
+        Ok(true)
+    }
+
     /// Returns the number of terms in the dictionary.
     pub fn term_info_from_ord(&self, term_ord: TermOrdinal) -> io::Result<Option<TSSTable::Value>> {
         // find block in which the term would be
@@ -1167,5 +1243,67 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 3); // 0FFFF, 1FFFF, 2FFFF — the dictionary stops below 3FFFF
+    }
+
+    #[test]
+    fn test_for_each_term_in_block_and_blocks() {
+        let (dic, _slice) = make_test_sstable();
+        let num_terms = dic.num_terms() as u64;
+
+        // Out-of-bounds ordinal returns Ok(false).
+        let mut count = 0;
+        assert!(
+            !dic.for_each_term_in_block(num_terms, |_, _| count += 1)
+                .unwrap()
+        );
+        assert_eq!(count, 0);
+
+        // Single block contains the requested ordinal and yields valid, contiguous (ord, key)
+        // pairs.
+        let mut block_entries = Vec::new();
+        assert!(
+            dic.for_each_term_in_block(1000, |ord, key| {
+                block_entries.push((ord, key.to_vec()));
+            })
+            .unwrap()
+        );
+        assert!(!block_entries.is_empty());
+        assert!(block_entries.iter().any(|(ord, _)| *ord == 1000));
+        for (idx, (ord, key)) in block_entries.iter().enumerate() {
+            assert_eq!(*ord, block_entries[0].0 + idx as u64);
+            assert_eq!(key, &format!("{ord:05X}").into_bytes());
+        }
+
+        // Multiple ordinals in the same block plus another block: each block visited once,
+        // strictly ascending ordinals, no duplicates.
+        let target_ords = [0, 1, 2, 1000, 1000, num_terms - 1];
+        let mut multi_entries = Vec::new();
+        assert!(
+            dic.for_each_term_in_blocks(&target_ords, |ord, key| {
+                multi_entries.push((ord, key.to_vec()));
+            })
+            .unwrap()
+        );
+        for pair in multi_entries.windows(2) {
+            assert!(pair[0].0 < pair[1].0);
+        }
+        for &target in &target_ords {
+            assert!(multi_entries.iter().any(|(ord, _)| *ord == target));
+        }
+        for (ord, key) in &multi_entries {
+            assert_eq!(key, &format!("{ord:05X}").into_bytes());
+        }
+
+        // Empty slice succeeds with no callbacks; out-of-bounds fails.
+        let mut empty_count = 0;
+        assert!(
+            dic.for_each_term_in_blocks(&[], |_, _| empty_count += 1)
+                .unwrap()
+        );
+        assert_eq!(empty_count, 0);
+        assert!(
+            !dic.for_each_term_in_blocks(&[0, num_terms], |_, _| {})
+                .unwrap()
+        );
     }
 }

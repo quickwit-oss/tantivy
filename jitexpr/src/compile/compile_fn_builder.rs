@@ -8,11 +8,11 @@ use cranelift::codegen::ir::{MemFlagsData, UserFuncName};
 use cranelift::prelude::*;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Module, ModuleError, default_libcall_names};
-use regex::Regex;
 
 use super::compiled_fn::JitEntry;
 use super::{
-    CompileError, CompiledFn, LoweringContext, TypedExpr, TypedExprAst, TypedLiteral, TypedVariable,
+    CompileError, CompiledFn, CompiledRegex, LoweringContext, TypedExpr, TypedExprAst,
+    TypedLiteral, TypedVariable,
 };
 use crate::ast::{InferredTypeSet, Literal, UntypedExpr, strip_unused_regexp_captures};
 use crate::functions::{SharedRegexMatches, declare_native_functions, register_jit_symbols};
@@ -21,7 +21,7 @@ use crate::types::{SafeF64, VarType};
 pub(crate) struct CompileFnBuilder<'types, 'names> {
     variable_types: &'types HashMap<&'names str, VarType>,
     input_vars: Vec<TypedVariable>,
-    regexes: Vec<Arc<Regex>>,
+    regexes: Vec<Arc<CompiledRegex>>,
 }
 
 struct LoweredFunction {
@@ -79,11 +79,11 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
     }
 
     /// Interns a compiled `REGEXP_EXTRACT` pattern so duplicate patterns within an expression
-    /// compile once and share a single per-context `CaptureLocations` buffer.
+    /// compile once and share a single per-context regex state slot.
     pub(crate) fn intern_regex(
         &mut self,
         pattern: &str,
-    ) -> Result<(usize, Arc<Regex>), CompileError> {
+    ) -> Result<(usize, Arc<CompiledRegex>), CompileError> {
         if let Some((id, regex)) = self
             .regexes
             .iter()
@@ -92,12 +92,7 @@ impl<'types, 'names> CompileFnBuilder<'types, 'names> {
         {
             return Ok((id, Arc::clone(regex)));
         }
-        let regex = Arc::new(
-            Regex::new(pattern).map_err(|source| CompileError::InvalidRegex {
-                pattern: pattern.to_string(),
-                source,
-            })?,
-        );
+        let regex = Arc::new(CompiledRegex::new(pattern)?);
         let id = self.regexes.len();
         self.regexes.push(Arc::clone(&regex));
         Ok((id, regex))
