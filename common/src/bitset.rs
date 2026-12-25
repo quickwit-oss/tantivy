@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::iter::FusedIterator;
 use std::{fmt, io};
 
 use ownedbytes::OwnedBytes;
@@ -345,19 +346,136 @@ pub struct ReadOnlyBitSet {
 pub fn intersect_bitsets(left: &ReadOnlyBitSet, other: &ReadOnlyBitSet) -> ReadOnlyBitSet {
     assert_eq!(left.max_value(), other.max_value());
     assert_eq!(left.data.len(), other.data.len());
-    let union_tinyset_it = left
-        .iter_tinysets()
-        .zip(other.iter_tinysets())
-        .map(|(left_tinyset, right_tinyset)| left_tinyset.intersect(right_tinyset));
-    let mut output_dataset: Vec<u8> = Vec::with_capacity(left.data.len());
-    for tinyset in union_tinyset_it {
-        output_dataset.extend_from_slice(&tinyset.into_bytes());
-    }
+    let output_dataset: Vec<u8> = left
+        .data
+        .iter()
+        .zip(other.data.iter())
+        .map(|(&a, &b)| a & b)
+        .collect();
     ReadOnlyBitSet {
         data: OwnedBytes::new(output_dataset),
         max_value: left.max_value(),
     }
 }
+
+struct ReadOnlyBitSetIter<'a> {
+    chunks: std::slice::Iter<'a, [u8; 8]>,
+    current: TinySet,
+    chunk_base: u32,
+    tail: TinySet,
+}
+
+impl<'a> ReadOnlyBitSetIter<'a> {
+    #[inline]
+    fn new(bitset: &'a ReadOnlyBitSet) -> Self {
+        let all_chunks = bitset.data.as_chunks::<8>().0;
+        let max_buckets = num_buckets(bitset.max_value) as usize;
+        let valid_chunks = &all_chunks[..all_chunks.len().min(max_buckets)];
+        if valid_chunks.is_empty() {
+            return Self {
+                chunks: [].iter(),
+                current: TinySet::EMPTY,
+                chunk_base: 0,
+                tail: TinySet::EMPTY,
+            };
+        }
+        let rem = bitset.max_value % 64;
+        let needs_tail_mask = rem != 0 && valid_chunks.len() == max_buckets;
+        if needs_tail_mask {
+            let last_masked = TinySet::deserialize(valid_chunks[valid_chunks.len() - 1])
+                .intersect(TinySet::range_lower(rem));
+            if valid_chunks.len() == 1 {
+                Self {
+                    chunks: [].iter(),
+                    current: last_masked,
+                    chunk_base: 0,
+                    tail: TinySet::EMPTY,
+                }
+            } else {
+                Self {
+                    chunks: valid_chunks[1..valid_chunks.len() - 1].iter(),
+                    current: TinySet::deserialize(valid_chunks[0]),
+                    chunk_base: 0,
+                    tail: last_masked,
+                }
+            }
+        } else {
+            Self {
+                chunks: valid_chunks[1..].iter(),
+                current: TinySet::deserialize(valid_chunks[0]),
+                chunk_base: 0,
+                tail: TinySet::EMPTY,
+            }
+        }
+    }
+
+    #[inline]
+    fn next_chunk(&mut self) -> bool {
+        for &chunk in self.chunks.by_ref() {
+            self.chunk_base += 64;
+            let tinyset = TinySet::deserialize(chunk);
+            if !tinyset.is_empty() {
+                self.current = tinyset;
+                return true;
+            }
+        }
+        if !self.tail.is_empty() {
+            self.chunk_base += 64;
+            self.current = std::mem::replace(&mut self.tail, TinySet::EMPTY);
+            return true;
+        }
+        false
+    }
+}
+
+impl Iterator for ReadOnlyBitSetIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.current.is_empty() && !self.next_chunk() {
+            return None;
+        }
+        let lowest = self.current.0.trailing_zeros();
+        self.current.0 &= self.current.0 - 1;
+        Some(self.chunk_base + lowest)
+    }
+
+    #[inline]
+    fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+    where F: FnMut(B, u32) -> B {
+        while let Some(lowest) = self.current.pop_lowest() {
+            accum = f(accum, self.chunk_base + lowest);
+        }
+        for &chunk in self.chunks {
+            self.chunk_base += 64;
+            let mut tinyset = TinySet::deserialize(chunk);
+            while let Some(lowest) = tinyset.pop_lowest() {
+                accum = f(accum, self.chunk_base + lowest);
+            }
+        }
+        if !self.tail.is_empty() {
+            self.chunk_base += 64;
+            let mut tinyset = self.tail;
+            while let Some(lowest) = tinyset.pop_lowest() {
+                accum = f(accum, self.chunk_base + lowest);
+            }
+        }
+        accum
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.current.len() as usize
+            + self
+                .chunks
+                .map(|&chunk| TinySet::deserialize(chunk).len() as usize)
+                .sum::<usize>()
+            + self.tail.len() as usize
+    }
+}
+
+impl FusedIterator for ReadOnlyBitSetIter<'_> {}
 
 impl ReadOnlyBitSet {
     pub fn open(data: OwnedBytes) -> Self {
@@ -387,15 +505,7 @@ impl ReadOnlyBitSet {
     /// Iterate over the positions of the elements.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.iter_tinysets()
-            .enumerate()
-            .flat_map(move |(chunk_num, tinyset)| {
-                let chunk_base_val = chunk_num as u32 * 64;
-                tinyset
-                    .into_iter()
-                    .map(move |val| val + chunk_base_val)
-                    .take_while(move |doc| *doc < self.max_value)
-            })
+        ReadOnlyBitSetIter::new(self)
     }
 
     /// Returns true iff the elements is in the `BitSet`.
@@ -443,7 +553,7 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
-    use super::{BitSet, ReadOnlyBitSet, TinySet};
+    use super::{BitSet, ReadOnlyBitSet, TinySet, intersect_bitsets};
 
     #[test]
     fn test_read_serialized_bitset_full_multi() {
@@ -534,6 +644,122 @@ mod tests {
             bitset.serialize(&mut out).unwrap();
             let bitset = ReadOnlyBitSet::open(OwnedBytes::new(out));
             assert_eq!(bitset.len(), 0);
+        }
+    }
+
+    #[test]
+    fn test_read_only_bitset_iter_boundaries() {
+        for max_value in [0u32, 1, 2, 63, 64, 65, 127, 128, 129, 255, 256, 257] {
+            // Empty bitset.
+            let empty = ReadOnlyBitSet::from(&BitSet::with_max_value(max_value));
+            assert_eq!(empty.iter().collect::<Vec<_>>(), Vec::<u32>::new());
+            assert_eq!(empty.iter().count(), 0);
+            let mut it = empty.iter();
+            assert_eq!(it.next(), None);
+            assert_eq!(it.next(), None);
+
+            // Full bitset.
+            let full = ReadOnlyBitSet::from(&BitSet::with_max_value_and_full(max_value));
+            let expected: Vec<u32> = (0..max_value).collect();
+            assert_eq!(full.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(full.iter().count(), expected.len());
+            let mut folded = Vec::new();
+            full.iter().for_each(|v| folded.push(v));
+            assert_eq!(folded, expected);
+
+            // Sparse bitset with empty intermediate buckets and boundary bits.
+            let mut sparse_bs = BitSet::with_max_value(max_value);
+            let mut expected_sparse = Vec::new();
+            for &el in &[0, 63, 64, 127, 128, max_value.saturating_sub(1)] {
+                if el < max_value && sparse_bs.insert(el) {
+                    expected_sparse.push(el);
+                }
+            }
+            expected_sparse.sort_unstable();
+            let sparse = ReadOnlyBitSet::from(&sparse_bs);
+            assert_eq!(sparse.iter().collect::<Vec<_>>(), expected_sparse);
+            assert_eq!(sparse.iter().count(), expected_sparse.len());
+
+            // Partial next() followed by fold() and count().
+            for skip in 0..=expected_sparse.len() {
+                let mut it_fold = sparse.iter();
+                let mut collected = Vec::new();
+                for _ in 0..skip {
+                    if let Some(v) = it_fold.next() {
+                        collected.push(v);
+                    }
+                }
+                let remaining_by_fold = it_fold.fold(Vec::new(), |mut acc, v| {
+                    acc.push(v);
+                    acc
+                });
+                collected.extend(remaining_by_fold);
+                assert_eq!(collected, expected_sparse);
+
+                let mut it_count = sparse.iter();
+                for _ in 0..skip {
+                    it_count.next();
+                }
+                assert_eq!(it_count.count(), expected_sparse.len() - skip);
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_only_bitset_iter_dirty_padding_and_extra_chunks() {
+        // Construct raw buffers with all bits set (including padding bits >= max_value
+        // and extra trailing chunks) to verify bounds clamping.
+        for max_value in [0u32, 1, 5, 63, 64, 65, 127, 128, 129] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&max_value.to_le_bytes());
+            // 4 chunks (256 bits) all set to 1.
+            buf.extend_from_slice(&[0xffu8; 32]);
+            let ro = ReadOnlyBitSet::open(OwnedBytes::new(buf));
+            let expected: Vec<u32> = (0..max_value).collect();
+            assert_eq!(ro.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(ro.iter().count(), expected.len());
+            let folded = ro.iter().fold(Vec::new(), |mut acc, v| {
+                acc.push(v);
+                acc
+            });
+            assert_eq!(folded, expected);
+        }
+
+        // Shorter buffer than num_buckets(max_value): only available chunks are iterated.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&200u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        let ro = ReadOnlyBitSet::open(OwnedBytes::new(buf));
+        assert_eq!(ro.iter().collect::<Vec<_>>(), vec![0, 65]);
+        assert_eq!(ro.iter().count(), 2);
+    }
+
+    #[test]
+    fn test_intersect_bitsets_boundaries() {
+        for max_value in [0u32, 1, 63, 64, 65, 129, 300, 1000] {
+            let left_els = sample_with_seed(max_value, 0.5, 11);
+            let right_els = sample_with_seed(max_value, 0.5, 22);
+            let mut left_bs = BitSet::with_max_value(max_value);
+            let mut right_bs = BitSet::with_max_value(max_value);
+            for &el in &left_els {
+                left_bs.insert(el);
+            }
+            for &el in &right_els {
+                right_bs.insert(el);
+            }
+            let left_ro = ReadOnlyBitSet::from(&left_bs);
+            let right_ro = ReadOnlyBitSet::from(&right_bs);
+            let intersected = intersect_bitsets(&left_ro, &right_ro);
+
+            let right_set: HashSet<u32> = right_els.into_iter().collect();
+            let expected: Vec<u32> = left_els
+                .into_iter()
+                .filter(|el| right_set.contains(el))
+                .collect();
+            assert_eq!(intersected.max_value(), max_value);
+            assert_eq!(intersected.len(), expected.len());
+            assert_eq!(intersected.iter().collect::<Vec<_>>(), expected);
         }
     }
 
