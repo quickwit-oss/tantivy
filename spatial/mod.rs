@@ -12,7 +12,6 @@
 //! https://proj.org/en/stable/operations/projections/s2.html
 //! https://s2geometry.io/resources/earthcube.html
 
-pub mod boundary_tree;
 pub mod cell_index_reader;
 pub mod cell_union;
 pub mod clip_options;
@@ -26,7 +25,6 @@ pub mod covering;
 pub mod crossings;
 pub mod delta;
 pub mod distance;
-mod distance_boundary;
 mod distance_bounds;
 mod distance_tree;
 pub mod edge_crosser;

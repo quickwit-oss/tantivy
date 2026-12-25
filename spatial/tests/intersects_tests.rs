@@ -2,6 +2,7 @@ use common::CountingWriter;
 
 use super::*;
 use crate::spatial::covering::{crossing_parity, split_edges};
+use crate::spatial::distance::Distance;
 use crate::spatial::edge_crosser::EdgeCrosser;
 use crate::spatial::edge_reader::EdgeReader;
 use crate::spatial::edge_writer::EdgeWriter;
@@ -51,7 +52,15 @@ impl<S: Surface> Fixture<S> {
         CellIndexReader::open_with_doc_ids(&self.cells, &self.doc_ids).unwrap()
     }
 
-    fn check(&self, query: &Intersects<S>, expected: &[u32]) {
+    fn check(&self, query: &Intersects<S>, expected: &[u32])
+    where S: Clone {
+        let near = (S::DIMENSIONS == 3).then(|| {
+            Distance::new(
+                query.query_edges.set.clone(),
+                2.0_f64.powi(-60),
+                CovererOptions::default(),
+            )
+        });
         let max_doc = self.sets.len() as u32;
         let all = BitSet::with_max_value_and_full(max_doc);
         let mut without_first = all.clone();
@@ -74,6 +83,10 @@ impl<S: Surface> Fixture<S> {
                 let first = query.search_inner(&reader, terms_filter, &mut resolver, max_doc, true);
                 assert_eq!(first.len(), wanted.len().min(1));
                 assert!((0..max_doc).all(|doc| !first.contains(doc) || hits.contains(doc)));
+                if let Some(near) = &near {
+                    let within = near.search(&reader, terms_filter, &mut resolver, max_doc);
+                    assert!(wanted.iter().all(|&doc| within.contains(doc)));
+                }
                 let actual: Vec<_> = (0..max_doc).filter(|&doc| hits.contains(doc)).collect();
                 assert_eq!(actual, wanted, "sidecar {sidecar}, filter {terms_filter:?}");
             }
@@ -429,6 +442,10 @@ fn test_interior_ranges_clear_the_padded_rim() {
 
 #[test]
 fn test_closed_arcs_use_represented_directions() {
+    use crate::spatial::distance_bounds::{discovery_distance, EdgeBall};
+    use crate::spatial::s1chord_angle::S1ChordAngle;
+
+    let discovery = discovery_distance(S1ChordAngle::from_radians(2.0_f64.powi(-60)));
     let x = [1.0, 0.0, 0.0];
     let y = [0.0, 1.0, 0.0];
     let z = [0.0, 0.0, 1.0];
@@ -445,6 +462,7 @@ fn test_closed_arcs_use_represented_directions() {
         (x, y, p, z, true),
         (x, y, opposite, z, false),
         (x, near, y, y, true),
+        (west, east, x, x, true),
         (x, near, opposite, opposite, false),
         // Both arcs straddle the other's great circle, but they can
         // cross it at opposite ends of a diameter.
@@ -455,6 +473,12 @@ fn test_closed_arcs_use_represented_directions() {
             for (s, t) in [(c, d), (d, c)] {
                 assert_eq!(S2EdgeCrosser::new(&u, &v).intersects(&s, &t), expected);
                 assert_eq!(S2EdgeCrosser::new(&s, &t).intersects(&u, &v), expected);
+                if expected {
+                    let a = EdgeBall::new(u, v);
+                    let b = EdgeBall::new(s, t);
+                    assert!(!a.disjoint(&EdgeBall::new(s, t).expanded(discovery)));
+                    assert!(!b.disjoint(&a.expanded(discovery)));
+                }
             }
         }
     }

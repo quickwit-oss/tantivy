@@ -42,8 +42,7 @@ impl<S: Surface> Ord for CoveringCell<S> {
     }
 }
 
-/// Distribute query edges among the four padded child quadrants. The distance flood needs
-/// boundary cells even where the index is empty, so this step does not check index ranges.
+/// Distribute query edges among the four padded child quadrants.
 pub(crate) fn split_edges<S: Surface>(
     pcell: &S2PaddedCell<S>,
     edges: &[u32],

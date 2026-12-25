@@ -451,6 +451,44 @@ mod tests {
     }
 
     #[test]
+    fn test_inherited_rejection_outside_the_parent_cap() {
+        // The child cap reaches past the parent cap, but the padded
+        // child cell does not. The first point keeps the parent in play.
+        // The second is in the protruding part of the child cap.
+        let a = Sphere::face_uv_to_point(0, -0.5, -0.5);
+        let b = Sphere::face_uv_to_point(0, 1.10, 1.11);
+        let parent = S2CellId::from_face(0);
+        let child = Sphere::cell_id_from_point(&Sphere::face_uv_to_point(0, 0.5, 0.5)).parent(1);
+        let cells = vec![
+            (Sphere::cell_id_from_point(&a), vec![0]),
+            (Sphere::cell_id_from_point(&b), vec![1]),
+        ];
+        let get_edge = |id| if id == 0 { (a, a) } else { (b, b) };
+        let tree = QueryTree::build::<Sphere>(cells, &get_edge);
+        let bounds = Bounds::new(S1ChordAngle::from_radians(0.001));
+        let classify = |cell, candidates| {
+            tree.retain::<Sphere, false>(
+                cell,
+                false,
+                candidates,
+                bounds,
+                &get_edge,
+                &mut DistancePhaseStats::default(),
+            )
+        };
+        let inherited = classify(parent, tree.roots.clone()).retained();
+        assert_eq!(inherited.nodes.len(), 1);
+        assert!(matches!(
+            classify(child, inherited),
+            Decision::BeyondBoundary
+        ));
+        let fresh = classify(child, tree.roots.clone()).retained();
+        let mut ids = Vec::new();
+        tree.edge_ids(&fresh.nodes, &mut ids);
+        assert_eq!(ids, [1]);
+    }
+
+    #[test]
     fn test_inherited_rejection_keeps_a_padded_corner() {
         use crate::spatial::distance_bounds::cell_radius;
         use crate::spatial::s2edge_clipping::{EDGE_CLIP_ERROR_UV_COORD, FACE_CLIP_ERROR_UV_COORD};

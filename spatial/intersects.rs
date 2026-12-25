@@ -6,10 +6,12 @@
 //! Test both directions since either polygon may enclose the other.
 
 use std::collections::BinaryHeap;
+use std::time::Duration;
 
 use common::BitSet;
 
 use super::cell_index_reader::CellIndexReader;
+use super::clipped_shape::GeometryId;
 use super::covering::{covering_contains_center, covering_split, CoveringCell};
 use super::crossings::S2EdgeCrosser;
 use super::distance_bounds::xyz;
@@ -35,6 +37,87 @@ const ALL_SIDES: u8 = 0b1111;
 fn child_sides<S: Surface>(sides: u8, parent: &S2PaddedCell<S>, child: S2CellId) -> u8 {
     let (i, j) = parent.get_child_ij(i32::from(child.child_position()));
     sides & ((1 << i) | (4 << j))
+}
+
+/// Work done locating stored polygons that contain a query vertex.
+#[derive(Clone, Debug, Default)]
+pub struct ContainmentStats {
+    pub elapsed: Duration,
+    pub point_lookups: u64,
+    pub empty_lookups: u64,
+    pub stored_cells_opened: u64,
+    pub candidates: CandidateStats,
+    pub geometry_locates: u64,
+    pub complete_member_contains_tests: u64,
+    pub documents_added: u64,
+}
+
+/// Document checks on individual geometry listings.
+#[derive(Clone, Debug, Default)]
+pub struct CandidateStats {
+    pub clipped_shape_refs: u64,
+    pub seen_skips: u64,
+    pub document_lookups: u64,
+    pub filtered_skips: u64,
+    pub settled_document_skips: u64,
+}
+
+pub(super) struct Matches<'a> {
+    pub terms_filter: Option<&'a BitSet>,
+    pub seen: BitSet,
+    pub containment_tested: BitSet,
+    pub doc_ids: BitSet,
+}
+
+impl<'a> Matches<'a> {
+    pub fn new(geometry_count: u32, max_doc: u32, terms_filter: Option<&'a BitSet>) -> Self {
+        Self {
+            terms_filter,
+            seen: BitSet::with_max_value(geometry_count),
+            containment_tested: BitSet::with_max_value(geometry_count),
+            doc_ids: BitSet::with_max_value(max_doc),
+        }
+    }
+
+    // A failed spatial test does not settle a geometry. A later cell
+    // may supply a different pair of edges.
+    #[inline]
+    pub fn candidate<S: Surface>(
+        &mut self,
+        id: GeometryId,
+        resolver: &EdgeResolver<'_, S>,
+        mut stats: Option<&mut CandidateStats>,
+    ) -> Option<u32> {
+        if let Some(stats) = &mut stats {
+            stats.clipped_shape_refs += 1;
+        }
+        if self.seen.contains(id.1) {
+            if let Some(stats) = stats {
+                stats.seen_skips += 1;
+            }
+            return None;
+        }
+        if let Some(stats) = &mut stats {
+            stats.document_lookups += 1;
+        }
+        let doc_id = resolver.doc_id_for(id);
+        if self
+            .terms_filter
+            .is_some_and(|filter| !filter.contains(doc_id))
+        {
+            if let Some(stats) = stats {
+                stats.filtered_skips += 1;
+            }
+        } else if self.doc_ids.contains(doc_id) {
+            if let Some(stats) = stats {
+                stats.settled_document_skips += 1;
+            }
+        } else {
+            return Some(doc_id);
+        }
+        self.seen.insert(id.1);
+        None
+    }
 }
 
 /// Prepared intersects query, built once from a geometry and applied per segment.
@@ -77,6 +160,66 @@ impl<S: Surface> Intersects<S> {
         })
     }
 
+    // A polygon can contain a whole query member without meeting any
+    // of its edges. Locate candidates by one vertex per member and test
+    // their complete rings. A miss says nothing about the next member.
+    pub(super) fn find_containers<'a, const RECORD: bool>(
+        &self,
+        reader: &'a CellIndexReader<'a>,
+        edge_resolver: &mut EdgeResolver<'a, S>,
+        matches: &mut Matches<'_>,
+        first_only: bool,
+        stats: &mut ContainmentStats,
+    ) -> bool {
+        for member in &self.query_edges.set.members {
+            let Some(point) = member.vertices.first() else {
+                continue;
+            };
+            if RECORD {
+                stats.point_lookups += 1;
+            }
+            let Some(cell) = reader.find(S::cell_id_from_point(point)) else {
+                if RECORD {
+                    stats.empty_lookups += 1;
+                }
+                continue;
+            };
+            if RECORD {
+                stats.stored_cells_opened += 1;
+            }
+            for shape in &cell.shapes {
+                let Some(doc_id) = matches.candidate(
+                    shape.geometry_id,
+                    edge_resolver,
+                    RECORD.then_some(&mut stats.candidates),
+                ) else {
+                    continue;
+                };
+                if RECORD {
+                    stats.geometry_locates += 1;
+                }
+                let located = edge_resolver.locate(shape.geometry_id);
+                if !located.closed {
+                    continue;
+                }
+                if RECORD {
+                    stats.complete_member_contains_tests += 1;
+                }
+                if located.contains_point(point) {
+                    matches.seen.insert(shape.geometry_id.1);
+                    matches.doc_ids.insert(doc_id);
+                    if RECORD {
+                        stats.documents_added += 1;
+                    }
+                    if first_only {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Search one segment for geometries that intersect the query.
     pub fn search<'a>(
         &self,
@@ -109,41 +252,16 @@ impl<S: Surface> Intersects<S> {
         if reader.cell_count() == 0 || terms_filter.is_some_and(|filter| filter.len() == 0) {
             return BitSet::with_max_value(max_doc);
         }
-        let geometry_count = edge_resolver.geometry_count(0);
-        let mut seen = BitSet::with_max_value(geometry_count);
-        let mut doc_ids = BitSet::with_max_value(max_doc);
-        let mut containment_tested = BitSet::with_max_value(geometry_count);
-
-        // Locate possible enclosing polygons by the query vertex, but
-        // test their complete rings rather than the stored center flag.
-        for member in &self.query_edges.set.members {
-            let Some(point) = member.vertices.first() else {
-                continue;
-            };
-            let Some(cell) = reader.find(S::cell_id_from_point(point)) else {
-                continue;
-            };
-            for shape in &cell.shapes {
-                let gid = shape.geometry_id.1;
-                if seen.contains(gid) {
-                    continue;
-                }
-                let doc_id = edge_resolver.doc_id_for(shape.geometry_id);
-                if doc_ids.contains(doc_id) || terms_filter.is_some_and(|f| !f.contains(doc_id)) {
-                    seen.insert(gid);
-                    continue;
-                }
-                let located = edge_resolver.locate(shape.geometry_id);
-                if located.closed && located.contains_point(point) {
-                    seen.insert(gid);
-                    doc_ids.insert(doc_id);
-                    if first_only {
-                        return doc_ids;
-                    }
-                }
-            }
+        let mut matches = Matches::new(edge_resolver.geometry_count(0), max_doc, terms_filter);
+        if self.find_containers::<false>(
+            reader,
+            edge_resolver,
+            &mut matches,
+            first_only,
+            &mut ContainmentStats::default(),
+        ) {
+            return matches.doc_ids;
         }
-
         let mut heap = BinaryHeap::new();
 
         for query_cell in &self.query_index.cells {
@@ -184,24 +302,28 @@ impl<S: Surface> Intersects<S> {
             if interior && sides == 0 && entry.first_index_level >= entry.pcell.level() {
                 let mut admit = |doc_id| {
                     if terms_filter.is_none_or(|filter| filter.contains(doc_id)) {
-                        doc_ids.insert(doc_id);
-                        return !first_only;
+                        matches.doc_ids.insert(doc_id);
+                        return first_only;
                     }
-                    true
+                    false
                 };
                 if reader.has_doc_ids() {
-                    reader.visit_doc_ids(entry.index_start, entry.index_end, admit);
-                    if first_only && doc_ids.len() != 0 {
-                        return doc_ids;
+                    let mut stop = false;
+                    reader.visit_doc_ids(entry.index_start, entry.index_end, |doc_id| {
+                        stop = admit(doc_id);
+                        !stop
+                    });
+                    if stop {
+                        return matches.doc_ids;
                     }
                 } else {
                     for pos in entry.index_start..entry.index_end {
                         for shape in &reader.cell_at(pos).shapes {
                             let gid = shape.geometry_id.1;
-                            if !seen.contains(gid) {
-                                seen.insert(gid);
-                                if !admit(edge_resolver.doc_id_for(shape.geometry_id)) {
-                                    return doc_ids;
+                            if !matches.seen.contains(gid) {
+                                matches.seen.insert(gid);
+                                if admit(edge_resolver.doc_id_for(shape.geometry_id)) {
+                                    return matches.doc_ids;
                                 }
                             }
                         }
@@ -244,25 +366,22 @@ impl<S: Surface> Intersects<S> {
                         let gid = clipped.geometry_id.1;
                         let test_edges =
                             !clipped.edge_indices.is_empty() && !entry.query_edges.is_empty();
-                        if seen.contains(gid) || (!test_edges && containment_tested.contains(gid)) {
+                        if !test_edges && matches.containment_tested.contains(gid) {
                             continue;
                         }
-                        let doc_id = edge_resolver.doc_id_for(clipped.geometry_id);
-                        if doc_ids.contains(doc_id)
-                            || terms_filter.is_some_and(|f| !f.contains(doc_id))
-                        {
-                            seen.insert(gid);
+                        let Some(doc_id) =
+                            matches.candidate(clipped.geometry_id, edge_resolver, None)
+                        else {
                             continue;
-                        }
-
+                        };
                         let located = edge_resolver.locate(clipped.geometry_id);
-                        if !containment_tested.contains(gid) {
-                            containment_tested.insert(gid);
+                        if !matches.containment_tested.contains(gid) {
+                            matches.containment_tested.insert(gid);
                             if self.contains_point(&located.vertex(0)) {
-                                seen.insert(gid);
-                                doc_ids.insert(doc_id);
+                                matches.seen.insert(gid);
+                                matches.doc_ids.insert(doc_id);
                                 if first_only {
-                                    return doc_ids;
+                                    return matches.doc_ids;
                                 }
                                 continue;
                             }
@@ -278,10 +397,10 @@ impl<S: Surface> Intersects<S> {
                                 let (c, d) = self.query_edges.get_edge((0, member), query_index);
                                 edge.intersects(&xyz(&c), &xyz(&d))
                             }) {
-                                seen.insert(gid);
-                                doc_ids.insert(doc_id);
+                                matches.seen.insert(gid);
+                                matches.doc_ids.insert(doc_id);
                                 if first_only {
-                                    return doc_ids;
+                                    return matches.doc_ids;
                                 }
                                 break;
                             }
@@ -291,7 +410,7 @@ impl<S: Surface> Intersects<S> {
             }
         }
 
-        doc_ids
+        matches.doc_ids
     }
 }
 
