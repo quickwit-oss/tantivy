@@ -151,6 +151,14 @@ impl SegmentPostings {
             position_reader,
         }
     }
+
+    /// The block cursor and the position reader together, for the merge's block path,
+    /// which reads a whole block's positions at the block's position offset.
+    pub(crate) fn block_cursor_and_position_reader(
+        &mut self,
+    ) -> (&mut BlockSegmentPostings, Option<&mut PositionReader>) {
+        (&mut self.block_cursor, self.position_reader.as_mut())
+    }
 }
 
 impl DocSet for SegmentPostings {

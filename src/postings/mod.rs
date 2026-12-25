@@ -6,6 +6,7 @@ pub(crate) use self::block_search::search_block;
 
 mod block_segment_postings;
 pub(crate) mod compression;
+pub(crate) mod doc_offset;
 mod indexing_context;
 mod json_postings_writer;
 mod loaded_postings;
