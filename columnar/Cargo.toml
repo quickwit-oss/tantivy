@@ -53,6 +53,10 @@ name = "bench_create_column_values"
 harness = false
 
 [[bench]]
+name = "bench_serialize_u64"
+harness = false
+
+[[bench]]
 name = "bench_column_values_get"
 harness = false
 

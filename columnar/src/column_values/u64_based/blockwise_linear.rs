@@ -6,9 +6,14 @@ use common::{BinarySerializable, CountingWriter, DeserializeFrom, OwnedBytes};
 use fastdivide::DividerU64;
 use tantivy_bitpacker::{BitPacker, BitUnpacker, compute_num_bits};
 
+use crate::column_values::ColumnValues;
+#[cfg(test)]
+use crate::column_values::VecColumn;
 use crate::column_values::u64_based::line::Line;
-use crate::column_values::u64_based::{ColumnCodec, ColumnCodecEstimator, ColumnStats};
-use crate::column_values::{ColumnValues, VecColumn};
+use crate::column_values::u64_based::{
+    ColumnCodec, ColumnCodecEstimator, ColumnStats, for_each_block_of_iter,
+};
+use crate::iterable::Iterable;
 
 const BLOCK_SIZE: u32 = 512u32;
 
@@ -62,9 +67,7 @@ impl BlockwiseLinearEstimator {
         if self.block.is_empty() {
             return;
         }
-        let column = VecColumn::from(std::mem::take(&mut self.block));
-        let line = Line::train(&column);
-        self.block = column.into();
+        let line = Line::train_from_slice(&self.block);
 
         let mut max_value = 0u64;
         for (i, buffer_val) in self.block.iter().enumerate() {
@@ -84,6 +87,19 @@ impl ColumnCodecEstimator for BlockwiseLinearEstimator {
         if self.block.len() == BLOCK_SIZE as usize {
             self.flush_block_estimate();
             self.block.clear();
+        }
+    }
+
+    fn collect_block(&mut self, mut values: &[u64]) {
+        while !values.is_empty() {
+            let len = values.len().min(BLOCK_SIZE as usize - self.block.len());
+            let (head, rest) = values.split_at(len);
+            self.block.extend_from_slice(head);
+            values = rest;
+            if self.block.len() == BLOCK_SIZE as usize {
+                self.flush_block_estimate();
+                self.block.clear();
+            }
         }
     }
     fn estimate(&self, stats: &ColumnStats) -> Option<u64> {
@@ -109,7 +125,18 @@ impl ColumnCodecEstimator for BlockwiseLinearEstimator {
         // The estimate is not needed to serialize the column.
         BlockwiseLinearCodec::serialize(stats, vals, wrt)
     }
+
+    fn serialize_blocks(
+        &self,
+        stats: &ColumnStats,
+        vals: &dyn Iterable<u64>,
+        wrt: &mut dyn Write,
+    ) -> io::Result<()> {
+        BlockwiseLinearCodec::serialize_with(stats, wrt, &mut |sink| vals.try_for_each_block(sink))
+    }
 }
+
+type BlockSink<'a> = dyn FnMut(&[u64]) -> io::Result<()> + 'a;
 
 pub struct BlockwiseLinearCodec;
 
@@ -126,47 +153,50 @@ impl BlockwiseLinearCodec {
         mut vals: impl Iterator<Item = u64>,
         wrt: &mut dyn Write,
     ) -> io::Result<()> {
+        Self::serialize_with(stats, wrt, &mut |sink| {
+            for_each_block_of_iter(&mut vals, sink)
+        })
+    }
+
+    /// `serialize`, with the values fed block by block by `for_each_block` to the sink it is
+    /// given. Values past `stats.num_rows` are ignored, as `serialize` ignores them.
+    fn serialize_with(
+        stats: &ColumnStats,
+        wrt: &mut dyn Write,
+        for_each_block: &mut dyn FnMut(&mut BlockSink<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
         stats.serialize(wrt)?;
-        let mut buffer = Vec::with_capacity(BLOCK_SIZE as usize);
         let num_blocks = compute_num_blocks(stats.num_rows) as usize;
-        let mut blocks = Vec::with_capacity(num_blocks);
-
-        let mut bit_packer = BitPacker::new();
-
-        let gcd_divider = DividerU64::divide_by(stats.gcd.get());
-
-        for _ in 0..num_blocks {
-            buffer.clear();
-            buffer.extend((&mut vals).take(BLOCK_SIZE as usize));
-
-            for buffer_val in buffer.iter_mut() {
-                *buffer_val = gcd_divider.divide(*buffer_val - stats.min_value);
+        let mut encoder = BlockEncoder {
+            stats,
+            gcd_divider: DividerU64::divide_by(stats.gcd.get()),
+            buffer: Vec::with_capacity(stats.num_rows.min(BLOCK_SIZE) as usize),
+            blocks: Vec::with_capacity(num_blocks),
+            num_blocks,
+            bit_packer: BitPacker::new(),
+        };
+        for_each_block(&mut |mut values: &[u64]| {
+            while !values.is_empty() && encoder.blocks.len() < num_blocks {
+                let len = values.len().min(BLOCK_SIZE as usize - encoder.buffer.len());
+                let (head, rest) = values.split_at(len);
+                encoder.buffer.extend_from_slice(head);
+                values = rest;
+                if encoder.buffer.len() == BLOCK_SIZE as usize {
+                    encoder.encode_block(wrt)?;
+                }
             }
-
-            // Avoid copying the buffer: it is moved into the `VecColumn`, and back.
-            let column = VecColumn::from(std::mem::take(&mut buffer));
-            let line = Line::train(&column);
-            buffer = column.into();
-
-            assert!(!buffer.is_empty());
-
-            for (i, buffer_val) in buffer.iter_mut().enumerate() {
-                let interpolated_val = line.eval(i as u32);
-                *buffer_val = buffer_val.wrapping_sub(interpolated_val);
-            }
-
-            let bit_width = buffer.iter().copied().map(compute_num_bits).max().unwrap();
-
-            for &buffer_val in &buffer {
-                bit_packer.write(buffer_val, bit_width, wrt)?;
-            }
-
-            blocks.push(Block {
-                line,
-                bit_unpacker: BitUnpacker::new(bit_width),
-                data_start_offset: 0,
-            });
+            Ok(())
+        })?;
+        // The last block is partial unless `num_rows` is a multiple of `BLOCK_SIZE`; with
+        // fewer values than `stats.num_rows`, this panics as `serialize` always did.
+        while encoder.blocks.len() < num_blocks {
+            encoder.encode_block(wrt)?;
         }
+        let BlockEncoder {
+            blocks,
+            mut bit_packer,
+            ..
+        } = encoder;
 
         bit_packer.close(wrt)?;
 
@@ -179,6 +209,124 @@ impl BlockwiseLinearCodec {
         let footer_len = counting_wrt.written_bytes();
         (footer_len as u32).serialize(&mut counting_wrt)?;
 
+        Ok(())
+    }
+}
+
+/// The serializer as it was before block-wise encoding (per-value `BitPacker::write`), kept
+/// verbatim as the oracle of the byte-parity tests.
+#[cfg(test)]
+pub(super) fn serialize_scalar_reference(
+    stats: &ColumnStats,
+    mut vals: impl Iterator<Item = u64>,
+    wrt: &mut dyn Write,
+) -> io::Result<()> {
+    stats.serialize(wrt)?;
+    let mut buffer = Vec::with_capacity(stats.num_rows.min(BLOCK_SIZE) as usize);
+    let num_blocks = compute_num_blocks(stats.num_rows) as usize;
+    let mut blocks = Vec::with_capacity(num_blocks);
+
+    let mut bit_packer = BitPacker::new();
+
+    let gcd_divider = DividerU64::divide_by(stats.gcd.get());
+
+    for _ in 0..num_blocks {
+        buffer.clear();
+        buffer.extend((&mut vals).take(BLOCK_SIZE as usize));
+
+        for buffer_val in buffer.iter_mut() {
+            *buffer_val = gcd_divider.divide(*buffer_val - stats.min_value);
+        }
+
+        // Avoid copying the buffer: it is moved into the `VecColumn`, and back.
+        let column = VecColumn::from(std::mem::take(&mut buffer));
+        let line = Line::train(&column);
+        buffer = column.into();
+
+        assert!(!buffer.is_empty());
+
+        for (i, buffer_val) in buffer.iter_mut().enumerate() {
+            let interpolated_val = line.eval(i as u32);
+            *buffer_val = buffer_val.wrapping_sub(interpolated_val);
+        }
+
+        let bit_width = buffer.iter().copied().map(compute_num_bits).max().unwrap();
+
+        for &buffer_val in &buffer {
+            bit_packer.write(buffer_val, bit_width, wrt)?;
+        }
+
+        blocks.push(Block {
+            line,
+            bit_unpacker: BitUnpacker::new(bit_width),
+            data_start_offset: 0,
+        });
+    }
+
+    bit_packer.close(wrt)?;
+
+    assert_eq!(blocks.len(), num_blocks);
+
+    let mut counting_wrt = CountingWriter::wrap(wrt);
+    for block in &blocks {
+        block.serialize(&mut counting_wrt)?;
+    }
+    let footer_len = counting_wrt.written_bytes();
+    (footer_len as u32).serialize(&mut counting_wrt)?;
+
+    Ok(())
+}
+
+/// The state of `BlockwiseLinearCodec::serialize_with` between two blocks of the column.
+struct BlockEncoder<'a> {
+    stats: &'a ColumnStats,
+    gcd_divider: DividerU64,
+    /// The values of the block being filled, up to `BLOCK_SIZE`.
+    buffer: Vec<u64>,
+    /// The metadata of the blocks encoded so far.
+    blocks: Vec<Block>,
+    num_blocks: usize,
+    bit_packer: BitPacker,
+}
+
+impl BlockEncoder<'_> {
+    /// Encodes the values in `buffer` as one block, and empties it.
+    fn encode_block(&mut self, wrt: &mut dyn Write) -> io::Result<()> {
+        debug_assert!(self.blocks.len() < self.num_blocks);
+        let stats = self.stats;
+        if stats.gcd.get() == 1 {
+            // Dividing by 1 is the identity: skip the division.
+            for buffer_val in self.buffer.iter_mut() {
+                *buffer_val -= stats.min_value;
+            }
+        } else {
+            for buffer_val in self.buffer.iter_mut() {
+                *buffer_val = self.gcd_divider.divide(*buffer_val - stats.min_value);
+            }
+        }
+
+        assert!(!self.buffer.is_empty());
+        let line = Line::train_from_slice(&self.buffer);
+
+        for (i, buffer_val) in self.buffer.iter_mut().enumerate() {
+            let interpolated_val = line.eval(i as u32);
+            *buffer_val = buffer_val.wrapping_sub(interpolated_val);
+        }
+
+        // `compute_num_bits` is monotonic: the width of the largest value is the largest width.
+        let max_val = super::min_max::min_max_u64(&self.buffer)
+            .map(|(_, max)| max)
+            .unwrap();
+        let bit_width = compute_num_bits(max_val);
+
+        self.bit_packer.write_batch(&self.buffer, bit_width, wrt)?;
+
+        self.blocks.push(Block {
+            line,
+            bit_unpacker: BitUnpacker::new(bit_width),
+            data_start_offset: 0,
+        });
+        self.buffer.clear();
         Ok(())
     }
 }
