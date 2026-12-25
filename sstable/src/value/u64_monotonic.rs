@@ -18,12 +18,14 @@ impl ValueReader for U64MonotonicValueReader {
 
     fn load(&mut self, mut data: &[u8]) -> io::Result<usize> {
         let original_num_bytes = data.len();
-        let num_vals = deserialize_vint_u64(&mut data) as usize;
+        let num_vals = deserialize_vint_u64(&mut data)? as usize;
         self.vals.clear();
         let mut prev_val = 0u64;
         for _ in 0..num_vals {
-            let delta = deserialize_vint_u64(&mut data);
-            let val = prev_val + delta;
+            let delta = deserialize_vint_u64(&mut data)?;
+            let val = prev_val.checked_add(delta).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "monotonic u64 overflow")
+            })?;
             self.vals.push(val);
             prev_val = val;
         }

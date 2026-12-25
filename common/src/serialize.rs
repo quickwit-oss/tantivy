@@ -72,6 +72,8 @@ impl FixedSize for () {
     const SIZE_IN_BYTES: usize = 0;
 }
 
+const MAX_PREALLOC: usize = 1 << 10;
+
 impl<T: BinarySerializable> BinarySerializable for Vec<T> {
     fn serialize<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
         BinarySerializable::serialize(&VInt(self.len() as u64), writer)?;
@@ -82,7 +84,7 @@ impl<T: BinarySerializable> BinarySerializable for Vec<T> {
     }
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<Vec<T>> {
         let num_items = <VInt as BinarySerializable>::deserialize(reader)?.val();
-        let mut items: Vec<T> = Vec::with_capacity(num_items as usize);
+        let mut items: Vec<T> = Vec::with_capacity((num_items as usize).min(MAX_PREALLOC));
         for _ in 0..num_items {
             let item = T::deserialize(reader)?;
             items.push(item);
@@ -242,10 +244,16 @@ impl BinarySerializable for String {
 
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<String> {
         let string_length = <VInt as BinarySerializable>::deserialize(reader)?.val() as usize;
-        let mut result = String::with_capacity(string_length);
+        let mut result = String::with_capacity(string_length.min(MAX_PREALLOC));
         reader
             .take(string_length as u64)
             .read_to_string(&mut result)?;
+        if result.len() != string_length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while deserializing String",
+            ));
+        }
         Ok(result)
     }
 }
@@ -259,10 +267,16 @@ impl<'a> BinarySerializable for Cow<'a, str> {
 
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<Cow<'a, str>> {
         let string_length = <VInt as BinarySerializable>::deserialize(reader)?.val() as usize;
-        let mut result = String::with_capacity(string_length);
+        let mut result = String::with_capacity(string_length.min(MAX_PREALLOC));
         reader
             .take(string_length as u64)
             .read_to_string(&mut result)?;
+        if result.len() != string_length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while deserializing Cow<str>",
+            ));
+        }
         Ok(Cow::Owned(result))
     }
 }
@@ -278,7 +292,7 @@ impl<'a> BinarySerializable for Cow<'a, [u8]> {
 
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<Cow<'a, [u8]>> {
         let num_items = <VInt as BinarySerializable>::deserialize(reader)?.val();
-        let mut items: Vec<u8> = Vec::with_capacity(num_items as usize);
+        let mut items: Vec<u8> = Vec::with_capacity((num_items as usize).min(MAX_PREALLOC));
         for _ in 0..num_items {
             let item = <u8 as BinarySerializable>::deserialize(reader)?;
             items.push(item);
@@ -366,5 +380,23 @@ pub mod test {
         assert_eq!(serialize_test(VInt(16_383u64)), 2);
         assert_eq!(serialize_test(VInt(16_384u64)), 3);
         assert_eq!(serialize_test(VInt(u64::MAX)), 10);
+    }
+
+    #[test]
+    fn test_corrupted_length_returns_err_instead_of_oom() {
+        let mut buf = Vec::new();
+        VInt(1u64 << 48).serialize(&mut buf).unwrap();
+
+        let mut cursor = &buf[..];
+        assert!(Vec::<VInt>::deserialize(&mut cursor).is_err());
+
+        let mut cursor = &buf[..];
+        assert!(String::deserialize(&mut cursor).is_err());
+
+        let mut cursor = &buf[..];
+        assert!(Cow::<'_, str>::deserialize(&mut cursor).is_err());
+
+        let mut cursor = &buf[..];
+        assert!(Cow::<'_, [u8]>::deserialize(&mut cursor).is_err());
     }
 }

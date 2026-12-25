@@ -20,11 +20,14 @@ impl ValueReader for RangeValueReader {
     fn load(&mut self, mut data: &[u8]) -> io::Result<usize> {
         self.vals.clear();
         let original_num_bytes = data.len();
-        let len = deserialize_vint_u64(&mut data) as usize;
+        let len = deserialize_vint_u64(&mut data)? as usize;
         if len != 0 {
-            let mut prev_val = deserialize_vint_u64(&mut data);
+            let mut prev_val = deserialize_vint_u64(&mut data)?;
             for _ in 1..len {
-                let next_val = prev_val + deserialize_vint_u64(&mut data);
+                let delta = deserialize_vint_u64(&mut data)?;
+                let next_val = prev_val.checked_add(delta).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "range offset overflow")
+                })?;
                 self.vals.push(prev_val..next_val);
                 prev_val = next_val;
             }
@@ -110,5 +113,14 @@ mod tests {
             1..3,
             4..10,
         ]);
+    }
+
+    #[test]
+    fn test_range_reader_truncated_count_returns_err() {
+        let mut buf = Vec::new();
+        crate::vint::serialize_into_vec(1u64 << 48, &mut buf);
+        let mut reader = RangeValueReader::default();
+        let err = reader.load(&buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
