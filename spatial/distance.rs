@@ -10,8 +10,6 @@ use std::time::{Duration, Instant};
 use common::BitSet;
 
 use super::cell_index_reader::CellIndexReader;
-use super::clip_options::ClipOptions;
-use super::clipper::Clipper;
 use super::covering::{split_edges, CoveringCell};
 use super::crossings::S2EdgeCrosser;
 use super::distance_boundary::DistanceBoundary;
@@ -21,15 +19,13 @@ use super::edge_crosser::EdgeCrosser;
 use super::edge_provider::EdgeProvider;
 use super::edge_resolver::EdgeResolver;
 use super::geometry_set::GeometrySet;
-use super::plane::query::PlaneQuery;
-use super::plane::Predicate;
-use super::query_edge_provider::QueryEdgeProvider;
+use super::intersects::Intersects;
 use super::region_coverer::CovererOptions;
 use super::s1chord_angle::S1ChordAngle;
 use super::s2cell_id::S2CellId;
 use super::s2edge_distances::edge_pair_within;
 use super::s2padded_cell::S2PaddedCell;
-use super::shape_index::{ShapeCell, ShapeIndex};
+use super::shape_index::ShapeCell;
 use super::shape_index_region::index_contains_point;
 use super::surface::Surface;
 
@@ -283,9 +279,7 @@ fn child_ranges<const RECORD: bool>(
 
 /// Prepared distance query, built once from query geometry and applied per segment.
 pub struct Distance<S: Surface> {
-    plane: Option<PlaneQuery>,
-    query_index: ShapeIndex,
-    query_edges: QueryEdgeProvider<S>,
+    intersects: Intersects<S>,
     // Each edge has a member number and a vertex offset within that member. Ring gaps are skipped.
     edges: Vec<(u32, u32)>,
     edge_ids: Vec<Vec<u32>>,
@@ -309,7 +303,7 @@ impl<S: Surface> Distance<S> {
     pub fn new_with_walk(
         set: GeometrySet<S>,
         max_distance: f64,
-        _options: CovererOptions,
+        options: CovererOptions,
         walk: DistanceWalk,
     ) -> Self {
         if S::DIMENSIONS == 2 {
@@ -318,15 +312,12 @@ impl<S: Surface> Distance<S> {
                 "positive planar distance is not implemented"
             );
         }
-        let plane = PlaneQuery::prepare(&set);
-        let query_index = if plane.is_some() {
-            ShapeIndex::default()
-        } else {
-            Clipper::new(ClipOptions::default()).build(std::slice::from_ref(&set))
-        };
+        let intersects = Intersects::new(set, options);
+        let query_edges = &intersects.query_edges;
+        let query_index = &intersects.query_index;
         let mut edges = Vec::new();
         let mut edge_ids = Vec::new();
-        for (member_id, member) in set.members.iter().enumerate() {
+        for (member_id, member) in query_edges.set.members.iter().enumerate() {
             let mut ids = vec![u32::MAX; member.vertices.len()];
             for ring in member.ring_offsets.windows(2) {
                 let start = ring[0];
@@ -343,7 +334,6 @@ impl<S: Surface> Distance<S> {
             }
             edge_ids.push(ids);
         }
-        let query_edges = QueryEdgeProvider { set };
         let max_distance = (max_distance > 0.0)
             .then(|| S1ChordAngle::from_radians(max_distance.min(std::f64::consts::PI)));
         let mut boundary = None;
@@ -395,9 +385,7 @@ impl<S: Surface> Distance<S> {
             }
         }
         Self {
-            plane,
-            query_index,
-            query_edges,
+            intersects,
             edges,
             edge_ids,
             query_balls,
@@ -417,22 +405,17 @@ impl<S: Surface> Distance<S> {
 
     fn edge(&self, id: u32) -> (S::Point, S::Point) {
         let (member, edge) = self.edges[id as usize];
-        self.query_edges.get_edge((0, member), edge)
+        self.intersects.query_edges.get_edge((0, member), edge)
     }
 
     fn member_contains(&self, member: u32, point: &S::Point) -> bool {
-        self.query_edges.set.members[member as usize].closed
+        self.intersects.query_edges.set.members[member as usize].closed
             && index_contains_point::<S, _>(
-                &self.query_index,
-                &self.query_edges,
+                &self.intersects.query_index,
+                &self.intersects.query_edges,
                 (0, member),
                 point,
             )
-    }
-
-    fn contains(&self, point: &S::Point) -> bool {
-        (0..self.query_edges.set.members.len() as u32)
-            .any(|member| self.member_contains(member, point))
     }
 
     /// Search one segment. Deleted geometry may still be present in the spatial files.
@@ -478,7 +461,7 @@ impl<S: Surface> Distance<S> {
 
     /// Number of cells in the adaptive Sphere query index, including interior cells.
     pub fn query_cell_count(&self) -> usize {
-        self.query_index.cells.len()
+        self.intersects.query_index.cells.len()
     }
 
     pub fn query_tree_node_count(&self) -> Option<usize> {
@@ -498,15 +481,20 @@ impl<S: Surface> Distance<S> {
         max_doc: u32,
         stats: &mut DistanceStats,
     ) -> BitSet {
-        if let Some(plane) = &self.plane {
-            return plane.search(
+        if self.max_distance.is_none() {
+            let started = RECORD.then(Instant::now);
+            let hits = self.intersects.search_inner(
                 reader,
                 terms_filter,
                 edge_resolver,
                 max_doc,
-                Predicate::Intersects,
                 self.first_only,
             );
+            if let Some(started) = started {
+                stats.covering.elapsed = started.elapsed();
+                stats.covering.documents_added = hits.len() as u64;
+            }
+            return hits;
         }
         let geometry_count = edge_resolver.geometry_count(0);
         let mut matches = Matches {
@@ -540,6 +528,7 @@ impl<S: Surface> Distance<S> {
         let walk_first = self.query_tree.as_ref().filter(|_| {
             !self.first_only
                 && self
+                    .intersects
                     .query_edges
                     .set
                     .members
@@ -553,7 +542,7 @@ impl<S: Surface> Distance<S> {
 
         let started = RECORD.then(Instant::now);
         // A candidate containing a query component need not have an edge in the query region.
-        for member in &self.query_edges.set.members {
+        for member in &self.intersects.query_edges.set.members {
             let Some(query_vertex) = member.vertices.first() else {
                 continue;
             };
@@ -602,7 +591,7 @@ impl<S: Surface> Distance<S> {
                     if !located.closed {
                         continue;
                     }
-                    let inside = if self.max_distance.is_none() || self.query_tree.is_some() {
+                    let inside = if self.query_tree.is_some() {
                         // Use complete stored rings rather than a clipped cell's interior state.
                         if RECORD {
                             stats.containment.complete_member_contains_tests += 1;
@@ -653,7 +642,7 @@ impl<S: Surface> Distance<S> {
         // Keep covering entries separate for each member. Counting crossings across members
         // together would exclude points inside two overlapping polygons.
         let mut heap = BinaryHeap::new();
-        for cell in &self.query_index.cells {
+        for cell in &self.intersects.query_index.cells {
             if RECORD {
                 stats.covering.range_lookups += 1;
             }
@@ -784,6 +773,7 @@ impl<S: Surface> Distance<S> {
         }
         let bounds = Bounds::new(self.max_distance.unwrap());
         let has_polygons = self
+            .intersects
             .query_edges
             .set
             .members
@@ -874,7 +864,7 @@ impl<S: Surface> Distance<S> {
                     if RECORD && has_polygons {
                         stats.interior_tests += 1;
                     }
-                    if !has_polygons || !self.contains(&S::cell_center(cell)) {
+                    if !has_polygons || !self.intersects.contains_point(&S::cell_center(cell)) {
                         if RECORD {
                             stats.boundary_rejected_ranges += 1;
                             stats.rejected_positions += u64::from(end - start);
@@ -1091,7 +1081,7 @@ impl<S: Surface> Distance<S> {
                 if RECORD {
                     stats.query_contains_tests += 1;
                 }
-                found = self.contains(&located.vertex(0));
+                found = self.intersects.contains_point(&located.vertex(0));
             }
             if !found {
                 'pairs: for &candidate_edge in &clipped.edge_indices {

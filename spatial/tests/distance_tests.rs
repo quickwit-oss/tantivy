@@ -12,7 +12,7 @@ use crate::spatial::intersects::Intersects;
 use crate::spatial::merge_field::{merge_field, MergeSource};
 use crate::spatial::plane::Plane;
 use crate::spatial::s2edge_distances::update_edge_pair_min_distance;
-use crate::spatial::shape_index::write_cell_footer;
+use crate::spatial::shape_index::{write_cell_footer, ShapeIndex};
 use crate::spatial::sphere::Sphere;
 
 const EARTH_RADIUS: f64 = 6_371_000.0;
@@ -211,6 +211,7 @@ impl Fixture {
     fn check_contact(&self, geometry: &Geometry<Plane>, expected: &[u32]) {
         let set = to_geometry_set(&geometry.project::<Sphere>(), 0);
         let intersects = Intersects::new(set.clone(), CovererOptions::default());
+        let first = Distance::any_within(set.clone(), 0.0, CovererOptions::default());
         let zero = Distance::new(set, 0.0, CovererOptions::default());
         let mut filter = BitSet::with_max_value(self.max_doc);
         for doc in (0..self.max_doc).step_by(2) {
@@ -225,9 +226,12 @@ impl Fixture {
             for terms in [None, Some(&filter)] {
                 let hits = intersects.search(&reader, terms, &mut resolver, self.max_doc);
                 let near = zero.search(&reader, terms, &mut resolver, self.max_doc);
+                let any = first.search(&reader, terms, &mut resolver, self.max_doc);
+                assert_eq!(any.len(), hits.len().min(1));
                 for doc in 0..self.max_doc {
                     let want = expected.contains(&doc) && terms.is_none_or(|f| f.contains(doc));
                     assert_eq!(hits.contains(doc), want, "Intersects, document {doc}");
+                    assert!(!any.contains(doc) || want);
                     assert_eq!(near.contains(doc), want, "Distance, document {doc}");
                 }
             }
@@ -556,7 +560,10 @@ fn test_boundary_cell_points_and_holes() {
 fn test_point_queries_and_zero_distance_convention() {
     let fixture = Fixture::new(&[Geometry::LineString(vec![[-0.01, 0.0], [0.01, 0.0]])]);
     fixture.check(&Geometry::Point([0.0, 0.0001]), 60.96, &[0]);
-    fixture.check(&Geometry::Point([0.0, 0.0001]), 0.0, &[]);
+    for meters in [0.0, -1.0, f64::NAN] {
+        fixture.check(&Geometry::Point([0.0, 0.0001]), meters, &[]);
+        fixture.check(&Geometry::Point([0.0, 0.0]), meters, &[0]);
+    }
     fixture.check(
         &Geometry::LineString(vec![[0.01, 0.0], [0.02, 0.01]]),
         0.0,
@@ -635,7 +642,7 @@ fn test_query_boundary_cover_is_uniform_and_preserves_sparse_edges() {
     assert!(boundary.cells.iter().all(|id| id.level() == boundary.level));
     let ids: HashSet<_> = boundary.cells.iter().copied().collect();
     for &(member, edge) in &query.edges {
-        let (a, b) = query.query_edges.get_edge((0, member), edge);
+        let (a, b) = query.intersects.query_edges.get_edge((0, member), edge);
         for i in 0..=100 {
             let t = i as f64 / 100.0;
             let p = std::array::from_fn::<_, 3, _>(|axis| a[axis] * (1.0 - t) + b[axis] * t);

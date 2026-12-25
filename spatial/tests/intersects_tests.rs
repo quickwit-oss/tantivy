@@ -71,6 +71,9 @@ impl<S: Surface> Fixture<S> {
                 let mut resolver =
                     EdgeResolver::new(vec![EdgeReader::<S>::open(&self.edges).unwrap()]);
                 let hits = query.search(&reader, terms_filter, &mut resolver, max_doc);
+                let first = query.search_inner(&reader, terms_filter, &mut resolver, max_doc, true);
+                assert_eq!(first.len(), wanted.len().min(1));
+                assert!((0..max_doc).all(|doc| !first.contains(doc) || hits.contains(doc)));
                 let actual: Vec<_> = (0..max_doc).filter(|&doc| hits.contains(doc)).collect();
                 assert_eq!(actual, wanted, "sidecar {sidecar}, filter {terms_filter:?}");
             }

@@ -40,8 +40,8 @@ fn child_sides<S: Surface>(sides: u8, parent: &S2PaddedCell<S>, child: S2CellId)
 /// Prepared intersects query, built once from a geometry and applied per segment.
 pub struct Intersects<S: Surface> {
     plane: Option<PlaneQuery>,
-    query_index: ShapeIndex,
-    query_edges: QueryEdgeProvider<S>,
+    pub(super) query_index: ShapeIndex,
+    pub(super) query_edges: QueryEdgeProvider<S>,
 }
 
 impl<S: Surface> Intersects<S> {
@@ -64,7 +64,7 @@ impl<S: Surface> Intersects<S> {
         }
     }
 
-    fn contains_point(&self, point: &S::Point) -> bool {
+    pub(super) fn contains_point(&self, point: &S::Point) -> bool {
         let members = &self.query_edges.set.members;
         members.iter().enumerate().any(|(member, member_set)| {
             member_set.closed
@@ -85,6 +85,17 @@ impl<S: Surface> Intersects<S> {
         edge_resolver: &mut EdgeResolver<'a, S>,
         max_doc: u32,
     ) -> BitSet {
+        self.search_inner(reader, terms_filter, edge_resolver, max_doc, false)
+    }
+
+    pub(super) fn search_inner<'a>(
+        &self,
+        reader: &'a CellIndexReader<'a>,
+        terms_filter: Option<&BitSet>,
+        edge_resolver: &mut EdgeResolver<'a, S>,
+        max_doc: u32,
+        first_only: bool,
+    ) -> BitSet {
         if let Some(plane) = &self.plane {
             return plane.search(
                 reader,
@@ -92,8 +103,11 @@ impl<S: Surface> Intersects<S> {
                 edge_resolver,
                 max_doc,
                 Predicate::Intersects,
-                false,
+                first_only,
             );
+        }
+        if reader.cell_count() == 0 || terms_filter.is_some_and(|filter| filter.len() == 0) {
+            return BitSet::with_max_value(max_doc);
         }
         let geometry_count = edge_resolver.geometry_count(0);
         let mut seen = BitSet::with_max_value(geometry_count);
@@ -123,6 +137,9 @@ impl<S: Surface> Intersects<S> {
                 if located.closed && located.contains_point(point) {
                     seen.insert(gid);
                     doc_ids.insert(doc_id);
+                    if first_only {
+                        return doc_ids;
+                    }
                 }
             }
         }
@@ -168,18 +185,24 @@ impl<S: Surface> Intersects<S> {
                 let mut admit = |doc_id| {
                     if terms_filter.is_none_or(|filter| filter.contains(doc_id)) {
                         doc_ids.insert(doc_id);
+                        return !first_only;
                     }
                     true
                 };
                 if reader.has_doc_ids() {
                     reader.visit_doc_ids(entry.index_start, entry.index_end, admit);
+                    if first_only && doc_ids.len() != 0 {
+                        return doc_ids;
+                    }
                 } else {
                     for pos in entry.index_start..entry.index_end {
                         for shape in &reader.cell_at(pos).shapes {
                             let gid = shape.geometry_id.1;
                             if !seen.contains(gid) {
                                 seen.insert(gid);
-                                admit(edge_resolver.doc_id_for(shape.geometry_id));
+                                if !admit(edge_resolver.doc_id_for(shape.geometry_id)) {
+                                    return doc_ids;
+                                }
                             }
                         }
                     }
@@ -238,6 +261,9 @@ impl<S: Surface> Intersects<S> {
                             if self.contains_point(&located.vertex(0)) {
                                 seen.insert(gid);
                                 doc_ids.insert(doc_id);
+                                if first_only {
+                                    return doc_ids;
+                                }
                                 continue;
                             }
                         }
@@ -254,6 +280,9 @@ impl<S: Surface> Intersects<S> {
                             }) {
                                 seen.insert(gid);
                                 doc_ids.insert(doc_id);
+                                if first_only {
+                                    return doc_ids;
+                                }
                                 break;
                             }
                         }
