@@ -1,7 +1,7 @@
 use std::io;
 use std::ops::Range;
 
-use crate::value::{ValueReader, ValueWriter, deserialize_vint_u64};
+use crate::value::{ValueReader, ValueWriter, deserialize_vint_u64, deserialize_vint_usize};
 
 /// See module comment.
 #[derive(Default)]
@@ -20,7 +20,7 @@ impl ValueReader for RangeValueReader {
     fn load(&mut self, mut data: &[u8]) -> io::Result<usize> {
         self.vals.clear();
         let original_num_bytes = data.len();
-        let len = deserialize_vint_u64(&mut data)? as usize;
+        let len = deserialize_vint_usize(&mut data)?;
         if len != 0 {
             let mut prev_val = deserialize_vint_u64(&mut data)?;
             for _ in 1..len {

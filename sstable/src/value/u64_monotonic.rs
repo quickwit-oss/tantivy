@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::value::{ValueReader, ValueWriter, deserialize_vint_u64};
+use crate::value::{ValueReader, ValueWriter, deserialize_vint_u64, deserialize_vint_usize};
 use crate::vint;
 
 #[derive(Default)]
@@ -18,7 +18,7 @@ impl ValueReader for U64MonotonicValueReader {
 
     fn load(&mut self, mut data: &[u8]) -> io::Result<usize> {
         let original_num_bytes = data.len();
-        let num_vals = deserialize_vint_u64(&mut data)? as usize;
+        let num_vals = deserialize_vint_usize(&mut data)?;
         self.vals.clear();
         let mut prev_val = 0u64;
         for _ in 0..num_vals {

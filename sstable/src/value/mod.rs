@@ -79,6 +79,12 @@ fn deserialize_vint_u64(data: &mut &[u8]) -> io::Result<u64> {
     Err(io::Error::new(io::ErrorKind::InvalidData, "truncated vint"))
 }
 
+fn deserialize_vint_usize(data: &mut &[u8]) -> io::Result<usize> {
+    usize::try_from(deserialize_vint_u64(data)?).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "vint exceeds usize::MAX")
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fmt;

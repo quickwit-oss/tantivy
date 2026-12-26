@@ -74,6 +74,12 @@ impl FixedSize for () {
 
 const MAX_PREALLOC: usize = 1 << 10;
 
+fn checked_len(len: u64) -> io::Result<usize> {
+    usize::try_from(len).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "length exceeds usize::MAX")
+    })
+}
+
 impl<T: BinarySerializable> BinarySerializable for Vec<T> {
     fn serialize<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
         BinarySerializable::serialize(&VInt(self.len() as u64), writer)?;
@@ -83,8 +89,8 @@ impl<T: BinarySerializable> BinarySerializable for Vec<T> {
         Ok(())
     }
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<Vec<T>> {
-        let num_items = <VInt as BinarySerializable>::deserialize(reader)?.val();
-        let mut items: Vec<T> = Vec::with_capacity((num_items as usize).min(MAX_PREALLOC));
+        let num_items = checked_len(<VInt as BinarySerializable>::deserialize(reader)?.val())?;
+        let mut items: Vec<T> = Vec::with_capacity(num_items.min(MAX_PREALLOC));
         for _ in 0..num_items {
             let item = T::deserialize(reader)?;
             items.push(item);
@@ -243,7 +249,8 @@ impl BinarySerializable for String {
     }
 
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<String> {
-        let string_length = <VInt as BinarySerializable>::deserialize(reader)?.val() as usize;
+        let string_length =
+            checked_len(<VInt as BinarySerializable>::deserialize(reader)?.val())?;
         let mut result = String::with_capacity(string_length.min(MAX_PREALLOC));
         reader
             .take(string_length as u64)
@@ -266,7 +273,8 @@ impl<'a> BinarySerializable for Cow<'a, str> {
     }
 
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<Cow<'a, str>> {
-        let string_length = <VInt as BinarySerializable>::deserialize(reader)?.val() as usize;
+        let string_length =
+            checked_len(<VInt as BinarySerializable>::deserialize(reader)?.val())?;
         let mut result = String::with_capacity(string_length.min(MAX_PREALLOC));
         reader
             .take(string_length as u64)
@@ -291,8 +299,8 @@ impl<'a> BinarySerializable for Cow<'a, [u8]> {
     }
 
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<Cow<'a, [u8]>> {
-        let num_items = <VInt as BinarySerializable>::deserialize(reader)?.val();
-        let mut items: Vec<u8> = Vec::with_capacity((num_items as usize).min(MAX_PREALLOC));
+        let num_items = checked_len(<VInt as BinarySerializable>::deserialize(reader)?.val())?;
+        let mut items: Vec<u8> = Vec::with_capacity(num_items.min(MAX_PREALLOC));
         for _ in 0..num_items {
             let item = <u8 as BinarySerializable>::deserialize(reader)?;
             items.push(item);
