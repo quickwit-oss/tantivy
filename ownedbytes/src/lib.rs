@@ -10,9 +10,18 @@ pub use stable_deref_trait::StableDeref;
 /// The backing object is required to be `StableDeref`.
 #[derive(Clone)]
 pub struct OwnedBytes {
-    data: &'static [u8],
+    // Invariant: `data` points to a slice that stays alive and immutable for as
+    // long as `box_stable_deref` is alive. We keep a raw pointer rather than a
+    // `&'static [u8]` so that dropping an `OwnedBytes` by value does not leave a
+    // protected reference to the backing buffer while that buffer is freed.
+    data: *const [u8],
     box_stable_deref: Arc<dyn Deref<Target = [u8]> + Sync + Send>,
 }
+
+// SAFETY: `OwnedBytes` only hands out shared access to immutable bytes backed by
+// a `Send + Sync` owner, and the raw pointer is kept valid by that owner.
+unsafe impl Send for OwnedBytes {}
+unsafe impl Sync for OwnedBytes {}
 
 impl OwnedBytes {
     /// Creates an empty `OwnedBytes`.
@@ -24,9 +33,9 @@ impl OwnedBytes {
     pub fn new<T: StableDeref + Deref<Target = [u8]> + 'static + Send + Sync>(
         data_holder: T,
     ) -> OwnedBytes {
-        let box_stable_deref = Arc::new(data_holder);
-        let bytes: &[u8] = box_stable_deref.deref();
-        let data = unsafe { &*(bytes as *const [u8]) };
+        let box_stable_deref: Arc<dyn Deref<Target = [u8]> + Sync + Send> = Arc::new(data_holder);
+        let bytes: &[u8] = &box_stable_deref;
+        let data: *const [u8] = bytes;
         OwnedBytes {
             data,
             box_stable_deref,
@@ -37,8 +46,9 @@ impl OwnedBytes {
     #[must_use]
     #[inline]
     pub fn slice(&self, range: Range<usize>) -> Self {
+        let data: *const [u8] = &self.as_slice()[range];
         OwnedBytes {
-            data: &self.data[range],
+            data,
             box_stable_deref: self.box_stable_deref.clone(),
         }
     }
@@ -47,19 +57,21 @@ impl OwnedBytes {
     /// `Deref` and `AsRef` are also available.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        self.data
+        // SAFETY: `self.data` points to a valid slice that is kept alive for the
+        // lifetime of `self` by `self.box_stable_deref`.
+        unsafe { &*self.data }
     }
 
     /// Returns the len of the slice.
     #[inline]
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.as_slice().len()
     }
 
     /// Returns true iff this `OwnedBytes` is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.as_slice().is_empty()
     }
 
     /// Splits the OwnedBytes into two OwnedBytes `(left, right)`.
@@ -73,7 +85,9 @@ impl OwnedBytes {
     #[inline]
     #[must_use]
     pub fn split(self, split_len: usize) -> (OwnedBytes, OwnedBytes) {
-        let (left_data, right_data) = self.data.split_at(split_len);
+        let (left_data, right_data) = self.as_slice().split_at(split_len);
+        let left_data: *const [u8] = left_data;
+        let right_data: *const [u8] = right_data;
         let right_box_stable_deref = self.box_stable_deref.clone();
         let left = OwnedBytes {
             data: left_data,
@@ -97,7 +111,7 @@ impl OwnedBytes {
     #[inline]
     #[must_use]
     pub fn rsplit(self, split_len: usize) -> (OwnedBytes, OwnedBytes) {
-        let data_len = self.data.len();
+        let data_len = self.len();
         self.split(data_len - split_len)
     }
 
@@ -105,7 +119,9 @@ impl OwnedBytes {
     ///
     /// `self` is truncated to `split_len`, left with the remaining bytes.
     pub fn split_off(&mut self, split_len: usize) -> OwnedBytes {
-        let (left, right) = self.data.split_at(split_len);
+        let (left, right) = self.as_slice().split_at(split_len);
+        let left: *const [u8] = left;
+        let right: *const [u8] = right;
         let right_box_stable_deref = self.box_stable_deref.clone();
         let right_piece = OwnedBytes {
             data: right,
@@ -118,9 +134,12 @@ impl OwnedBytes {
     /// Drops the left most `advance_len` bytes.
     #[inline]
     pub fn advance(&mut self, advance_len: usize) -> &[u8] {
-        let (data, rest) = self.data.split_at(advance_len);
+        // SAFETY: `self.data` is valid for the lifetime of `self`, and `rest`
+        // points into the same owned allocation kept alive by `self`.
+        let data: &[u8] = unsafe { &*self.data };
+        let (head, rest) = data.split_at(advance_len);
         self.data = rest;
-        data
+        head
     }
 
     /// Reads an `u8` from the `OwnedBytes` and advance by one byte.
@@ -207,23 +226,23 @@ impl AsRef<[u8]> for OwnedBytes {
 impl io::Read for OwnedBytes {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let data_len = self.data.len();
+        let data_len = self.len();
         let buf_len = buf.len();
         if data_len >= buf_len {
             let data = self.advance(buf_len);
             buf.copy_from_slice(data);
             Ok(buf_len)
         } else {
-            buf[..data_len].copy_from_slice(self.data);
-            self.data = &[];
+            let data = self.advance(data_len);
+            buf[..data_len].copy_from_slice(data);
             Ok(data_len)
         }
     }
     #[inline]
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        buf.extend(self.data);
-        let read_len = self.data.len();
-        self.data = &[];
+        let read_len = self.len();
+        let data = self.advance(read_len);
+        buf.extend_from_slice(data);
         Ok(read_len)
     }
     #[inline]
@@ -244,6 +263,13 @@ mod tests {
     use std::io::{self, Read};
 
     use super::OwnedBytes;
+
+    #[test]
+    fn test_owned_bytes_drop_and_auto_traits() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<OwnedBytes>();
+        drop(OwnedBytes::new(vec![1u8]));
+    }
 
     #[test]
     fn test_owned_bytes_debug() {
