@@ -59,10 +59,30 @@ pub trait ValueWriter: Default {
     fn clear(&mut self);
 }
 
-fn deserialize_vint_u64(data: &mut &[u8]) -> u64 {
-    let (num_bytes, val) = super::vint::deserialize_read(data);
-    *data = &data[num_bytes..];
-    val
+fn deserialize_vint_u64(data: &mut &[u8]) -> io::Result<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    for (i, &b) in data.iter().enumerate() {
+        if shift >= 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vint exceeds 64 bits",
+            ));
+        }
+        result |= u64::from(b & 0x7f) << shift;
+        if b < 0x80 {
+            *data = &data[i + 1..];
+            return Ok(result);
+        }
+        shift += 7;
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidData, "truncated vint"))
+}
+
+fn deserialize_vint_usize(data: &mut &[u8]) -> io::Result<usize> {
+    usize::try_from(deserialize_vint_u64(data)?).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "vint exceeds usize::MAX")
+    })
 }
 
 #[cfg(test)]
