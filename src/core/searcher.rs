@@ -130,6 +130,10 @@ impl Searcher {
 
     /// Return the overall number of documents containing
     /// the given term.
+    ///
+    /// Documents that have been deleted but not yet removed by a merge are still counted:
+    /// deletions only update the term dictionary when segments are merged. As a result,
+    /// this can be larger than the number of live documents matching the term.
     pub fn doc_freq(&self, term: &Term) -> crate::Result<u64> {
         let mut total_doc_freq = 0;
         for segment_reader in &self.inner.segment_readers {
@@ -142,6 +146,9 @@ impl Searcher {
 
     /// Return the overall number of documents containing
     /// the given term in an asynchronous manner.
+    ///
+    /// Like [`Searcher::doc_freq`], this counts documents that have been deleted
+    /// but not yet removed by a merge.
     #[cfg(feature = "quickwit")]
     pub async fn doc_freq_async(&self, term: &Term) -> crate::Result<u64> {
         let mut total_doc_freq = 0;
