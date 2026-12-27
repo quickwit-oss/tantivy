@@ -1,7 +1,9 @@
+use std::ops::Range;
+
 use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::query::term_query::TermScorer;
 use crate::query::Scorer;
-use crate::{DocId, DocSet, Score, TERMINATED};
+use crate::{DocId, DocSet, Score};
 
 /// Block-max pruning for top-K over intersection of term scorers.
 ///
@@ -19,6 +21,7 @@ use crate::{DocId, DocSet, Score, TERMINATED};
 pub(crate) fn block_wand_intersection(
     mut scorers: Vec<TermScorer>,
     mut threshold: Score,
+    range: Range<DocId>,
     callback: &mut dyn FnMut(DocId, Score) -> Score,
 ) {
     assert!(scorers.len() >= 2);
@@ -44,14 +47,14 @@ pub(crate) fn block_wand_intersection(
     let fieldnorm_reader = leader.fieldnorm_reader().clone();
     let bm25_weight = leader.bm25_weight().clone();
 
-    let mut doc = leader.doc();
+    let mut doc = leader.doc().max(range.start);
 
     let mut secondary_block_max_scores: Box<[f32]> =
         vec![0.0f32; secondaries.len()].into_boxed_slice();
     let mut secondary_suffix_block_max: Box<[f32]> =
         vec![0.0f32; secondaries.len()].into_boxed_slice();
 
-    while doc < TERMINATED {
+    while doc < range.end {
         // --- Phase 1: Block-level pruning ---
         //
         // Position all skip readers on the block containing `doc`.
@@ -63,7 +66,7 @@ pub(crate) fn block_wand_intersection(
         // This ensures the block_max values are valid for all docs in [doc, window_end].
         // Different scorers have independently aligned blocks, so we must use the
         // smallest window where all block_max values hold.
-        let mut window_end: DocId = leader.last_doc_in_block();
+        let mut window_end = leader.last_doc_in_block().min(range.end - 1);
 
         let mut secondary_block_max_sum: Score = 0.0;
         let num_secondaries = secondaries.len();
@@ -238,7 +241,7 @@ mod tests {
             limit
         };
 
-        super::block_wand_intersection(term_scorers, Score::MIN, callback);
+        super::block_wand_intersection(term_scorers, Score::MIN, 0..TERMINATED, callback);
         checkpoints
     }
 

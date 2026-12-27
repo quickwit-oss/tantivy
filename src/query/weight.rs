@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use super::Scorer;
 use crate::docset::{SeekDangerResult, COLLECT_BLOCK_BUFFER_LEN};
@@ -49,10 +50,14 @@ pub(crate) fn for_each_docset_buffered<T: DocSet + ?Sized>(
 pub(crate) fn for_each_pruning_scorer<TScorer: Scorer + ?Sized>(
     scorer: &mut TScorer,
     mut threshold: Score,
+    range: Range<DocId>,
     callback: &mut dyn FnMut(DocId, Score) -> Score,
 ) {
     let mut doc = scorer.doc();
-    while doc != TERMINATED {
+    if doc < range.start {
+        doc = scorer.seek(range.start);
+    }
+    while doc < range.end {
         let score = scorer.score();
         if score > threshold {
             threshold = callback(doc, score);
@@ -159,7 +164,30 @@ pub trait Weight: Send + Sync + 'static {
         callback: &mut dyn FnMut(DocId, Score) -> Score,
     ) -> crate::Result<()> {
         let mut scorer = self.scorer(reader, 1.0)?;
-        for_each_pruning_scorer(scorer.as_mut(), threshold, callback);
+        for_each_pruning_scorer(scorer.as_mut(), threshold, 0..TERMINATED, callback);
+        Ok(())
+    }
+
+    /// Like [`Weight::for_each_pruning`], restricted to a half-open range of segment-local
+    /// document IDs. Only hits in `range` can update the threshold. The range does not
+    /// affect scoring statistics or filter deleted documents.
+    ///
+    /// Empty ranges and ranges outside the segment produce no callbacks. The default
+    /// implementation seeks the scorer to the lower bound. Weights with specialized
+    /// pruning can override this method to keep their optimizations.
+    fn for_each_pruning_in_range(
+        &self,
+        threshold: Score,
+        reader: &SegmentReader,
+        range: Range<DocId>,
+        callback: &mut dyn FnMut(DocId, Score) -> Score,
+    ) -> crate::Result<()> {
+        let range = range.start..range.end.min(reader.max_doc());
+        if range.is_empty() {
+            return Ok(());
+        }
+        let mut scorer = self.scorer(reader, 1.0)?;
+        for_each_pruning_scorer(scorer.as_mut(), threshold, range, callback);
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 
 use crate::query::term_query::TermScorer;
 use crate::query::Scorer;
@@ -142,18 +142,51 @@ fn advance_all_scorers_on_pivot(term_scorers: &mut Vec<TermScorerWithMaxScore>, 
     term_scorers.sort_by_key(|scorer| scorer.doc());
 }
 
+// A stable sort preserves the order in which scorers arrived at the same doc.
+// With three or more contributions this can affect rounding of the f32 sum.
+// At a non-positive threshold the prefix is a plain merge of postings. If
+// the next docs are distinct, sorting after seeking recovers its exact state.
+// Otherwise keep the original traversal and suppress callbacks before start.
+fn seek_union(scorers: &mut Vec<TermScorer>, start: DocId, threshold: Score) {
+    if scorers.len() > 2 {
+        if threshold > 0.0 {
+            return;
+        }
+        let mut docs: Vec<_> = scorers
+            .iter()
+            .map(|scorer| {
+                if scorer.doc() < start {
+                    scorer.clone().seek(start)
+                } else {
+                    scorer.doc()
+                }
+            })
+            .filter(|&doc| doc != TERMINATED)
+            .collect();
+        docs.sort_unstable();
+        if docs.len() > 2 && docs.windows(2).any(|pair| pair[0] == pair[1]) {
+            return;
+        }
+    }
+    scorers.retain_mut(|scorer| scorer.doc() >= start || scorer.seek(start) != TERMINATED);
+}
+
 /// Implements the WAND (Weak AND) algorithm for dynamic pruning
 /// described in the paper "Faster Top-k Document Retrieval Using Block-Max Indexes".
 /// Link: <http://engineering.nyu.edu/~suel/papers/bmw.pdf>
 pub fn block_wand(
     mut scorers: Vec<TermScorer>,
     mut threshold: Score,
+    range: Range<DocId>,
     callback: &mut dyn FnMut(u32, Score) -> Score,
 ) {
     scorers.retain(|scorer| scorer.doc() < TERMINATED);
     if scorers.len() == 1 {
         let scorer = scorers.pop().unwrap();
-        return block_wand_single_scorer(scorer, threshold, callback);
+        return block_wand_single_scorer(scorer, threshold, range, callback);
+    }
+    if range.start > 0 {
+        seek_union(&mut scorers, range.start, threshold);
     }
     let mut scorers: Vec<TermScorerWithMaxScore> = scorers
         .iter_mut()
@@ -164,6 +197,9 @@ pub fn block_wand(
     while let Some((before_pivot_len, pivot_len, pivot_doc)) =
         find_pivot_doc(&scorers[..], threshold)
     {
+        if pivot_doc >= range.end {
+            break;
+        }
         debug_assert!(scorers.iter().map(|scorer| scorer.doc()).is_sorted());
         debug_assert_ne!(pivot_doc, TERMINATED);
         debug_assert!(before_pivot_len < pivot_len);
@@ -207,7 +243,7 @@ pub fn block_wand(
             .map(|scorer| scorer.score())
             .sum();
 
-        if score > threshold {
+        if pivot_doc >= range.start && score > threshold {
             threshold = callback(pivot_doc, score);
         }
         // let's advance all of the scorers that are currently positioned on the pivot.
@@ -226,15 +262,20 @@ pub fn block_wand(
 pub fn block_wand_single_scorer(
     mut scorer: TermScorer,
     mut threshold: Score,
+    range: Range<DocId>,
     callback: &mut dyn FnMut(u32, Score) -> Score,
 ) {
     let mut doc = scorer.doc();
-    loop {
+    if doc < range.start {
+        doc = range.start;
+        scorer.seek_block(doc);
+    }
+    while doc < range.end {
         // We position the scorer on a block that can reach
         // the threshold.
         while scorer.block_max_score() <= threshold {
             let last_doc_in_block = scorer.last_doc_in_block();
-            if last_doc_in_block == TERMINATED {
+            if last_doc_in_block >= range.end - 1 {
                 return;
             }
             doc = last_doc_in_block + 1;
@@ -242,7 +283,7 @@ pub fn block_wand_single_scorer(
         }
         // Seek will effectively load that block.
         doc = scorer.seek(doc);
-        if doc == TERMINATED {
+        if doc >= range.end {
             break;
         }
         loop {
@@ -255,12 +296,14 @@ pub fn block_wand_single_scorer(
                 break;
             }
             doc = scorer.advance();
-            if doc == TERMINATED {
+            if doc >= range.end {
                 return;
             }
         }
         doc += 1;
-        scorer.seek_block(doc);
+        if doc < range.end {
+            scorer.seek_block(doc);
+        }
     }
 }
 
@@ -352,9 +395,9 @@ mod tests {
 
         if term_scorers.len() == 1 {
             let scorer = term_scorers.pop().unwrap();
-            super::block_wand_single_scorer(scorer, Score::MIN, callback);
+            super::block_wand_single_scorer(scorer, Score::MIN, 0..TERMINATED, callback);
         } else {
-            super::block_wand(term_scorers, Score::MIN, callback);
+            super::block_wand(term_scorers, Score::MIN, 0..TERMINATED, callback);
         }
         checkpoints
     }
