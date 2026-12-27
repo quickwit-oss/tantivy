@@ -147,7 +147,7 @@ fn advance_all_scorers_on_pivot(term_scorers: &mut Vec<TermScorerWithMaxScore>, 
 // At a non-positive threshold the prefix is a plain merge of postings. If
 // the next docs are distinct, sorting after seeking recovers its exact state.
 // Otherwise keep the original traversal and suppress callbacks before start.
-fn seek_union(scorers: &mut Vec<TermScorer>, start: DocId, threshold: Score) {
+fn seek_union(scorers: &mut Vec<TermScorerWithMaxScore>, start: DocId, threshold: Score) {
     if scorers.len() > 2 {
         if threshold > 0.0 {
             return;
@@ -156,7 +156,7 @@ fn seek_union(scorers: &mut Vec<TermScorer>, start: DocId, threshold: Score) {
             .iter()
             .map(|scorer| {
                 if scorer.doc() < start {
-                    scorer.clone().seek(start)
+                    scorer.scorer.clone().seek(start)
                 } else {
                     scorer.doc()
                 }
@@ -177,77 +177,81 @@ fn seek_union(scorers: &mut Vec<TermScorer>, start: DocId, threshold: Score) {
 pub fn block_wand(
     mut scorers: Vec<TermScorer>,
     mut threshold: Score,
-    range: Range<DocId>,
+    ranges: impl Iterator<Item = Range<DocId>>,
     callback: &mut dyn FnMut(u32, Score) -> Score,
 ) {
     scorers.retain(|scorer| scorer.doc() < TERMINATED);
     if scorers.len() == 1 {
         let scorer = scorers.pop().unwrap();
-        return block_wand_single_scorer(scorer, threshold, range, callback);
-    }
-    if range.start > 0 {
-        seek_union(&mut scorers, range.start, threshold);
+        return block_wand_single_scorer(scorer, threshold, ranges, callback);
     }
     let mut scorers: Vec<TermScorerWithMaxScore> = scorers
         .iter_mut()
         .map(TermScorerWithMaxScore::from)
         .collect();
-    // At this point we need to ensure that the scorers are sorted!
-    scorers.sort_by_key(|scorer| scorer.doc());
-    while let Some((before_pivot_len, pivot_len, pivot_doc)) =
-        find_pivot_doc(&scorers[..], threshold)
-    {
-        if pivot_doc >= range.end {
-            break;
+    for range in ranges {
+        if range.start > 0 {
+            seek_union(&mut scorers, range.start, threshold);
         }
-        debug_assert!(scorers.iter().map(|scorer| scorer.doc()).is_sorted());
-        debug_assert_ne!(pivot_doc, TERMINATED);
-        debug_assert!(before_pivot_len < pivot_len);
+        scorers.sort_by_key(|scorer| scorer.doc());
+        while let Some((before_pivot_len, pivot_len, pivot_doc)) =
+            find_pivot_doc(&scorers[..], threshold)
+        {
+            if pivot_doc >= range.end {
+                break;
+            }
+            debug_assert!(scorers.iter().map(|scorer| scorer.doc()).is_sorted());
+            debug_assert_ne!(pivot_doc, TERMINATED);
+            debug_assert!(before_pivot_len < pivot_len);
 
-        let block_max_score_upperbound: Score = scorers[..pivot_len]
-            .iter_mut()
-            .map(|scorer| {
-                scorer.seek_block(pivot_doc);
-                scorer.block_max_score()
-            })
-            .sum();
+            let block_max_score_upperbound: Score = scorers[..pivot_len]
+                .iter_mut()
+                .map(|scorer| {
+                    scorer.seek_block(pivot_doc);
+                    scorer.block_max_score()
+                })
+                .sum();
 
-        // Beware after shallow advance, skip readers can be in advance compared to
-        // the segment posting lists.
-        //
-        // `block_segment_postings.load_block()` need to be called separately.
-        if block_max_score_upperbound <= threshold {
-            // Block max condition was not reached
-            // We could get away by simply advancing the scorers to DocId + 1 but it would
-            // be inefficient. The optimization requires proper explanation and was
-            // isolated in a different function.
-            block_max_was_too_low_advance_one_scorer(&mut scorers, pivot_len);
-            continue;
-        }
-
-        // Block max condition is observed.
-        //
-        // Let's try and advance all scorers before the pivot to the pivot.
-        if !align_scorers(&mut scorers, pivot_doc, before_pivot_len) {
-            // At least of the scorer does not contain the pivot.
+            // Beware after shallow advance, skip readers can be in advance compared to
+            // the segment posting lists.
             //
-            // Let's stop scoring this pivot and go through the pivot selection again.
-            // Note that the current pivot is not necessarily a bad candidate and it
-            // may be picked again.
-            continue;
-        }
+            // `block_segment_postings.load_block()` need to be called separately.
+            if block_max_score_upperbound <= threshold {
+                // Block max condition was not reached
+                // We could get away by simply advancing the scorers to DocId + 1 but it would
+                // be inefficient. The optimization requires proper explanation and was
+                // isolated in a different function.
+                block_max_was_too_low_advance_one_scorer(&mut scorers, pivot_len);
+                continue;
+            }
 
-        // At this point, all scorers are positioned on the doc.
-        let score = scorers[..pivot_len]
-            .iter_mut()
-            .map(|scorer| scorer.score())
-            .sum();
+            // Block max condition is observed.
+            //
+            // Let's try and advance all scorers before the pivot to the pivot.
+            if !align_scorers(&mut scorers, pivot_doc, before_pivot_len) {
+                // At least of the scorer does not contain the pivot.
+                //
+                // Let's stop scoring this pivot and go through the pivot selection again.
+                // Note that the current pivot is not necessarily a bad candidate and it
+                // may be picked again.
+                continue;
+            }
 
-        if pivot_doc >= range.start && score > threshold {
-            threshold = callback(pivot_doc, score);
+            // If we had to retain the pivot history across a gap, no score
+            // or callback is needed until the next interval.
+            if pivot_doc >= range.start {
+                let score = scorers[..pivot_len]
+                    .iter_mut()
+                    .map(|scorer| scorer.score())
+                    .sum();
+
+                if score > threshold {
+                    threshold = callback(pivot_doc, score);
+                }
+            }
+            // let's advance all of the scorers that are currently positioned on the pivot.
+            advance_all_scorers_on_pivot(&mut scorers, pivot_len);
         }
-        // let's advance all of the scorers that are currently positioned on the pivot.
-        advance_all_scorers_on_pivot(&mut scorers, pivot_len);
     }
 }
 
@@ -262,47 +266,49 @@ pub fn block_wand(
 pub fn block_wand_single_scorer(
     mut scorer: TermScorer,
     mut threshold: Score,
-    range: Range<DocId>,
+    ranges: impl Iterator<Item = Range<DocId>>,
     callback: &mut dyn FnMut(u32, Score) -> Score,
 ) {
     let mut doc = scorer.doc();
-    if doc < range.start {
-        doc = range.start;
-        scorer.seek_block(doc);
-    }
-    while doc < range.end {
-        // We position the scorer on a block that can reach
-        // the threshold.
-        while scorer.block_max_score() <= threshold {
-            let last_doc_in_block = scorer.last_doc_in_block();
-            if last_doc_in_block >= range.end - 1 {
-                return;
-            }
-            doc = last_doc_in_block + 1;
+    for range in ranges {
+        if doc < range.start {
+            doc = range.start;
             scorer.seek_block(doc);
         }
-        // Seek will effectively load that block.
-        doc = scorer.seek(doc);
-        if doc >= range.end {
-            break;
-        }
-        loop {
-            let score = scorer.score();
-            if score > threshold {
-                threshold = callback(doc, score);
+        'blocks: while doc < range.end {
+            // We position the scorer on a block that can reach
+            // the threshold.
+            while scorer.block_max_score() <= threshold {
+                let last_doc_in_block = scorer.last_doc_in_block();
+                if last_doc_in_block >= range.end - 1 {
+                    break 'blocks;
+                }
+                doc = last_doc_in_block + 1;
+                scorer.seek_block(doc);
             }
-            debug_assert!(doc <= scorer.last_doc_in_block());
-            if doc == scorer.last_doc_in_block() {
+            // Seek will effectively load that block.
+            doc = scorer.seek(doc);
+            if doc >= range.end {
                 break;
             }
-            doc = scorer.advance();
-            if doc >= range.end {
-                return;
+            loop {
+                let score = scorer.score();
+                if score > threshold {
+                    threshold = callback(doc, score);
+                }
+                debug_assert!(doc <= scorer.last_doc_in_block());
+                if doc == scorer.last_doc_in_block() {
+                    break;
+                }
+                doc = scorer.advance();
+                if doc >= range.end {
+                    break 'blocks;
+                }
             }
-        }
-        doc += 1;
-        if doc < range.end {
-            scorer.seek_block(doc);
+            doc += 1;
+            if doc < range.end {
+                scorer.seek_block(doc);
+            }
         }
     }
 }
@@ -395,9 +401,19 @@ mod tests {
 
         if term_scorers.len() == 1 {
             let scorer = term_scorers.pop().unwrap();
-            super::block_wand_single_scorer(scorer, Score::MIN, 0..TERMINATED, callback);
+            super::block_wand_single_scorer(
+                scorer,
+                Score::MIN,
+                std::iter::once(0..TERMINATED),
+                callback,
+            );
         } else {
-            super::block_wand(term_scorers, Score::MIN, 0..TERMINATED, callback);
+            super::block_wand(
+                term_scorers,
+                Score::MIN,
+                std::iter::once(0..TERMINATED),
+                callback,
+            );
         }
         checkpoints
     }

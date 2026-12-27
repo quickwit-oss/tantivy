@@ -7,7 +7,7 @@ use crate::index::SegmentReader;
 use crate::postings::SegmentPostings;
 use crate::query::bm25::Bm25Weight;
 use crate::query::explanation::does_not_match;
-use crate::query::weight::{for_each_docset_buffered, for_each_scorer};
+use crate::query::weight::{checked_ranges, for_each_docset_buffered, for_each_scorer};
 use crate::query::{AllScorer, AllWeight, EmptyScorer, Explanation, Scorer, Weight};
 use crate::schema::IndexRecordOption;
 use crate::{DocId, Score, TantivyError, Term};
@@ -137,13 +137,39 @@ impl Weight for TermWeight {
         if range.is_empty() {
             return Ok(());
         }
+        self.prune_ranges(threshold, reader, std::iter::once(range), callback)
+    }
+
+    fn for_each_pruning_in_ranges(
+        &self,
+        threshold: Score,
+        reader: &SegmentReader,
+        ranges: &[Range<DocId>],
+        callback: &mut dyn FnMut(DocId, Score) -> Score,
+    ) -> crate::Result<()> {
+        let ranges = checked_ranges(ranges, reader.max_doc())?;
+        if ranges.clone().next().is_none() {
+            return Ok(());
+        }
+        self.prune_ranges(threshold, reader, ranges, callback)
+    }
+}
+
+impl TermWeight {
+    fn prune_ranges(
+        &self,
+        threshold: Score,
+        reader: &SegmentReader,
+        ranges: impl Iterator<Item = Range<DocId>>,
+        callback: &mut dyn FnMut(DocId, Score) -> Score,
+    ) -> crate::Result<()> {
         let specialized_scorer = self.specialized_scorer(reader, 1.0)?;
         match specialized_scorer {
             TermOrEmptyOrAllScorer::TermScorer(term_scorer) => {
                 crate::query::boolean_query::block_wand_single_scorer(
                     *term_scorer,
                     threshold,
-                    range,
+                    ranges,
                     callback,
                 );
             }
@@ -156,9 +182,7 @@ impl Weight for TermWeight {
         }
         Ok(())
     }
-}
 
-impl TermWeight {
     pub fn new(
         term: Term,
         index_record_option: IndexRecordOption,

@@ -9,7 +9,9 @@ use crate::query::disjunction::Disjunction;
 use crate::query::explanation::does_not_match;
 use crate::query::score_combiner::{DoNothingCombiner, ScoreCombiner};
 use crate::query::term_query::TermScorer;
-use crate::query::weight::{for_each_docset_buffered, for_each_pruning_scorer, for_each_scorer};
+use crate::query::weight::{
+    checked_ranges, for_each_docset_buffered, for_each_pruning_scorer, for_each_scorer,
+};
 use crate::query::{
     intersect_scorers, AllScorer, BufferedUnionScorer, EmptyScorer, Exclude, Explanation, Occur,
     RequiredOptionalScorer, Scorer, Weight,
@@ -695,6 +697,32 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
         if range.is_empty() {
             return Ok(());
         }
+        self.prune_ranges(threshold, reader, std::iter::once(range), callback)
+    }
+
+    fn for_each_pruning_in_ranges(
+        &self,
+        threshold: Score,
+        reader: &SegmentReader,
+        ranges: &[Range<DocId>],
+        callback: &mut dyn FnMut(DocId, Score) -> Score,
+    ) -> crate::Result<()> {
+        let ranges = checked_ranges(ranges, reader.max_doc())?;
+        if ranges.clone().next().is_none() {
+            return Ok(());
+        }
+        self.prune_ranges(threshold, reader, ranges, callback)
+    }
+}
+
+impl<TScoreCombiner: ScoreCombiner> BooleanWeight<TScoreCombiner> {
+    fn prune_ranges(
+        &self,
+        threshold: Score,
+        reader: &SegmentReader,
+        ranges: impl Iterator<Item = Range<DocId>>,
+        callback: &mut dyn FnMut(DocId, Score) -> Score,
+    ) -> crate::Result<()> {
         let scorer = self.complex_scorer(reader, 1.0, &self.score_combiner_fn)?;
         let num_docs = reader.num_docs();
         match scorer {
@@ -703,11 +731,11 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
             // every matching term and falls back to the plain union.
             SpecializedScorer::TermUnion(term_scorers) => {
                 if TScoreCombiner::SUPPORTS_BLOCK_WAND {
-                    super::block_wand(term_scorers, threshold, range, callback);
+                    super::block_wand(term_scorers, threshold, ranges, callback);
                 } else {
                     let mut union_scorer =
                         BufferedUnionScorer::build(term_scorers, &self.score_combiner_fn, num_docs);
-                    for_each_pruning_scorer(&mut union_scorer, threshold, range, callback);
+                    for_each_pruning_scorer(&mut union_scorer, threshold, ranges, callback);
                 }
             }
             // An intersection sums its term scores whatever the combiner:
@@ -716,10 +744,10 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
             // shapes how *should* clauses combine. Block-WAND's summing
             // therefore matches the unpruned scorer here for every combiner.
             SpecializedScorer::TermIntersection(term_scorers) => {
-                super::block_wand_intersection(term_scorers, threshold, range, callback);
+                super::block_wand_intersection(term_scorers, threshold, ranges, callback);
             }
             SpecializedScorer::Other(mut scorer) => {
-                for_each_pruning_scorer(scorer.as_mut(), threshold, range, callback);
+                for_each_pruning_scorer(scorer.as_mut(), threshold, ranges, callback);
             }
         }
         Ok(())

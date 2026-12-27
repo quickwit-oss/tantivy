@@ -50,20 +50,43 @@ pub(crate) fn for_each_docset_buffered<T: DocSet + ?Sized>(
 pub(crate) fn for_each_pruning_scorer<TScorer: Scorer + ?Sized>(
     scorer: &mut TScorer,
     mut threshold: Score,
-    range: Range<DocId>,
+    ranges: impl Iterator<Item = Range<DocId>>,
     callback: &mut dyn FnMut(DocId, Score) -> Score,
 ) {
     let mut doc = scorer.doc();
-    if doc < range.start {
-        doc = scorer.seek(range.start);
-    }
-    while doc < range.end {
-        let score = scorer.score();
-        if score > threshold {
-            threshold = callback(doc, score);
+    for range in ranges {
+        if doc < range.start {
+            doc = scorer.seek(range.start);
         }
-        doc = scorer.advance();
+        while doc < range.end {
+            let score = scorer.score();
+            if score > threshold {
+                threshold = callback(doc, score);
+            }
+            doc = scorer.advance();
+        }
     }
+}
+
+// Validate before the first callback. Ignore empty intervals and clip to
+// the segment, so even an end beyond TERMINATED is safe.
+pub(crate) fn checked_ranges(
+    ranges: &[Range<DocId>],
+    max_doc: DocId,
+) -> crate::Result<impl Iterator<Item = Range<DocId>> + Clone + '_> {
+    let mut end = 0;
+    for range in ranges.iter().filter(|range| !range.is_empty()) {
+        if range.start < end {
+            return Err(crate::TantivyError::InvalidArgument(
+                "document ranges must be ordered and disjoint".to_string(),
+            ));
+        }
+        end = range.end;
+    }
+    Ok(ranges
+        .iter()
+        .map(move |r| r.start..r.end.min(max_doc))
+        .filter(|r| !r.is_empty()))
 }
 
 /// A Weight is the specialization of a `Query`
@@ -164,7 +187,12 @@ pub trait Weight: Send + Sync + 'static {
         callback: &mut dyn FnMut(DocId, Score) -> Score,
     ) -> crate::Result<()> {
         let mut scorer = self.scorer(reader, 1.0)?;
-        for_each_pruning_scorer(scorer.as_mut(), threshold, 0..TERMINATED, callback);
+        for_each_pruning_scorer(
+            scorer.as_mut(),
+            threshold,
+            std::iter::once(0..TERMINATED),
+            callback,
+        );
         Ok(())
     }
 
@@ -187,7 +215,31 @@ pub trait Weight: Send + Sync + 'static {
             return Ok(());
         }
         let mut scorer = self.scorer(reader, 1.0)?;
-        for_each_pruning_scorer(scorer.as_mut(), threshold, range, callback);
+        for_each_pruning_scorer(scorer.as_mut(), threshold, std::iter::once(range), callback);
+        Ok(())
+    }
+
+    /// Like [`Weight::for_each_pruning_in_range`] over several half-open,
+    /// segment-local ranges. Nonempty ranges must be sorted and disjoint.
+    /// Invalid input is rejected before any callbacks. Adjacent ranges are
+    /// allowed. Empty ranges and documents outside the segment are ignored.
+    ///
+    /// The scorer and threshold are shared across ranges. Only matches inside
+    /// the ranges can update the threshold. A union may traverse a gap when
+    /// skipping it could change the order of floating-point additions.
+    fn for_each_pruning_in_ranges(
+        &self,
+        threshold: Score,
+        reader: &SegmentReader,
+        ranges: &[Range<DocId>],
+        callback: &mut dyn FnMut(DocId, Score) -> Score,
+    ) -> crate::Result<()> {
+        let ranges = checked_ranges(ranges, reader.max_doc())?;
+        if ranges.clone().next().is_none() {
+            return Ok(());
+        }
+        let mut scorer = self.scorer(reader, 1.0)?;
+        for_each_pruning_scorer(scorer.as_mut(), threshold, ranges, callback);
         Ok(())
     }
 }

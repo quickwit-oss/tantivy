@@ -21,7 +21,7 @@ use crate::{DocId, DocSet, Score};
 pub(crate) fn block_wand_intersection(
     mut scorers: Vec<TermScorer>,
     mut threshold: Score,
-    range: Range<DocId>,
+    ranges: impl Iterator<Item = Range<DocId>>,
     callback: &mut dyn FnMut(DocId, Score) -> Score,
 ) {
     assert!(scorers.len() >= 2);
@@ -47,137 +47,140 @@ pub(crate) fn block_wand_intersection(
     let fieldnorm_reader = leader.fieldnorm_reader().clone();
     let bm25_weight = leader.bm25_weight().clone();
 
-    let mut doc = leader.doc().max(range.start);
+    let mut doc = leader.doc();
 
     let mut secondary_block_max_scores: Box<[f32]> =
         vec![0.0f32; secondaries.len()].into_boxed_slice();
     let mut secondary_suffix_block_max: Box<[f32]> =
         vec![0.0f32; secondaries.len()].into_boxed_slice();
 
-    while doc < range.end {
-        // --- Phase 1: Block-level pruning ---
-        //
-        // Position all skip readers on the block containing `doc`.
-        // seek_block is cheap: it only advances the skip reader, no block decompression.
-        leader.seek_block(doc);
-        let leader_block_max: Score = leader.block_max_score();
+    for range in ranges {
+        doc = doc.max(range.start);
+        while doc < range.end {
+            // --- Phase 1: Block-level pruning ---
+            //
+            // Position all skip readers on the block containing `doc`.
+            // seek_block is cheap: it only advances the skip reader, no block decompression.
+            leader.seek_block(doc);
+            let leader_block_max: Score = leader.block_max_score();
 
-        // Compute the window end as the minimum last_doc_in_block across all scorers.
-        // This ensures the block_max values are valid for all docs in [doc, window_end].
-        // Different scorers have independently aligned blocks, so we must use the
-        // smallest window where all block_max values hold.
-        let mut window_end = leader.last_doc_in_block().min(range.end - 1);
+            // Compute the window end as the minimum last_doc_in_block across all scorers.
+            // This ensures the block_max values are valid for all docs in [doc, window_end].
+            // Different scorers have independently aligned blocks, so we must use the
+            // smallest window where all block_max values hold.
+            let mut window_end = leader.last_doc_in_block().min(range.end - 1);
 
-        let mut secondary_block_max_sum: Score = 0.0;
-        let num_secondaries = secondaries.len();
-        for (idx, secondary) in secondaries.iter_mut().enumerate() {
-            secondary.block_cursor().seek_block(doc);
-            if !secondary.block_cursor().has_remaining_docs() {
-                return;
-            }
-            window_end = window_end.min(secondary.last_doc_in_block());
-            let bms = secondary.block_max_score();
-            secondary_block_max_scores[idx] = bms;
-            secondary_block_max_sum += bms;
-        }
-
-        if leader_block_max + secondary_block_max_sum <= threshold {
-            // The entire window cannot beat the threshold. Skip past it.
-            doc = window_end + 1;
-            continue;
-        }
-
-        // --- Phase 2: Batch processing within the window ---
-        //
-        // Score-first approach: decode the leader's block, filter by threshold,
-        // then check intersection membership only for survivors. This avoids expensive
-        // secondary seeks for docs that can't beat the threshold.
-        let block_cursor = leader.block_cursor();
-        // seek loads the block and returns the in-block index of the first doc >= `doc`.
-        let start_idx = block_cursor.seek(doc);
-
-        // Use the branchless binary search on the doc decoder to find the first
-        // index past window_end.
-        let end_idx = block_cursor
-            .doc_decoder
-            .seek_within_block(window_end + 1)
-            .min(block_cursor.block_len());
-
-        let block_docs = &block_cursor.doc_decoder.output_array()[start_idx..end_idx];
-        let block_freqs = &block_cursor.freq_output_array()[start_idx..end_idx];
-
-        // Pass 1: Batch-compute leader BM25 scores and branchlessly filter
-        // candidates that can't beat the threshold.
-        //
-        // The trick: always write to the buffer at `num_candidates`, then
-        // conditionally advance the count. The compiler can turn this into
-        // a cmov instead of a branch, avoiding misprediction costs.
-        let score_threshold = threshold - secondary_block_max_sum;
-        let mut candidate_doc_ids = [0u32; COMPRESSION_BLOCK_SIZE];
-        let mut candidate_scores = [0.0f32; COMPRESSION_BLOCK_SIZE];
-        let mut num_candidates = 0usize;
-
-        for (candidate_doc, term_freq) in
-            block_docs.iter().copied().zip(block_freqs.iter().copied())
-        {
-            let fieldnorm_id = fieldnorm_reader.fieldnorm_id(candidate_doc);
-            let leader_score = bm25_weight.score(fieldnorm_id, term_freq);
-            candidate_doc_ids[num_candidates] = candidate_doc;
-            candidate_scores[num_candidates] = leader_score;
-            num_candidates += (leader_score > score_threshold) as usize;
-        }
-
-        // Precompute suffix sums: suffix[i] = sum of block_max for secondaries[i+1..].
-        // Used in Phase 2 to prune candidates that can't beat threshold even with
-        // remaining secondaries contributing their block_max.
-        if num_candidates == 0 {
-            doc = window_end + 1;
-            continue;
-        }
-
-        let mut running = 0.0f32;
-        for idx in (0..num_secondaries).rev() {
-            secondary_suffix_block_max[idx] = running;
-            running += secondary_block_max_scores[idx];
-        }
-
-        // Pass 2: Check intersection membership only for survivors.
-        // score_threshold may be stale (threshold can increase from callbacks),
-        // but that's conservative — we may check a few extra candidates, never miss one.
-        'next_candidate: for candidate_idx in 0..num_candidates {
-            let candidate_doc = candidate_doc_ids[candidate_idx];
-            let mut total_score: Score = candidate_scores[candidate_idx];
-
-            for (secondary_idx, secondary) in secondaries.iter_mut().enumerate() {
-                // If a previous candidate already advanced this secondary past
-                // candidate_doc, the candidate can't be in the intersection.
-                if secondary.doc() > candidate_doc {
-                    continue 'next_candidate;
-                }
-                let seek_result = secondary.seek(candidate_doc);
-                if seek_result != candidate_doc {
-                    continue 'next_candidate;
-                }
-                total_score += secondary.score();
-
-                // Prune: even if all remaining secondaries score at their block max,
-                // can we still beat the threshold?
-                if total_score + secondary_suffix_block_max[secondary_idx] <= threshold {
-                    continue 'next_candidate;
-                }
-            }
-
-            // All secondaries matched.
-            if total_score > threshold {
-                threshold = callback(candidate_doc, total_score);
-
-                if leader_max_score + secondaries_global_max_sum <= threshold {
+            let mut secondary_block_max_sum: Score = 0.0;
+            let num_secondaries = secondaries.len();
+            for (idx, secondary) in secondaries.iter_mut().enumerate() {
+                secondary.block_cursor().seek_block(doc);
+                if !secondary.block_cursor().has_remaining_docs() {
                     return;
                 }
+                window_end = window_end.min(secondary.last_doc_in_block());
+                let bms = secondary.block_max_score();
+                secondary_block_max_scores[idx] = bms;
+                secondary_block_max_sum += bms;
             }
-        }
 
-        doc = window_end + 1;
+            if leader_block_max + secondary_block_max_sum <= threshold {
+                // The entire window cannot beat the threshold. Skip past it.
+                doc = window_end + 1;
+                continue;
+            }
+
+            // --- Phase 2: Batch processing within the window ---
+            //
+            // Score-first approach: decode the leader's block, filter by threshold,
+            // then check intersection membership only for survivors. This avoids expensive
+            // secondary seeks for docs that can't beat the threshold.
+            let block_cursor = leader.block_cursor();
+            // seek loads the block and returns the in-block index of the first doc >= `doc`.
+            let start_idx = block_cursor.seek(doc);
+
+            // Use the branchless binary search on the doc decoder to find the first
+            // index past window_end.
+            let end_idx = block_cursor
+                .doc_decoder
+                .seek_within_block(window_end + 1)
+                .min(block_cursor.block_len());
+
+            let block_docs = &block_cursor.doc_decoder.output_array()[start_idx..end_idx];
+            let block_freqs = &block_cursor.freq_output_array()[start_idx..end_idx];
+
+            // Pass 1: Batch-compute leader BM25 scores and branchlessly filter
+            // candidates that can't beat the threshold.
+            //
+            // The trick: always write to the buffer at `num_candidates`, then
+            // conditionally advance the count. The compiler can turn this into
+            // a cmov instead of a branch, avoiding misprediction costs.
+            let score_threshold = threshold - secondary_block_max_sum;
+            let mut candidate_doc_ids = [0u32; COMPRESSION_BLOCK_SIZE];
+            let mut candidate_scores = [0.0f32; COMPRESSION_BLOCK_SIZE];
+            let mut num_candidates = 0usize;
+
+            for (candidate_doc, term_freq) in
+                block_docs.iter().copied().zip(block_freqs.iter().copied())
+            {
+                let fieldnorm_id = fieldnorm_reader.fieldnorm_id(candidate_doc);
+                let leader_score = bm25_weight.score(fieldnorm_id, term_freq);
+                candidate_doc_ids[num_candidates] = candidate_doc;
+                candidate_scores[num_candidates] = leader_score;
+                num_candidates += (leader_score > score_threshold) as usize;
+            }
+
+            // Precompute suffix sums: suffix[i] = sum of block_max for secondaries[i+1..].
+            // Used in Phase 2 to prune candidates that can't beat threshold even with
+            // remaining secondaries contributing their block_max.
+            if num_candidates == 0 {
+                doc = window_end + 1;
+                continue;
+            }
+
+            let mut running = 0.0f32;
+            for idx in (0..num_secondaries).rev() {
+                secondary_suffix_block_max[idx] = running;
+                running += secondary_block_max_scores[idx];
+            }
+
+            // Pass 2: Check intersection membership only for survivors.
+            // score_threshold may be stale (threshold can increase from callbacks),
+            // but that's conservative — we may check a few extra candidates, never miss one.
+            'next_candidate: for candidate_idx in 0..num_candidates {
+                let candidate_doc = candidate_doc_ids[candidate_idx];
+                let mut total_score: Score = candidate_scores[candidate_idx];
+
+                for (secondary_idx, secondary) in secondaries.iter_mut().enumerate() {
+                    // If a previous candidate already advanced this secondary past
+                    // candidate_doc, the candidate can't be in the intersection.
+                    if secondary.doc() > candidate_doc {
+                        continue 'next_candidate;
+                    }
+                    let seek_result = secondary.seek(candidate_doc);
+                    if seek_result != candidate_doc {
+                        continue 'next_candidate;
+                    }
+                    total_score += secondary.score();
+
+                    // Prune: even if all remaining secondaries score at their block max,
+                    // can we still beat the threshold?
+                    if total_score + secondary_suffix_block_max[secondary_idx] <= threshold {
+                        continue 'next_candidate;
+                    }
+                }
+
+                // All secondaries matched.
+                if total_score > threshold {
+                    threshold = callback(candidate_doc, total_score);
+
+                    if leader_max_score + secondaries_global_max_sum <= threshold {
+                        return;
+                    }
+                }
+            }
+
+            doc = window_end + 1;
+        }
     }
 }
 
@@ -241,7 +244,12 @@ mod tests {
             limit
         };
 
-        super::block_wand_intersection(term_scorers, Score::MIN, 0..TERMINATED, callback);
+        super::block_wand_intersection(
+            term_scorers,
+            Score::MIN,
+            std::iter::once(0..TERMINATED),
+            callback,
+        );
         checkpoints
     }
 
