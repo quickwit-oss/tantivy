@@ -225,8 +225,8 @@ pub trait Weight: Send + Sync + 'static {
     /// allowed. Empty ranges and documents outside the segment are ignored.
     ///
     /// The scorer and threshold are shared across ranges. Only matches inside
-    /// the ranges can update the threshold. A union may traverse a gap when
-    /// skipping it could change the order of floating-point additions.
+    /// the ranges can update the threshold. Block-WAND term unions sum scores
+    /// in clause order, independently of the gaps between ranges.
     fn for_each_pruning_in_ranges(
         &self,
         threshold: Score,
