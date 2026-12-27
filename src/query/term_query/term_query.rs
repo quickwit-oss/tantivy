@@ -113,12 +113,22 @@ impl TermQuery {
             IndexRecordOption::Basic
         };
 
-        Ok(TermWeight::new(
+        let mut weight = TermWeight::new(
             self.term.clone(),
             index_record_option,
             bm25_weight,
             scoring_enabled,
-        ))
+        );
+        if index_record_option.has_freq() {
+            if let Some(searcher) = enable_scoring.searcher() {
+                weight.block_maxima = searcher
+                    .block_maxima
+                    .as_ref()
+                    .filter(|table| table.field == self.term.field())
+                    .cloned();
+            }
+        }
+        Ok(weight)
     }
 }
 
