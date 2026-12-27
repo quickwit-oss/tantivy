@@ -217,8 +217,8 @@ fn intersection_exists_with_slop(
     false
 }
 
-/// Returns true if one position per term can be chosen such that all of them fit in a window of
-/// width `max_slop`.
+/// Moves `cursors` to the first choice of one position per term that fits in a window of width
+/// `max_slop`. Returns false if there is none.
 ///
 /// `term_positions[i]` are the sorted positions of the i-th term, already shifted by the term's
 /// offset, so that a perfect phrase has the same value for every term. The slop of a choice of
@@ -228,7 +228,10 @@ fn intersection_exists_with_slop(
 ///
 /// The result does not depend on the order of `term_positions`. This matters because the
 /// intersection sorts the terms by cost, not by their position in the phrase.
-fn exists_within_slop_window(
+///
+/// Terms can be added between two calls: a position that was skipped is too far from the other
+/// terms, and it stays so with more terms. Hence each position is visited once in total.
+fn advance_to_slop_window(
     term_positions: &[Vec<u32>],
     max_slop: u32,
     cursors: &mut Vec<usize>,
@@ -236,11 +239,11 @@ fn exists_within_slop_window(
     if term_positions.iter().any(|positions| positions.is_empty()) {
         return false;
     }
-    cursors.clear();
     cursors.resize(term_positions.len(), 0);
     let mut window_end = term_positions
         .iter()
-        .map(|positions| positions[0])
+        .zip(cursors.iter())
+        .map(|(positions, &cursor)| positions[cursor])
         .max()
         .unwrap_or(0);
     loop {
@@ -552,6 +555,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
     /// Exact check that one position per term can be chosen within a window of `slop`.
     fn sloppy_phrase_exists(&mut self) -> bool {
         self.term_positions.resize_with(self.num_terms, Vec::new);
+        self.cursors_buffer.clear();
         for term_ord in 0..self.num_terms {
             self.intersection_docset
                 .docset_mut_specialized(term_ord)
@@ -559,7 +563,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             // The terms are sorted by cost. If the rarest ones are already too far apart, do not
             // load the positions of the frequent ones.
             if term_ord > 0
-                && !exists_within_slop_window(
+                && !advance_to_slop_window(
                     &self.term_positions[..=term_ord],
                     self.slop,
                     &mut self.cursors_buffer,
