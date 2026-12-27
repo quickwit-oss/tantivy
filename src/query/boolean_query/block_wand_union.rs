@@ -188,9 +188,12 @@ pub fn block_wand(
             scorers.retain_mut(|s| s.doc() >= range.start || s.seek(range.start) != TERMINATED);
         }
         scorers.sort_by_key(|scorer| scorer.doc());
-        while let Some((before_pivot_len, pivot_len, pivot_doc)) =
-            find_pivot_doc(&scorers[..], cutoff)
-        {
+        loop {
+            let Some((before_pivot_len, pivot_len, pivot_doc)) = find_pivot_doc(&scorers, cutoff)
+            else {
+                // Global term bounds also rule out every later range.
+                return;
+            };
             if pivot_doc >= range.end {
                 break;
             }
@@ -500,6 +503,25 @@ mod tests {
                 [(0, 1.0f32.to_bits()), (2, 1.0f32.next_up().to_bits())]
             );
         }
+    }
+
+    #[test]
+    fn test_union_stops_at_global_cutoff_across_ranges() {
+        let term = |doc, idf| {
+            let weight = Bm25Weight::new_without_explain(idf, 9.0);
+            TermScorer::create_for_test(&[(doc, 1)], &[7; 5], weight)
+        };
+        let scorers = vec![term(2, 10.0), term(4, 1.0)];
+        let mut ranges = [0..1, 2..3, 4..5].into_iter();
+        let mut hits = Vec::new();
+        super::block_wand(scorers, 0.0, &mut ranges, &mut |doc, score| {
+            hits.push(doc);
+            score
+        });
+        // The first pivot is beyond the first range. Once it scores, the
+        // remaining term cannot meet the threshold in any later range.
+        assert_eq!(hits, [2]);
+        assert_eq!(ranges.next(), Some(4..5));
     }
 
     #[test]
