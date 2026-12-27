@@ -31,12 +31,14 @@ pub(crate) fn block_wand_intersection(
 
     let (leader, secondaries) = scorers.split_first_mut().unwrap();
 
-    // Precompute global max scores for early termination checks.
-    let leader_max_score: Score = leader.max_score();
-    let secondaries_global_max_sum: Score = secondaries.iter().map(TermScorer::max_score).sum();
+    // Accumulate bounds in the same order as the actual score. Adding
+    // the leader to a pre-summed suffix can underestimate the f32 sum.
+    let global_max_score = secondaries
+        .iter()
+        .fold(leader.max_score(), |sum, term| sum + term.max_score());
 
     // Early exit: no document can possibly beat the threshold.
-    if leader_max_score + secondaries_global_max_sum <= threshold {
+    if global_max_score <= threshold {
         return;
     }
 
@@ -49,10 +51,8 @@ pub(crate) fn block_wand_intersection(
 
     let mut doc = leader.doc();
 
-    let mut secondary_block_max_scores: Box<[f32]> =
-        vec![0.0f32; secondaries.len()].into_boxed_slice();
-    let mut secondary_suffix_block_max: Box<[f32]> =
-        vec![0.0f32; secondaries.len()].into_boxed_slice();
+    // Reuse the block maxima buffer for the cutoffs after each secondary.
+    let mut secondary_cutoffs = vec![0.0; secondaries.len()];
 
     for range in ranges {
         doc = doc.max(range.start);
@@ -62,7 +62,7 @@ pub(crate) fn block_wand_intersection(
             // Position all skip readers on the block containing `doc`.
             // seek_block is cheap: it only advances the skip reader, no block decompression.
             leader.seek_block(doc);
-            let leader_block_max: Score = leader.block_max_score();
+            let mut window_max_score = leader.block_max_score();
 
             // Compute the window end as the minimum last_doc_in_block across all scorers.
             // This ensures the block_max values are valid for all docs in [doc, window_end].
@@ -70,8 +70,6 @@ pub(crate) fn block_wand_intersection(
             // smallest window where all block_max values hold.
             let mut window_end = leader.last_doc_in_block().min(range.end - 1);
 
-            let mut secondary_block_max_sum: Score = 0.0;
-            let num_secondaries = secondaries.len();
             for (idx, secondary) in secondaries.iter_mut().enumerate() {
                 secondary.block_cursor().seek_block(doc);
                 if !secondary.block_cursor().has_remaining_docs() {
@@ -79,11 +77,11 @@ pub(crate) fn block_wand_intersection(
                 }
                 window_end = window_end.min(secondary.last_doc_in_block());
                 let bms = secondary.block_max_score();
-                secondary_block_max_scores[idx] = bms;
-                secondary_block_max_sum += bms;
+                secondary_cutoffs[idx] = bms;
+                window_max_score += bms;
             }
 
-            if leader_block_max + secondary_block_max_sum <= threshold {
+            if window_max_score <= threshold {
                 // The entire window cannot beat the threshold. Skip past it.
                 doc = window_end + 1;
                 continue;
@@ -111,10 +109,20 @@ pub(crate) fn block_wand_intersection(
             // Pass 1: Batch-compute leader BM25 scores and branchlessly filter
             // candidates that can't beat the threshold.
             //
+            // Work backwards through the additions. For a maximum b and cutoff t,
+            // x <= (t - b).next_down() implies x + b <= t even if the subtraction
+            // rounded up. Otherwise reapplying the cutoff at a range boundary
+            // could discard a leader whose final score beats the threshold.
+            let mut score_threshold = threshold;
+            for cutoff in secondary_cutoffs.iter_mut().rev() {
+                let block_max = *cutoff;
+                *cutoff = score_threshold;
+                score_threshold = (score_threshold - block_max).next_down();
+            }
+
             // The trick: always write to the buffer at `num_candidates`, then
             // conditionally advance the count. The compiler can turn this into
             // a cmov instead of a branch, avoiding misprediction costs.
-            let score_threshold = threshold - secondary_block_max_sum;
             let mut candidate_doc_ids = [0u32; COMPRESSION_BLOCK_SIZE];
             let mut candidate_scores = [0.0f32; COMPRESSION_BLOCK_SIZE];
             let mut num_candidates = 0usize;
@@ -129,23 +137,9 @@ pub(crate) fn block_wand_intersection(
                 num_candidates += (leader_score > score_threshold) as usize;
             }
 
-            // Precompute suffix sums: suffix[i] = sum of block_max for secondaries[i+1..].
-            // Used in Phase 2 to prune candidates that can't beat threshold even with
-            // remaining secondaries contributing their block_max.
-            if num_candidates == 0 {
-                doc = window_end + 1;
-                continue;
-            }
-
-            let mut running = 0.0f32;
-            for idx in (0..num_secondaries).rev() {
-                secondary_suffix_block_max[idx] = running;
-                running += secondary_block_max_scores[idx];
-            }
-
             // Pass 2: Check intersection membership only for survivors.
-            // score_threshold may be stale (threshold can increase from callbacks),
-            // but that's conservative — we may check a few extra candidates, never miss one.
+            // If a callback raises the threshold, the window's cutoffs remain
+            // conservative. Check the final score against the live threshold.
             'next_candidate: for candidate_idx in 0..num_candidates {
                 let candidate_doc = candidate_doc_ids[candidate_idx];
                 let mut total_score: Score = candidate_scores[candidate_idx];
@@ -164,7 +158,7 @@ pub(crate) fn block_wand_intersection(
 
                     // Prune: even if all remaining secondaries score at their block max,
                     // can we still beat the threshold?
-                    if total_score + secondary_suffix_block_max[secondary_idx] <= threshold {
+                    if total_score <= secondary_cutoffs[secondary_idx] {
                         continue 'next_candidate;
                     }
                 }
@@ -173,7 +167,7 @@ pub(crate) fn block_wand_intersection(
                 if total_score > threshold {
                     threshold = callback(candidate_doc, total_score);
 
-                    if leader_max_score + secondaries_global_max_sum <= threshold {
+                    if global_max_score <= threshold {
                         return;
                     }
                 }
@@ -431,6 +425,54 @@ mod tests {
             (posting_lists, fieldnorms) in gen_term_scorers(3)
         ) {
             test_block_wand_intersection_aux(&posting_lists[..], &fieldnorms[..]);
+        }
+    }
+
+    #[test]
+    fn test_intersection_cutoff_at_range_boundary() {
+        // With fieldnorm 7 and average 9, BM25's tf factors are 1/2 and 3/4
+        // for frequencies 1 and 3. Specify each term's score at frequency 1.
+        let term = |score: f32, second_freq| {
+            let weight = Bm25Weight::new_without_explain(score / 1.1, 9.0);
+            TermScorer::create_for_test(&[(0, 1), (1, second_freq)], &[7, 7], weight)
+        };
+        let check = |scorers: Vec<TermScorer>, expected: [u32; 2]| {
+            let collect = |ranges: &[std::ops::Range<DocId>]| {
+                let mut hits = Vec::new();
+                super::block_wand_intersection(
+                    scorers.clone(),
+                    0.0,
+                    ranges.iter().cloned(),
+                    &mut |doc, score| {
+                        hits.push((doc, score.to_bits()));
+                        score
+                    },
+                );
+                hits
+            };
+            let expected = vec![(0, expected[0]), (1, expected[1])];
+            assert_eq!(collect(std::slice::from_ref(&(0..2))), expected);
+            assert_eq!(collect(&[0..1, 1..2]), expected);
+        };
+
+        // Subtracting the secondary maximum from the first hit rounds
+        // back up to the leader score, even though the second hit wins.
+        check(
+            vec![term(f32::from_bits(0x3f800002), 1), term(f32::EPSILON, 3)],
+            [0x3f800003, 0x3f800004],
+        );
+
+        // Two small contributions can each round the running score up
+        // by one ULP, even when their sum would only add one ULP.
+        for extra_term in [false, true] {
+            let mut scorers = vec![term(1.0, 1)];
+            if extra_term {
+                // Exercise pruning after a partial match as well.
+                scorers.push(term(0.25 * f32::EPSILON, 1));
+            }
+            scorers.push(term(0.625 * f32::EPSILON, 1));
+            scorers.push(term(0.4375 * f32::EPSILON, 3));
+            check(scorers, [0x3f800001, 0x3f800002]);
         }
     }
 
