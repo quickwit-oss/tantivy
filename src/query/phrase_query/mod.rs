@@ -346,45 +346,64 @@ pub(crate) mod tests {
     }
 
     #[test]
-    pub fn test_phrase_slop_interior_alignment_point() -> crate::Result<()> {
-        // `"a b c"~3` on `a x x c b`: the adjusted positions are a=2, b=5, c=3. Aligning
-        // all terms at 3 costs 1 + 2 + 0 = 3, so the document matches. The intermediate
-        // merge of `a` and `b` must not hide the interior point 3 from the last term.
-        let index = create_index(&["a x x c b"])?;
-        for with_scoring in [false, true] {
-            assert_eq!(
-                phrase_matching_docs(&index, 3, &["a", "b", "c"], with_scoring),
-                vec![0],
-                "with_scoring={with_scoring}"
-            );
-            assert!(phrase_matching_docs(&index, 2, &["a", "b", "c"], with_scoring).is_empty());
+    pub fn test_phrase_slop_out_of_order_terms() -> crate::Result<()> {
+        // The slop is the width of the window of offset adjusted positions.
+        // (doc, phrase, smallest slop that matches)
+        for (doc, phrase, min_slop) in [
+            // a=0, b=3, c=1
+            ("a x x c b", &["a", "b", "c"][..], 3),
+            // a=6, b=6, c=3, d=0
+            ("x x b d c c a b", &["a", "b", "c", "d"][..], 6),
+        ] {
+            let index = create_index(&[doc])?;
+            for with_scoring in [false, true] {
+                assert!(
+                    phrase_matching_docs(&index, min_slop - 1, phrase, with_scoring).is_empty(),
+                    "doc={doc:?} with_scoring={with_scoring}"
+                );
+                assert_eq!(
+                    phrase_matching_docs(&index, min_slop, phrase, with_scoring),
+                    vec![0],
+                    "doc={doc:?} with_scoring={with_scoring}"
+                );
+            }
         }
         Ok(())
     }
 
     #[test]
-    pub fn test_phrase_slop_does_not_promote_non_match() -> crate::Result<()> {
-        // `"a b c d"~6` on `x x b d c c a b`: the cheapest choice of one position per term
-        // (b=2, a=6, c=4, d=3) costs 7, which is above the slop. Carried slop of the
-        // intermediate merges understates it, but the document must not match.
-        let index = create_index(&["x x b d c c a b"])?;
-        for with_scoring in [false, true] {
-            assert!(
-                phrase_matching_docs(&index, 6, &["a", "b", "c", "d"], with_scoring).is_empty(),
-                "with_scoring={with_scoring}"
-            );
-            assert_eq!(
-                phrase_matching_docs(&index, 7, &["a", "b", "c", "d"], with_scoring),
-                vec![0],
-                "with_scoring={with_scoring}"
-            );
+    pub fn test_phrase_slop_single_gap_is_charged_once() -> crate::Result<()> {
+        // One intervening term costs 1 wherever it is, whatever the length of the phrase. The
+        // extra docs change the document frequencies, hence the order in which the terms are
+        // intersected, which must not change the result.
+        let phrase = ["a", "b", "c", "d"];
+        for frequent_term in phrase {
+            let index = create_index(&[
+                "a x b c d",
+                "a b x c d",
+                "a b c x d",
+                "a x b c x d",
+                frequent_term,
+                frequent_term,
+            ])?;
+            for with_scoring in [false, true] {
+                assert_eq!(
+                    phrase_matching_docs(&index, 1, &phrase, with_scoring),
+                    vec![0, 1, 2],
+                    "frequent_term={frequent_term} with_scoring={with_scoring}"
+                );
+                assert_eq!(
+                    phrase_matching_docs(&index, 2, &phrase, with_scoring),
+                    vec![0, 1, 2, 3],
+                    "frequent_term={frequent_term} with_scoring={with_scoring}"
+                );
+            }
         }
         Ok(())
     }
 
-    /// Reference for sloppy phrase matching: the minimal total cost over all choices of one
-    /// position per term, where the cost of a choice is the sum of the distances from each
-    /// (offset adjusted) position to the best common alignment point.
+    /// Reference for sloppy phrase matching: tries all the choices of one position per term. The
+    /// slop of a choice is the distance between its smallest and largest offset adjusted positions.
     fn naive_phrase_matches(doc_tokens: &[&str], phrase: &[&str], slop: u32) -> bool {
         let positions: Vec<Vec<i64>> = phrase
             .iter()
@@ -406,15 +425,13 @@ pub(crate) mod tests {
         }
         let mut choice = vec![0usize; phrase.len()];
         loop {
-            let mut chosen: Vec<i64> = choice
-                .iter()
-                .enumerate()
-                .map(|(term_idx, &i)| positions[term_idx][i])
-                .collect();
-            chosen.sort_unstable();
-            let median = chosen[chosen.len() / 2];
-            let cost: i64 = chosen.iter().map(|pos| (pos - median).abs()).sum();
-            if cost <= slop as i64 {
+            let chosen = || {
+                choice
+                    .iter()
+                    .enumerate()
+                    .map(|(term_idx, &i)| positions[term_idx][i])
+            };
+            if chosen().max().unwrap() - chosen().min().unwrap() <= slop as i64 {
                 return true;
             }
             // Advance the mixed-radix counter.

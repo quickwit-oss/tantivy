@@ -57,6 +57,7 @@ pub struct PhraseScorer<TPostings: Postings> {
     slops_buffer: Vec<u8>,
     /// Positions of every term in the current doc. Only used by sloppy phrases of 3+ terms.
     term_positions: Vec<Vec<u32>>,
+    cursors_buffer: Vec<usize>,
 }
 
 /// Returns true if and only if the two sorted arrays contain a common element
@@ -216,46 +217,51 @@ fn intersection_exists_with_slop(
     false
 }
 
-/// Returns true if one position per term can be chosen such that the total slop is at most
-/// `max_slop`.
+/// Returns true if one position per term can be chosen such that all of them fit in a window of
+/// width `max_slop`.
 ///
 /// `term_positions[i]` are the sorted positions of the i-th term, already shifted by the term's
-/// offset, so that a perfect phrase has the same value for every term. The slop of a choice
-/// of positions is the sum of the distances between each chosen position and the best common
-/// alignment point (the median). This is the "budget between all terms" of `PhraseQuery::slop`:
-/// e.g. moving one term by one position costs 1, and swapping two adjacent terms costs 2.
+/// offset, so that a perfect phrase has the same value for every term. The slop of a choice of
+/// positions is the distance between the smallest and the largest one. For terms in the phrase
+/// order this is the total number of intervening terms, i.e. the "budget between all terms" of
+/// `PhraseQuery::set_slop`, and swapping two adjacent terms costs 2.
 ///
-/// The minimum over all choices is `min_x sum_i dist(x, term_positions[i])`. That function is
-/// piecewise linear, and its minimum is reached at one of the positions. So it is enough to try
-/// every position as the alignment point, and to pick the closest position for each term.
-///
-/// Unlike the incremental `intersection_count_with_carrying_slop`, this does not rely on
-/// intermediate (position, slop) states, which cannot represent all the alignments.
-fn exists_with_slop_alignment(term_positions: &[Vec<u32>], max_slop: u32) -> bool {
+/// The result does not depend on the order of `term_positions`. This matters because the
+/// intersection sorts the terms by cost, not by their position in the phrase.
+fn exists_within_slop_window(
+    term_positions: &[Vec<u32>],
+    max_slop: u32,
+    cursors: &mut Vec<usize>,
+) -> bool {
     if term_positions.iter().any(|positions| positions.is_empty()) {
         return false;
     }
-    let max_slop = max_slop as u64;
-    term_positions.iter().flatten().any(|&alignment_point| {
-        let mut total_slop = 0u64;
-        for positions in term_positions {
-            let next_idx = positions.partition_point(|&pos| pos < alignment_point);
-            let dist_to_next = positions.get(next_idx).map(|&pos| pos - alignment_point);
-            let dist_to_prev = next_idx
-                .checked_sub(1)
-                .map(|prev_idx| alignment_point - positions[prev_idx]);
-            let dist = match (dist_to_prev, dist_to_next) {
-                (Some(prev), Some(next)) => prev.min(next),
-                (Some(dist), None) | (None, Some(dist)) => dist,
-                (None, None) => unreachable!("positions are not empty"),
-            };
-            total_slop += dist as u64;
-            if total_slop > max_slop {
-                return false;
-            }
+    cursors.clear();
+    cursors.resize(term_positions.len(), 0);
+    let mut window_end = term_positions
+        .iter()
+        .map(|positions| positions[0])
+        .max()
+        .unwrap_or(0);
+    loop {
+        let (window_start, term_ord) = term_positions
+            .iter()
+            .zip(cursors.iter())
+            .enumerate()
+            .map(|(term_ord, (positions, &cursor))| (positions[cursor], term_ord))
+            .min()
+            .expect("a phrase has at least two terms");
+        if window_end - window_start <= max_slop {
+            return true;
         }
-        true
-    })
+        // No window starting at `window_start` is narrow enough: move on to the next position of
+        // that term.
+        cursors[term_ord] += 1;
+        let Some(&next_position) = term_positions[term_ord].get(cursors[term_ord]) else {
+            return false;
+        };
+        window_end = window_end.max(next_position);
+    }
 }
 
 /// Intersection variant for multi term searches that keeps track of slop so far.
@@ -476,6 +482,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             slops_buffer: Vec::with_capacity(100),
             positions_buffer: Vec::with_capacity(100),
             term_positions: Vec::new(),
+            cursors_buffer: Vec::new(),
         };
         let doc = scorer.doc();
         debug_assert!(doc >= target);
@@ -536,21 +543,32 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
     }
 
     /// Sloppy phrases of 3+ terms spend their slop budget across all the terms. The incremental
-    /// merge only keeps a few (position, slop) states per step, so it can both miss matches and
-    /// report slop that is too low. Those phrases are checked on all the positions of the doc.
+    /// merge only keeps a few (position, slop) states per step and depends on the order of the
+    /// terms, so it can miss matches. Those phrases are checked on the positions of all the terms.
     fn needs_exact_slop_check(&self) -> bool {
         self.has_slop() && self.num_terms > 2
     }
 
-    /// Exact check that a choice of one position per term costs at most `slop`.
+    /// Exact check that one position per term can be chosen within a window of `slop`.
     fn sloppy_phrase_exists(&mut self) -> bool {
         self.term_positions.resize_with(self.num_terms, Vec::new);
-        for (term_ord, positions) in self.term_positions.iter_mut().enumerate() {
+        for term_ord in 0..self.num_terms {
             self.intersection_docset
                 .docset_mut_specialized(term_ord)
-                .positions(positions);
+                .positions(&mut self.term_positions[term_ord]);
+            // The terms are sorted by cost. If the rarest ones are already too far apart, do not
+            // load the positions of the frequent ones.
+            if term_ord > 0
+                && !exists_within_slop_window(
+                    &self.term_positions[..=term_ord],
+                    self.slop,
+                    &mut self.cursors_buffer,
+                )
+            {
+                return false;
+            }
         }
-        exists_with_slop_alignment(&self.term_positions, self.slop)
+        true
     }
 
     fn compute_phrase_count(&mut self) -> u32 {
