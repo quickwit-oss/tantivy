@@ -560,9 +560,10 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             self.intersection_docset
                 .docset_mut_specialized(term_ord)
                 .positions(&mut self.term_positions[term_ord]);
-            // The terms are sorted by cost. If the rarest ones are already too far apart, do not
-            // load the positions of the frequent ones.
-            if term_ord > 0
+            // The terms are sorted by cost. If the two rarest ones are already too far apart, do
+            // not load the positions of the others.
+            let is_checked = term_ord == 1 || term_ord + 1 == self.num_terms;
+            if is_checked
                 && !advance_to_slop_window(
                     &self.term_positions[..=term_ord],
                     self.slop,
