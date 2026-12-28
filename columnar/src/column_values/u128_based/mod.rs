@@ -1,14 +1,13 @@
 use std::fmt::Debug;
 use std::io;
 use std::io::Write;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 mod compact_space;
 
 use common::{BinarySerializable, OwnedBytes, VInt};
-pub use compact_space::{
-    CompactHit, CompactSpaceCompressor, CompactSpaceDecompressor, CompactSpaceU64Accessor,
-};
+pub use compact_space::{CompactSpaceCompressor, CompactSpaceDecompressor};
 
 use crate::column_values::monotonic_map_column;
 use crate::column_values::monotonic_mapping::{
@@ -111,10 +110,91 @@ pub fn open_u128_mapped<T: MonotonicallyMappableToU128 + Debug>(
     Ok(monotonic_map_column(reader, inverted))
 }
 
+/// Represents the result of looking up a u128 value in the compact space.
+///
+/// If a value is outside the compact space, the next compact value is returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactHit {
+    /// The value exists in the compact space
+    Exact(u32),
+    /// The value does not exist in the compact space, but the next higher value does
+    Next(u32),
+    /// The value is greater than the maximum compact value
+    AfterLast,
+}
+
+/// Exposes the compact space compressed values as u64.
+///
+/// This allows faster access to the values, as u64 is faster to work with than u128.
+/// It also allows to handle u128 values like u64, via the `open_u64_lenient` as a uniform
+/// access interface.
+///
+/// When converting from the internal u64 to u128 `compact_to_u128` can be used.
+pub struct CompactU64Accessor(CompactSpaceDecompressor);
+
+/// Deprecated alias for [`CompactU64Accessor`].
+#[deprecated(note = "Renamed to `CompactU64Accessor`")]
+pub type CompactSpaceU64Accessor = CompactU64Accessor;
+
+impl CompactU64Accessor {
+    pub(crate) fn open(data: OwnedBytes) -> io::Result<CompactU64Accessor> {
+        let decompressor = CompactU64Accessor(CompactSpaceDecompressor::open(data)?);
+        Ok(decompressor)
+    }
+
+    /// Convert a compact space value to u128
+    pub fn compact_to_u128(&self, compact: u32) -> u128 {
+        self.0.compact_to_u128(compact)
+    }
+
+    /// Finds the next compact space value for a given u128 value.
+    pub fn u128_to_next_compact(&self, value: u128) -> CompactHit {
+        self.0.u128_to_next_compact(value)
+    }
+}
+
+impl ColumnValues<u64> for CompactU64Accessor {
+    #[inline]
+    fn get_val(&self, doc: u32) -> u64 {
+        let compact = self.0.get_compact(doc);
+        compact as u64
+    }
+
+    fn min_value(&self) -> u64 {
+        self.0.u128_to_compact(self.0.min_value()).unwrap() as u64
+    }
+
+    fn max_value(&self) -> u64 {
+        self.0.u128_to_compact(self.0.max_value()).unwrap() as u64
+    }
+
+    fn num_vals(&self) -> u32 {
+        ColumnValues::num_vals(&self.0)
+    }
+
+    #[inline]
+    fn iter(&self) -> Box<dyn Iterator<Item = u64> + '_> {
+        Box::new(self.0.iter_compact().map(|el| el as u64))
+    }
+
+    #[inline]
+    fn get_row_ids_for_value_range(
+        &self,
+        value_range: RangeInclusive<u64>,
+        position_range: Range<u32>,
+        positions: &mut Vec<u32>,
+    ) {
+        let value_range = self.0.compact_to_u128(*value_range.start() as u32)
+            ..=self.0.compact_to_u128(*value_range.end() as u32);
+        self.0
+            .get_row_ids_for_value_range(value_range, position_range, positions)
+    }
+}
+
 /// Returns the u64 representation of the u128 data.
 /// The internal representation of the data as u64 is useful for faster processing.
 ///
-/// In order to convert to u128 back cast to `CompactSpaceU64Accessor` and call
+/// In order to convert to u128 back cast to `CompactU64Accessor` and call
 /// `compact_to_u128`.
 ///
 /// # Notice
@@ -123,7 +203,7 @@ pub fn open_u128_mapped<T: MonotonicallyMappableToU128 + Debug>(
 pub fn open_u128_as_compact_u64(mut bytes: OwnedBytes) -> io::Result<Arc<dyn ColumnValues<u64>>> {
     let header = U128Header::deserialize(&mut bytes)?;
     assert_eq!(header.codec_type, U128FastFieldCodecType::CompactSpace);
-    let reader = CompactSpaceU64Accessor::open(bytes)?;
+    let reader = CompactU64Accessor::open(bytes)?;
     Ok(Arc::new(reader))
 }
 

@@ -3,7 +3,7 @@ use std::fmt::Debug;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
-use columnar::column_values::CompactSpaceU64Accessor;
+use columnar::column_values::CompactU64Accessor;
 use columnar::{
     Column, ColumnType, Dictionary, DictionaryEncodedStrColumn, MonotonicallyMappableToU128,
     MonotonicallyMappableToU64, NumericalValue,
@@ -1209,12 +1209,11 @@ fn resolve_column_value(
             let compact_space_accessor = col
                 .values
                 .clone()
-                .downcast_arc::<CompactSpaceU64Accessor>()
+                .downcast_arc::<CompactU64Accessor>()
                 .map_err(|_| {
                     TantivyError::AggregationError(
                         crate::aggregation::AggregationError::InternalError(
-                            "Type mismatch: Could not downcast to CompactSpaceU64Accessor"
-                                .to_string(),
+                            "Type mismatch: Could not downcast to CompactU64Accessor".to_string(),
                         ),
                     )
                 })?;

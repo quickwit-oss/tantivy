@@ -2,7 +2,7 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::net::Ipv6Addr;
 
-use columnar::column_values::CompactSpaceU64Accessor;
+use columnar::column_values::CompactU64Accessor;
 use columnar::{
     ColumnType, DictionaryEncodedStrColumn, MonotonicallyMappableToU128,
     MonotonicallyMappableToU64, NumericalValue,
@@ -1472,12 +1472,11 @@ where
                 })?
                 .values
                 .clone()
-                .downcast_arc::<CompactSpaceU64Accessor>()
+                .downcast_arc::<CompactU64Accessor>()
                 .map_err(|_| {
                     TantivyError::AggregationError(
                         crate::aggregation::AggregationError::InternalError(
-                            "Type mismatch: Could not downcast to CompactSpaceU64Accessor"
-                                .to_string(),
+                            "Type mismatch: Could not downcast to CompactU64Accessor".to_string(),
                         ),
                     )
                 })?;

@@ -362,7 +362,7 @@ impl DynamicColumnHandle {
     ///
     /// Notice that for IpAddr, the fastfield reader will return the u64 representation of the
     /// IpAddr.
-    /// In order to convert to u128 back cast to `CompactSpaceU64Accessor` and call
+    /// In order to convert to u128 back cast to `CompactU64Accessor` and call
     /// `compact_to_u128`.
     ///
     /// If not, the fastfield reader will returns the u64-value associated with the original

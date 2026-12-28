@@ -9,7 +9,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use columnar::column_values::CompactSpaceU64Accessor;
+use columnar::column_values::CompactU64Accessor;
 use columnar::ColumnType;
 
 use super::{CardinalityAggReqData, CardinalityCollector};
@@ -41,7 +41,7 @@ pub(crate) struct SegmentNumericCardinalityCollector {
     /// Set iff `column_type == ColumnType::IpAddr`. Resolved once at
     /// construction: the raw column values are compact-space codes that must
     /// be expanded to their u128 ip representation before hashing.
-    compact_space_accessor: Option<Arc<CompactSpaceU64Accessor>>,
+    compact_space_accessor: Option<Arc<CompactU64Accessor>>,
     /// The missing value normalized to the internal u64 representation of the field type.
     missing_value_for_accessor: Option<u64>,
 }
@@ -80,12 +80,11 @@ impl SegmentNumericCardinalityCollector {
                 })?
                 .values
                 .clone()
-                .downcast_arc::<CompactSpaceU64Accessor>()
+                .downcast_arc::<CompactU64Accessor>()
                 .map_err(|_| {
                     TantivyError::AggregationError(
                         crate::aggregation::AggregationError::InternalError(
-                            "Type mismatch: Could not downcast to CompactSpaceU64Accessor"
-                                .to_string(),
+                            "Type mismatch: Could not downcast to CompactU64Accessor".to_string(),
                         ),
                     )
                 })?;

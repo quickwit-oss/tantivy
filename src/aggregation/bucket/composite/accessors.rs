@@ -1,6 +1,6 @@
 use std::net::Ipv6Addr;
 
-use columnar::column_values::{CompactHit, CompactSpaceU64Accessor};
+use columnar::column_values::{CompactHit, CompactU64Accessor};
 use columnar::{
     Column, ColumnType, DictionaryEncodedStrColumn, MonotonicallyMappableToU64, TermOrdHit,
 };
@@ -438,10 +438,10 @@ impl PrecomputedAfterKey {
         let compact_space_accessor = column
             .values
             .clone()
-            .downcast_arc::<CompactSpaceU64Accessor>()
+            .downcast_arc::<CompactU64Accessor>()
             .map_err(|_| {
                 TantivyError::AggregationError(crate::aggregation::AggregationError::InternalError(
-                    "type mismatch: could not downcast to CompactSpaceU64Accessor".to_string(),
+                    "type mismatch: could not downcast to CompactU64Accessor".to_string(),
                 ))
             })?;
         let ip_u128 = key.to_bits();
