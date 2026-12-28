@@ -2,13 +2,13 @@ use std::io;
 
 use common::BinarySerializable;
 
-use super::compressors::Compressor;
 use super::StoreReader;
-use crate::directory::WritePtr;
-use crate::schema::document::{BinaryDocumentSerializer, Document};
-use crate::schema::Schema;
-use crate::store::store_compressor::BlockCompressor;
+use super::compressors::Compressor;
 use crate::DocId;
+use crate::directory::WritePtr;
+use crate::schema::Schema;
+use crate::schema::document::{BinaryDocumentSerializer, Document};
+use crate::store::store_compressor::BlockCompressor;
 
 /// Write tantivy's [`Store`](./index.html)
 ///
@@ -23,6 +23,8 @@ pub struct StoreWriter {
     num_docs_in_current_block: DocId,
     current_block: Vec<u8>,
     doc_pos: Vec<u32>,
+    /// Consecutive empty stored documents not yet written as a checkpoint.
+    empty_run_len: u32,
     block_compressor: BlockCompressor,
 }
 
@@ -44,6 +46,7 @@ impl StoreWriter {
             num_docs_in_current_block: 0,
             doc_pos: Vec::new(),
             current_block: Vec::new(),
+            empty_run_len: 0,
             block_compressor,
         })
     }
@@ -97,11 +100,15 @@ impl StoreWriter {
     /// The document id is implicitly the current number
     /// of documents.
     pub fn store<D: Document>(&mut self, document: &D, schema: &Schema) -> io::Result<()> {
-        self.doc_pos.push(self.current_block.len() as u32);
-
+        let start = self.current_block.len();
         let mut serializer = BinaryDocumentSerializer::new(&mut self.current_block, schema);
         serializer.serialize_doc(document)?;
-
+        if &self.current_block[start..] == super::EMPTY_SERIALIZED_DOCUMENT {
+            self.current_block.truncate(start);
+            return self.store_empty_document();
+        }
+        self.flush_empty_run()?;
+        self.doc_pos.push(start as u32);
         self.num_docs_in_current_block += 1;
         self.check_flush_block()?;
         Ok(())
@@ -112,10 +119,29 @@ impl StoreWriter {
     /// The document id is implicitly the current number
     /// of documents.
     pub fn store_bytes(&mut self, serialized_document: &[u8]) -> io::Result<()> {
+        if serialized_document == super::EMPTY_SERIALIZED_DOCUMENT {
+            return self.store_empty_document();
+        }
+        self.flush_empty_run()?;
         self.doc_pos.push(self.current_block.len() as u32);
         self.current_block.extend_from_slice(serialized_document);
         self.num_docs_in_current_block += 1;
         self.check_flush_block()?;
+        Ok(())
+    }
+
+    fn store_empty_document(&mut self) -> io::Result<()> {
+        self.send_current_block_to_compressor()?;
+        self.empty_run_len += 1;
+        Ok(())
+    }
+
+    fn flush_empty_run(&mut self) -> io::Result<()> {
+        if self.empty_run_len > 0 {
+            self.block_compressor
+                .register_empty_checkpoint(self.empty_run_len)?;
+            self.empty_run_len = 0;
+        }
         Ok(())
     }
 
@@ -126,6 +152,7 @@ impl StoreWriter {
     pub fn stack(&mut self, store_reader: StoreReader) -> io::Result<()> {
         // We flush the current block first before stacking
         self.send_current_block_to_compressor()?;
+        self.flush_empty_run()?;
         self.block_compressor.stack_reader(store_reader)?;
         Ok(())
     }
@@ -136,6 +163,7 @@ impl StoreWriter {
     /// and serializes the skip list index on disc.
     pub fn close(mut self) -> io::Result<()> {
         self.send_current_block_to_compressor()?;
+        self.flush_empty_run()?;
         self.block_compressor.close()?;
         Ok(())
     }

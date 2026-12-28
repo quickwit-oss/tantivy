@@ -9,18 +9,18 @@ use std::sync::{Arc, Mutex};
 use common::{BinarySerializable, OwnedBytes};
 use lru::LruCache;
 
+use super::Decompressor;
 use super::footer::DocStoreFooter;
 use super::index::SkipIndex;
-use super::Decompressor;
+use crate::DocId;
+#[cfg(feature = "quickwit")]
+use crate::Executor;
 use crate::directory::FileSlice;
 use crate::error::DataCorruption;
 use crate::fastfield::AliveBitSet;
 use crate::schema::document::{BinaryDocumentDeserializer, DocumentDeserialize};
 use crate::space_usage::StoreSpaceUsage;
 use crate::store::index::Checkpoint;
-use crate::DocId;
-#[cfg(feature = "quickwit")]
-use crate::Executor;
 
 pub(crate) const DOCSTORE_CACHE_CAPACITY: usize = 100;
 
@@ -31,12 +31,15 @@ type Block = OwnedBytes;
 pub(crate) enum DocStoreVersion {
     V1 = 1,
     V2 = 2,
+    /// Zero-length `byte_range` checkpoints for runs of empty stored documents.
+    V3 = 3,
 }
 impl Display for DocStoreVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DocStoreVersion::V1 => write!(f, "V1"),
             DocStoreVersion::V2 => write!(f, "V2"),
+            DocStoreVersion::V3 => write!(f, "V3"),
         }
     }
 }
@@ -49,11 +52,12 @@ impl BinarySerializable for DocStoreVersion {
         Ok(match u32::deserialize(reader)? {
             1 => DocStoreVersion::V1,
             2 => DocStoreVersion::V2,
+            3 => DocStoreVersion::V3,
             v => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("Invalid doc store version {v}"),
-                ))
+                ));
             }
         })
     }
@@ -181,6 +185,18 @@ impl StoreReader {
         self.skip_index.checkpoints()
     }
 
+    /// True when every checkpoint is a zero-length `byte_range` (no stored payload).
+    pub(crate) fn has_only_empty_checkpoints(&self) -> bool {
+        let mut saw_checkpoint = false;
+        for checkpoint in self.block_checkpoints() {
+            if !checkpoint.byte_range.is_empty() {
+                return false;
+            }
+            saw_checkpoint = true;
+        }
+        saw_checkpoint
+    }
+
     pub(crate) fn decompressor(&self) -> Decompressor {
         self.decompressor
     }
@@ -252,6 +268,9 @@ impl StoreReader {
     /// For that reason a store reader should be kept and reused.
     pub fn get_document_bytes(&self, doc_id: DocId) -> crate::Result<OwnedBytes> {
         let checkpoint = self.block_checkpoint(doc_id)?;
+        if checkpoint.byte_range.is_empty() {
+            return Ok(empty_document_bytes());
+        }
         let block = self.read_block(&checkpoint)?;
         Self::get_document_bytes_from_block(block, doc_id, &checkpoint)
     }
@@ -301,11 +320,17 @@ impl StoreReader {
             .unwrap_or(0);
         let mut checkpoint_block_iter = self.block_checkpoints();
         let mut curr_checkpoint = checkpoint_block_iter.next();
-        let mut curr_block = curr_checkpoint
+        let mut curr_is_empty = curr_checkpoint
             .as_ref()
-            .map(|checkpoint| self.read_block(checkpoint).map_err(|e| e.kind())); // map error in
-                                                                                  // order to enable
-                                                                                  // cloning
+            .is_some_and(|checkpoint| checkpoint.byte_range.is_empty());
+        let mut curr_block = curr_checkpoint.as_ref().and_then(|checkpoint| {
+            if checkpoint.byte_range.is_empty() {
+                None
+            } else {
+                Some(self.read_block(checkpoint).map_err(|e| e.kind())) // map error in order to
+                // enable cloning
+            }
+        });
         let mut doc_pos = 0;
         (0..last_doc_id)
             .filter_map(move |doc_id| {
@@ -315,9 +340,16 @@ impl StoreReader {
                 // check move to next checkpoint
                 if doc_id >= curr_checkpoint.as_ref().unwrap().doc_range.end {
                     curr_checkpoint = checkpoint_block_iter.next();
-                    curr_block = curr_checkpoint
+                    curr_is_empty = curr_checkpoint
                         .as_ref()
-                        .map(|checkpoint| self.read_block(checkpoint).map_err(|e| e.kind()));
+                        .is_some_and(|checkpoint| checkpoint.byte_range.is_empty());
+                    curr_block = curr_checkpoint.as_ref().and_then(|checkpoint| {
+                        if checkpoint.byte_range.is_empty() {
+                            None
+                        } else {
+                            Some(self.read_block(checkpoint).map_err(|e| e.kind()))
+                        }
+                    });
                     doc_pos = 0;
                 }
 
@@ -325,14 +357,17 @@ impl StoreReader {
                     .map(|bitset| bitset.is_alive(doc_id))
                     .unwrap_or(true);
                 let res = if alive {
-                    Some((curr_block.clone(), doc_pos))
+                    Some((curr_is_empty, curr_block.clone(), doc_pos))
                 } else {
                     None
                 };
                 doc_pos += 1;
                 res
             })
-            .map(move |(block, doc_pos)| {
+            .map(move |(is_empty, block, doc_pos)| {
+                if is_empty {
+                    return Ok(empty_document_bytes());
+                }
                 let block = block
                     .ok_or_else(|| {
                         DataCorruption::comment_only(
@@ -353,6 +388,10 @@ impl StoreReader {
     pub fn space_usage(&self) -> StoreSpaceUsage {
         self.space_usage.clone()
     }
+}
+
+fn empty_document_bytes() -> OwnedBytes {
+    OwnedBytes::new(super::EMPTY_SERIALIZED_DOCUMENT.to_vec())
 }
 
 fn block_read_index(block: &[u8], doc_pos: u32) -> crate::Result<Range<usize>> {
@@ -424,6 +463,9 @@ impl StoreReader {
         executor: &Executor,
     ) -> crate::Result<OwnedBytes> {
         let checkpoint = self.block_checkpoint(doc_id)?;
+        if checkpoint.byte_range.is_empty() {
+            return Ok(empty_document_bytes());
+        }
         let block = self.read_block_async(&checkpoint, executor).await?;
         Self::get_document_bytes_from_block(block, doc_id, &checkpoint)
     }
@@ -448,11 +490,11 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::Directory;
     use crate::directory::RamDirectory;
     use crate::schema::{Field, TantivyDocument, Value};
-    use crate::store::tests::write_lorem_ipsum_store;
     use crate::store::Compressor;
-    use crate::Directory;
+    use crate::store::tests::write_lorem_ipsum_store;
 
     const BLOCK_SIZE: usize = 16_384;
 
@@ -463,6 +505,7 @@ mod tests {
     #[test]
     fn test_doc_store_version_ord() {
         assert!(DocStoreVersion::V1 < DocStoreVersion::V2);
+        assert!(DocStoreVersion::V2 < DocStoreVersion::V3);
     }
 
     #[test]

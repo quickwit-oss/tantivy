@@ -41,12 +41,19 @@ pub use self::compressors::{Compressor, ZstdCompressor};
 pub use self::decompressors::Decompressor;
 pub use self::plugin::{StorePlugin, StorePluginWriter};
 pub use self::reader::{CacheStats, StoreReader};
-pub(crate) use self::reader::{DocStoreVersion, DOCSTORE_CACHE_CAPACITY};
+pub(crate) use self::reader::{DOCSTORE_CACHE_CAPACITY, DocStoreVersion};
 pub use self::writer::StoreWriter;
 mod store_compressor;
 
 /// Doc store version in footer to handle format changes.
-pub(crate) const DOC_STORE_VERSION: DocStoreVersion = DocStoreVersion::V2;
+///
+/// V3 adds zero-length `byte_range` checkpoints for runs of empty stored
+/// documents. Writers still emit V2 when every document has a non-empty payload
+/// so older readers can open those indexes.
+pub(crate) const DOC_STORE_VERSION: DocStoreVersion = DocStoreVersion::V3;
+
+/// Serialized form of a document with no stored fields: `VInt(0)` (`0x80` stop-bit encoding).
+pub(crate) const EMPTY_SERIALIZED_DOCUMENT: &[u8] = &[0x80];
 
 #[cfg(feature = "lz4-compression")]
 mod compression_lz4_block;
@@ -63,9 +70,10 @@ pub(crate) mod tests {
     use crate::directory::{Directory, RamDirectory, WritePtr};
     use crate::fastfield::AliveBitSet;
     use crate::schema::{
-        self, Schema, TantivyDocument, TextFieldIndexing, TextOptions, Value, STORED, TEXT,
+        self, FAST, STORED, STRING, Schema, TEXT, TantivyDocument, TextFieldIndexing, TextOptions,
+        Value,
     };
-    use crate::{Index, IndexWriter, Term};
+    use crate::{DocAddress, Index, IndexWriter, Term};
 
     const LOREM: &str = "Doc Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do \
                          eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad \
@@ -359,6 +367,108 @@ pub(crate) mod tests {
         assert_eq!(store.block_checkpoints().count(), 1);
         Ok(())
     }
+
+    #[test]
+    fn test_empty_docstore_no_stored_fields_is_tiny() -> crate::Result<()> {
+        let mut schema_builder = schema::Schema::builder();
+        let id = schema_builder.add_u64_field("id", FAST);
+        let word = schema_builder.add_text_field("word", STRING);
+        let schema = schema_builder.build();
+        let index = Index::create_in_ram(schema);
+        const NUM_DOCS: u64 = 10_000;
+        {
+            let mut index_writer: IndexWriter = index.writer_for_tests()?;
+            for i in 0..NUM_DOCS {
+                index_writer.add_document(doc!(id => i, word => format!("w{}", i % 10)))?;
+            }
+            index_writer.commit()?;
+        }
+        let searcher = index.reader()?.searcher();
+        let reader = searcher.segment_reader(0);
+        let store = reader.get_store_reader(1)?;
+        assert!(
+            store.space_usage().total().get_bytes() < 500,
+            "empty docstore should not pay 4 bytes/doc, got {}",
+            store.space_usage().total().get_bytes()
+        );
+        let checkpoints: Vec<_> = store.block_checkpoints().collect();
+        assert_eq!(checkpoints.len(), 1);
+        assert!(checkpoints[0].byte_range.is_empty());
+        assert_eq!(checkpoints[0].doc_range, 0..NUM_DOCS as u32);
+        for i in [0u32, 1, NUM_DOCS as u32 - 1] {
+            let doc = searcher.doc::<TantivyDocument>(DocAddress::new(0, i))?;
+            assert_eq!(doc.len(), 0);
+        }
+        assert_eq!(
+            store
+                .iter::<TantivyDocument>(None)
+                .map(|d| d.unwrap().len())
+                .sum::<usize>(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_docstore_survives_merge() -> crate::Result<()> {
+        let mut schema_builder = schema::Schema::builder();
+        let id = schema_builder.add_u64_field("id", FAST);
+        let schema = schema_builder.build();
+        let index = Index::create_in_ram(schema);
+        {
+            let mut index_writer: IndexWriter = index.writer_for_tests()?;
+            for i in 0..100u64 {
+                index_writer.add_document(doc!(id => i))?;
+            }
+            index_writer.commit()?;
+            for i in 100..200u64 {
+                index_writer.add_document(doc!(id => i))?;
+            }
+            index_writer.commit()?;
+            let segment_ids = index.searchable_segment_ids()?;
+            index_writer.merge(&segment_ids).wait()?;
+            index_writer.wait_merging_threads()?;
+        }
+        let searcher = index.reader()?.searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        let store = searcher.segment_reader(0).get_store_reader(1)?;
+        assert!(store.has_only_empty_checkpoints());
+        assert!(
+            store.space_usage().total().get_bytes() < 500,
+            "merged empty docstore should stay tiny, got {}",
+            store.space_usage().total().get_bytes()
+        );
+        let doc = searcher.doc::<TantivyDocument>(DocAddress::new(0, 150))?;
+        assert_eq!(doc.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_mixed_empty_and_stored_documents() -> crate::Result<()> {
+        let mut schema_builder = schema::Schema::builder();
+        let id = schema_builder.add_u64_field("id", FAST);
+        let body = schema_builder.add_text_field("body", TEXT | STORED);
+        let schema = schema_builder.build();
+        let index = Index::create_in_ram(schema);
+        {
+            let mut index_writer: IndexWriter = index.writer_for_tests()?;
+            index_writer.add_document(doc!(id => 0u64))?;
+            index_writer.add_document(doc!(id => 1u64, body => "hello"))?;
+            index_writer.add_document(doc!(id => 2u64))?;
+            index_writer.add_document(doc!(id => 3u64, body => "world"))?;
+            index_writer.commit()?;
+        }
+        let searcher = index.reader()?.searcher();
+        let empty0 = searcher.doc::<TantivyDocument>(DocAddress::new(0, 0))?;
+        let stored1 = searcher.doc::<TantivyDocument>(DocAddress::new(0, 1))?;
+        let empty2 = searcher.doc::<TantivyDocument>(DocAddress::new(0, 2))?;
+        let stored3 = searcher.doc::<TantivyDocument>(DocAddress::new(0, 3))?;
+        assert_eq!(empty0.len(), 0);
+        assert_eq!(empty2.len(), 0);
+        assert_eq!(stored1.get_first(body).unwrap().as_str().unwrap(), "hello");
+        assert_eq!(stored3.get_first(body).unwrap().as_str().unwrap(), "world");
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "unstable"))]
@@ -369,9 +479,9 @@ mod bench {
     use test::Bencher;
 
     use super::tests::write_lorem_ipsum_store;
+    use crate::TantivyDocument;
     use crate::directory::{Directory, RamDirectory};
     use crate::store::{Compressor, StoreReader};
-    use crate::TantivyDocument;
 
     #[bench]
     #[cfg(feature = "mmap")]
