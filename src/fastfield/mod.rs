@@ -1432,4 +1432,112 @@ mod tests {
         let vals: Vec<i64> = column.values_for_doc(0u32).collect();
         assert_eq!(&vals, &[33]);
     }
+
+    #[test]
+    fn test_u128_linear_runs_fast_field_as_index_and_aggs() {
+        use std::net::Ipv6Addr;
+
+        use crate::aggregation::agg_req::Aggregations;
+        use crate::aggregation::AggregationCollector;
+        use crate::collector::DocSetCollector;
+        use crate::query::{BooleanQuery, Occur, Query, RangeQuery};
+        use crate::schema::{IpAddrOptions, FAST};
+        use crate::Term;
+
+        let mut schema_builder = Schema::builder();
+        let id_field =
+            schema_builder.add_ip_addr_field("event_id", IpAddrOptions::default().set_fast());
+        let tag_field = schema_builder.add_u64_field("tag", FAST);
+        let schema = schema_builder.build();
+
+        let index = Index::create_in_ram(schema);
+        let mut writer: IndexWriter = index.writer_for_tests().unwrap();
+
+        let bases: [u128; 4] = [
+            0x2001_0db8_aaaa_0000_0000_0000_0000_0000,
+            0x2001_0db8_1111_0000_0000_0000_0000_0000,
+            0x2001_0db8_ffff_0000_0000_0000_0000_0000,
+            0x2001_0db8_5555_0000_0000_0000_0000_0000,
+        ];
+        const PER_SEG: u32 = 250;
+        let mut all_ids = Vec::new();
+        for (seg_idx, &base) in bases.iter().enumerate() {
+            for k in 0..PER_SEG {
+                let id = Ipv6Addr::from(base + k as u128);
+                all_ids.push(id);
+                writer
+                    .add_document(doc!(id_field => id, tag_field => seg_idx as u64))
+                    .unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        let segment_ids = index.searchable_segment_ids().unwrap();
+        writer.merge(&segment_ids).wait().unwrap();
+
+        let searcher = index.reader().unwrap().searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+
+        // Single-ID lookup via FastFieldRangeQuery (indexed: false).
+        let target_id = all_ids[2 * PER_SEG as usize + 73];
+        let target_term = Term::from_field_ip_addr(id_field, target_id);
+        let point_q = RangeQuery::new(
+            std::ops::Bound::Included(target_term.clone()),
+            std::ops::Bound::Included(target_term),
+        );
+        let docs = searcher.search(&point_q, &DocSetCollector).unwrap();
+        assert_eq!(docs.len(), 1);
+        let col = searcher
+            .segment_reader(0)
+            .fast_fields()
+            .ip_addr("event_id")
+            .unwrap();
+        let found_doc = docs.into_iter().next().unwrap().doc_id;
+        assert_eq!(col.first(found_doc), Some(target_id));
+
+        // Batch lookup of 100 IDs across all 4 merged runs.
+        let picked: Vec<Ipv6Addr> = (0..100).map(|i| all_ids[i * 10]).collect();
+        let clauses: Vec<(Occur, Box<dyn Query>)> = picked
+            .iter()
+            .map(|&id| {
+                let term = Term::from_field_ip_addr(id_field, id);
+                (
+                    Occur::Should,
+                    Box::new(RangeQuery::new(
+                        std::ops::Bound::Included(term.clone()),
+                        std::ops::Bound::Included(term),
+                    )) as Box<dyn Query>,
+                )
+            })
+            .collect();
+        let batch_docs = searcher
+            .search(&BooleanQuery::new(clauses), &DocSetCollector)
+            .unwrap();
+        assert_eq!(batch_docs.len(), 100);
+
+        // Aggregations (terms + cardinality + composite) still work untouched.
+        let agg_req: Aggregations = serde_json::from_value(json!({
+            "card": { "cardinality": { "field": "event_id" } },
+            "top_ids": { "terms": { "field": "event_id", "size": 5 } },
+            "comp": {
+                "composite": {
+                    "size": 5,
+                    "sources": [
+                        { "id": { "terms": { "field": "event_id" } } }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let agg_res = searcher
+            .search(
+                &crate::query::AllQuery,
+                &AggregationCollector::from_aggs(agg_req, Default::default()),
+            )
+            .unwrap();
+        let res_json = serde_json::to_value(&agg_res).unwrap();
+        let card_val = res_json["card"]["value"].as_f64().unwrap();
+        assert!((card_val - 1000.0).abs() < 30.0);
+        assert_eq!(res_json["top_ids"]["buckets"].as_array().unwrap().len(), 5);
+        assert_eq!(res_json["comp"]["buckets"].as_array().unwrap().len(), 5);
+    }
 }
