@@ -1,6 +1,8 @@
 use std::marker::PhantomData;
 use std::ops::Deref;
 
+use common::SortedSetU32Ref;
+
 use super::{Collector, SegmentCollector};
 use crate::collector::Fruit;
 use crate::schema::Schema;
@@ -63,7 +65,7 @@ impl SegmentCollector for Box<dyn BoxableSegmentCollector> {
     }
 
     #[inline]
-    fn collect_block(&mut self, docs: &[DocId]) {
+    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
         self.as_mut().collect_block(docs);
     }
 
@@ -74,7 +76,7 @@ impl SegmentCollector for Box<dyn BoxableSegmentCollector> {
 
 pub trait BoxableSegmentCollector {
     fn collect(&mut self, doc: u32, score: Score);
-    fn collect_block(&mut self, docs: &[DocId]) {
+    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
         for &doc in docs {
             self.collect(doc, 0.0);
         }
@@ -92,7 +94,7 @@ impl<TSegmentCollector: SegmentCollector> BoxableSegmentCollector
         self.0.collect(doc, score);
     }
     #[inline]
-    fn collect_block(&mut self, docs: &[DocId]) {
+    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
         self.0.collect_block(docs);
     }
 
@@ -262,7 +264,7 @@ impl SegmentCollector for MultiCollectorChild {
         }
     }
 
-    fn collect_block(&mut self, docs: &[DocId]) {
+    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
         for child in &mut self.children {
             child.collect_block(docs);
         }

@@ -1,3 +1,5 @@
+use common::SortedSetU32Ref;
+
 use super::agg_req::Aggregations;
 use super::agg_result::AggregationResults;
 use super::buffered_sub_aggs::LowCardBufferedSubAggs;
@@ -184,7 +186,7 @@ impl SegmentCollector for AggregationSegmentCollector {
             }
         }
     }
-    fn collect_block(&mut self, docs: &[DocId]) {
+    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
         if self.error.is_some() {
             return;
         }

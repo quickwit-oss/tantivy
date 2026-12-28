@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use std::marker::PhantomData;
 
 use columnar::{Column, DictionaryEncodedBytesColumn, DynamicColumn, HasAssociatedColumnType};
-use common::BitSet;
+use common::{BitSet, SortedSetU32, SortedSetU32Ref};
 
 use crate::collector::{Collector, SegmentCollector};
 use crate::schema::Schema;
@@ -127,7 +127,7 @@ where
             segment_collector,
             predicate: self.predicate.clone(),
             t_predicate_value: PhantomData,
-            filtered_docs: Vec::with_capacity(crate::COLLECT_BLOCK_BUFFER_LEN),
+            filtered_docs: SortedSetU32::with_capacity(crate::COLLECT_BLOCK_BUFFER_LEN),
         })
     }
 
@@ -148,7 +148,7 @@ pub struct FilterSegmentCollector<TSegmentCollector, TPredicate, TPredicateValue
     segment_collector: TSegmentCollector,
     predicate: TPredicate,
     t_predicate_value: PhantomData<TPredicateValue>,
-    filtered_docs: Vec<DocId>,
+    filtered_docs: SortedSetU32,
 }
 
 impl<TSegmentCollector, TPredicate, TPredicateValue>
@@ -185,7 +185,7 @@ where
         }
     }
 
-    fn collect_block(&mut self, docs: &[DocId]) {
+    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
         self.filtered_docs.clear();
         for &doc in docs {
             // TODO: `accept_document` could be further optimized to do batch lookups of column
@@ -195,7 +195,8 @@ where
             }
         }
         if !self.filtered_docs.is_empty() {
-            self.segment_collector.collect_block(&self.filtered_docs);
+            self.segment_collector
+                .collect_block(self.filtered_docs.as_sorted_ref());
         }
     }
 
@@ -300,7 +301,7 @@ where
             column_opt,
             segment_collector,
             predicate: self.predicate.clone(),
-            filtered_docs: Vec::with_capacity(crate::COLLECT_BLOCK_BUFFER_LEN),
+            filtered_docs: SortedSetU32::with_capacity(crate::COLLECT_BLOCK_BUFFER_LEN),
         })
     }
 
@@ -386,7 +387,7 @@ where TPredicate: 'static
     /// Only read for plain columns: dictionary columns use `matching_term_ords`.
     #[cfg_attr(not(feature = "plain_codec"), allow(dead_code))]
     predicate: TPredicate,
-    filtered_docs: Vec<DocId>,
+    filtered_docs: SortedSetU32,
 }
 
 impl<TSegmentCollector, TPredicate> BytesFilterSegmentCollector<TSegmentCollector, TPredicate>
@@ -448,7 +449,7 @@ where
         }
     }
 
-    fn collect_block(&mut self, docs: &[DocId]) {
+    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
         self.filtered_docs.clear();
         for &doc in docs {
             // TODO: `accept_document` could be further optimized to do batch lookups of column
@@ -458,7 +459,8 @@ where
             }
         }
         if !self.filtered_docs.is_empty() {
-            self.segment_collector.collect_block(&self.filtered_docs);
+            self.segment_collector
+                .collect_block(self.filtered_docs.as_sorted_ref());
         }
     }
 

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use columnar::ColumnType;
+use common::SortedSetU32Ref;
 
 use super::*;
 use crate::SegmentReader;
@@ -15,7 +16,7 @@ impl ValueSource for Constant {
 
     fn load_block(
         &mut self,
-        docs: &[DocId],
+        docs: SortedSetU32Ref<'_>,
         values: &mut Vec<u64>,
         _docids: &mut Vec<DocId>,
         _row_ids: &mut Vec<columnar::RowId>,
@@ -128,7 +129,7 @@ impl ValueSource for TypedConstant {
 
     fn load_block(
         &mut self,
-        docs: &[DocId],
+        docs: SortedSetU32Ref<'_>,
         values: &mut Vec<u64>,
         _docids: &mut Vec<DocId>,
         _row_ids: &mut Vec<columnar::RowId>,
@@ -210,12 +211,18 @@ fn test_composite_and_multi_terms_reject_registered_source() {
 
 #[test]
 fn test_is_contiguous() {
-    assert!(!is_contiguous(&[]));
-    assert!(is_contiguous(&[5]));
-    assert!(is_contiguous(&[5, 6, 7, 8]));
-    assert!(is_contiguous(&[0, 1, 2]));
-    assert!(!is_contiguous(&[5, 7, 8]));
-    assert!(!is_contiguous(&[0, 1, 3]));
+    assert!(!is_contiguous(SortedSetU32Ref::try_new(&[]).unwrap()));
+    assert!(is_contiguous(SortedSetU32Ref::try_new(&[5]).unwrap()));
+    assert!(is_contiguous(
+        SortedSetU32Ref::try_new(&[5, 6, 7, 8]).unwrap()
+    ));
+    assert!(is_contiguous(SortedSetU32Ref::try_new(&[0, 1, 2]).unwrap()));
+    assert!(!is_contiguous(
+        SortedSetU32Ref::try_new(&[5, 7, 8]).unwrap()
+    ));
+    assert!(!is_contiguous(
+        SortedSetU32Ref::try_new(&[0, 1, 3]).unwrap()
+    ));
 }
 
 /// A computed `Str` source without any value. It returns an empty dictionary, as required by
@@ -235,7 +242,7 @@ impl ValueSource for EmptyStrValueSource {
 
     fn load_block(
         &mut self,
-        _docs: &[DocId],
+        _docs: SortedSetU32Ref<'_>,
         values: &mut Vec<u64>,
         docids: &mut Vec<DocId>,
         row_ids: &mut Vec<columnar::RowId>,
@@ -323,7 +330,12 @@ fn test_to_f64_on_physical_columns() {
     let mut u64_source: Box<dyn ValueSource> =
         Box::new((full_column(&[3u64, 0, 7]), ColumnType::U64)).to_f64();
     assert_eq!(u64_source.column_type(), ColumnType::F64);
-    let cardinality = u64_source.load_block(&docs, &mut values, &mut docids, &mut row_ids);
+    let cardinality = u64_source.load_block(
+        SortedSetU32Ref::try_new(&docs).unwrap(),
+        &mut values,
+        &mut docids,
+        &mut row_ids,
+    );
     assert!(cardinality.is_full());
     let decoded: Vec<f64> = values.iter().map(|value| f64::from_u64(*value)).collect();
     assert_eq!(decoded, vec![3.0, 0.0, 7.0]);
@@ -332,7 +344,12 @@ fn test_to_f64_on_physical_columns() {
     let i64_column = full_column(&[(-2i64).to_u64(), 5i64.to_u64(), 0i64.to_u64()]);
     let mut i64_source: Box<dyn ValueSource> = Box::new((&i64_column, ColumnType::I64)).to_f64();
     assert_eq!(i64_source.column_type(), ColumnType::F64);
-    i64_source.load_block(&docs, &mut values, &mut docids, &mut row_ids);
+    i64_source.load_block(
+        SortedSetU32Ref::try_new(&docs).unwrap(),
+        &mut values,
+        &mut docids,
+        &mut row_ids,
+    );
     let decoded: Vec<f64> = values.iter().map(|value| f64::from_u64(*value)).collect();
     assert_eq!(decoded, vec![-2.0, 5.0, 0.0]);
 

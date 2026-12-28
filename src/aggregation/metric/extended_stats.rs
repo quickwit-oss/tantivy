@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 use std::mem;
 
+use common::SortedSetU32Ref;
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -410,7 +411,7 @@ impl SegmentAggregationCollector for SegmentExtendedStatsCollector {
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: SortedSetU32Ref<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let mut extended_stats = self.buckets[parent_bucket_id as usize].clone();

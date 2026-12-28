@@ -1,7 +1,7 @@
 //! The value sources of a jitexpr expression on a segment.
 
 use columnar::{Cardinality, ColumnIndex, ColumnType, MonotonicallyMappableToU64, RowId};
-use common::VersatileBuffer;
+use common::{SortedSetU32Ref, VersatileBuffer};
 use jitexpr::compile::CompiledFnCtx;
 use jitexpr::types::{VarType, VariableValue};
 
@@ -273,7 +273,7 @@ impl ValueSource for JitExprValueSource {
 
     fn load_block(
         &mut self,
-        docs: &[DocId],
+        docs: SortedSetU32Ref<'_>,
         values: &mut Vec<u64>,
         docids: &mut Vec<DocId>,
         _row_ids: &mut Vec<RowId>,
@@ -291,7 +291,7 @@ impl ValueSource for JitExprValueSource {
         match evaluation {
             Evaluation::PerTermOrd(results) => {
                 let input = expect_dictionary_encoded(inputs);
-                input.load_block_ords(docs, |ord| results.is_unknown(ord));
+                input.load_block_ords(&docs, |ord| results.is_unknown(ord));
                 for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
                     let value_opt = results.get_or_eval(term_ord, || {
                         let value = input.get_decoded_str(term_ord);
@@ -306,7 +306,7 @@ impl ValueSource for JitExprValueSource {
             }
             Evaluation::PerDoc => {
                 for input in inputs.iter_mut() {
-                    input.load_block(docs);
+                    input.load_block(&docs);
                 }
                 let result_type: VarType = compiled_fn.result_type();
                 let mut args = args.borrow::<VariableValue>();
@@ -412,7 +412,7 @@ impl ValueSource for ConstantValueSource {
 
     fn load_block(
         &mut self,
-        docs: &[DocId],
+        docs: SortedSetU32Ref<'_>,
         values: &mut Vec<u64>,
         _docids: &mut Vec<DocId>,
         _row_ids: &mut Vec<RowId>,
@@ -514,7 +514,12 @@ mod tests {
         let mut values = Vec::new();
         let mut docids = Vec::new();
         let mut row_ids = Vec::new();
-        let cardinality = source.load_block(docs, &mut values, &mut docids, &mut row_ids);
+        let cardinality = source.load_block(
+            SortedSetU32Ref::try_new(docs).unwrap(),
+            &mut values,
+            &mut docids,
+            &mut row_ids,
+        );
         if cardinality.is_full() {
             docids.clear();
         }
@@ -689,7 +694,7 @@ mod tests {
             "(IS_NULL label)",
             r#"(IF (EQ label "a_2") 1i64 2i64)"#,
         ];
-        let blocks: [&[DocId]; 3] = [&[0, 1, 2, 3], &[4, 5, 6], &[6, 0, 3, 1]];
+        let blocks: [&[DocId]; 3] = [&[0, 1, 2, 3], &[4, 5, 6], &[0, 1, 3, 6]];
         for expression in expressions {
             let mut memoized = open_value_source(&index, expression);
             assert!(
@@ -791,11 +796,7 @@ mod tests {
         let mut per_doc = open_value_source(&index, "(UPPER label)");
         per_doc.evaluation = Evaluation::PerDoc;
 
-        let blocks: [&[DocId]; 3] = [
-            &[1400, 10, 1500, 42, 10],
-            &[1501, 42, 1400, 777],
-            &[1500, 1501],
-        ];
+        let blocks: [&[DocId]; 3] = [&[10, 42, 1400, 1500], &[42, 777, 1400, 1501], &[1500, 1501]];
         for docs in blocks {
             assert_eq!(
                 load_block(&mut memoized, docs),

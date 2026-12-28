@@ -126,7 +126,7 @@ mod tests {
         let mut values = Vec::new();
         let mut doc_ids = Vec::new();
         let mut row_ids = Vec::new();
-        let docs = &[1u32];
+        let docs = common::SortedSetU32Ref::try_new(&[1u32]).unwrap();
         value_source.load_block(docs, &mut values, &mut doc_ids, &mut row_ids);
         assert!(doc_ids.is_empty());
         assert_eq!(&values, &[2u64]);

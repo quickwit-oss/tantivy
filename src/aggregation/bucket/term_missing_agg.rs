@@ -1,4 +1,5 @@
 use columnar::{Column, ColumnType};
+use common::SortedSetU32Ref;
 
 use crate::aggregation::agg_data::AggregationsSegmentCtx;
 use crate::aggregation::bucket::term_agg::TermsAggregation;
@@ -112,7 +113,7 @@ impl SegmentAggregationCollector for TermMissingAgg {
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: SortedSetU32Ref<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let bucket = &mut self.missing_count_per_bucket[parent_bucket_id as usize];

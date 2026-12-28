@@ -4,6 +4,8 @@ Tantivy Upcoming Release
 ## Breaking change
 - MSRV is now 1.91, required by the `onpair` crate [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
 - `DynamicColumn` has new `PlainStr` and `PlainBytes` variants; exhaustive matches on `DynamicColumn` need new arms [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
+- `SegmentCollector::collect_block`, `ValueSource::load_block` and the callback of `Weight::for_each_no_score` take a `SortedSetU32Ref` instead of a `&[DocId]`. It dereferences to a slice, so usually only the signature has to change. Use `SortedSetU32Ref::try_new` or `SortedSetU32Ref::assume_sorted` to build one from a slice. This type and its owned version, `SortedSetU32`, are exported by `tantivy` [#3394](https://github.com/quickwit-oss/tantivy/pull/3394)(@fulmicoton)
+- The `DocSet` documentation now states that doc ids must be strictly increasing. Custom implementations returning the same doc twice were already incorrect, and can now panic in debug builds [#3394](https://github.com/quickwit-oss/tantivy/pull/3394)(@fulmicoton)
 
 ## Bugfixes
 - **Aggregation**

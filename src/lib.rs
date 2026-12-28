@@ -170,7 +170,7 @@ mod future_result;
 
 // Re-exports
 pub use columnar;
-pub use common::{BitSet, ByteCount, DateTime};
+pub use common::{BitSet, ByteCount, DateTime, SortedSetU32, SortedSetU32Ref};
 pub use query_grammar;
 pub use time;
 

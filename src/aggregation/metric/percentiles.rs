@@ -1,5 +1,6 @@
 use std::fmt::Debug;
 
+use common::SortedSetU32Ref;
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -286,7 +287,7 @@ impl SegmentAggregationCollector for SegmentPercentilesCollector {
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: SortedSetU32Ref<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let percentiles = &mut self.buckets[parent_bucket_id as usize];

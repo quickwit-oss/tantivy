@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use columnar::ColumnType;
+use common::SortedSetU32Ref;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tantivy_bitpacker::minmax;
@@ -530,7 +531,7 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: SortedSetU32Ref<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let mem_pre = self.get_memory_consumption(parent_bucket_id);
@@ -556,7 +557,7 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         // Document IDs are needed for child collection and multivalued deduplication.
         if self.sub_agg.is_some() || multivalued {
             let mut previous = None;
-            for (doc, val) in accessor.iter_docid_vals(docs) {
+            for (doc, val) in accessor.iter_docid_vals(&docs) {
                 let val = f64_from_fastfield_u64(val, self.column_type);
                 if bounds.contains(val) {
                     let bucket_pos = get_bucket_pos(val);
@@ -1125,8 +1126,8 @@ mod tests {
         let mut ctx = AggregationsSegmentCtx::new(context);
         let mut collector = build_segment_agg_collectors(&mut ctx, agg_tree)?;
         collector.prepare_max_bucket(0, &ctx)?;
-        collector.collect(0, &[0], &mut ctx)?;
-        collector.collect(0, &[1], &mut ctx)?;
+        collector.collect(0, SortedSetU32Ref::assume_sorted(&[0]), &mut ctx)?;
+        collector.collect(0, SortedSetU32Ref::assume_sorted(&[1]), &mut ctx)?;
         collector.flush(&mut ctx)?;
         let mut result = IntermediateAggregationResults::default();
         collector.add_intermediate_aggregation_result(&ctx, &mut result, 0)?;

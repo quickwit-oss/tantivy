@@ -12,6 +12,7 @@ use std::fmt::Debug;
 use std::io;
 
 use columnar::ColumnType;
+use common::SortedSetU32Ref;
 use datasketches::hll::Coupon;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
@@ -268,7 +269,7 @@ impl<S: TermOrdAccumulator + 'static> SegmentAggregationCollector
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: SortedSetU32Ref<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         agg_data.column_block_accessor.fetch_block_with_missing(

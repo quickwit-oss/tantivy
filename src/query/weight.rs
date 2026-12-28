@@ -1,5 +1,7 @@
 use std::cmp::Ordering;
 
+use common::SortedSetU32Ref;
+
 use super::Scorer;
 use crate::docset::{SeekDangerResult, COLLECT_BLOCK_BUFFER_LEN};
 use crate::index::SegmentReader;
@@ -25,11 +27,21 @@ pub(crate) fn for_each_scorer<TScorer: Scorer + ?Sized>(
 pub(crate) fn for_each_docset_buffered<T: DocSet + ?Sized>(
     docset: &mut T,
     buffer: &mut [DocId; COLLECT_BLOCK_BUFFER_LEN],
-    mut callback: impl FnMut(&[DocId]),
+    mut callback: impl FnMut(SortedSetU32Ref<'_>),
 ) {
+    // Only used to check the contract of `DocSet` in debug builds.
+    let mut last_doc: Option<DocId> = None;
     loop {
         let num_items = docset.fill_buffer(buffer);
-        callback(&buffer[..num_items]);
+        // `DocSet::fill_buffer` returns strictly increasing docs.
+        let docs = SortedSetU32Ref::assume_sorted(&buffer[..num_items]);
+        if cfg!(debug_assertions) {
+            if let (Some(last_doc), Some(&first_doc)) = (last_doc, docs.first()) {
+                assert!(last_doc < first_doc, "a DocSet must be strictly increasing");
+            }
+            last_doc = docs.last().copied().or(last_doc);
+        }
+        callback(docs);
         if num_items != buffer.len() {
             break;
         }
@@ -128,12 +140,14 @@ pub trait Weight: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Iterates through all of the document matched by the DocSet
-    /// `DocSet` and push the scored documents to the collector.
+    /// Iterates through all of the documents matched by the `DocSet`, and pushes them to the
+    /// callback in blocks, without computing their score.
+    ///
+    /// Successive blocks are also strictly increasing. The last block may be empty.
     fn for_each_no_score(
         &self,
         reader: &SegmentReader,
-        callback: &mut dyn FnMut(&[DocId]),
+        callback: &mut dyn FnMut(SortedSetU32Ref<'_>),
     ) -> crate::Result<()> {
         let mut docset = self.scorer(reader, 1.0)?;
 

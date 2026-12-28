@@ -14,6 +14,7 @@ mod group_by;
 pub mod json_path_writer;
 mod key_tracking;
 mod serialize;
+mod sorted_set_u32;
 mod versatile_buffer;
 mod vint;
 mod writer;
@@ -26,6 +27,7 @@ pub use json_path_writer::JsonPathWriter;
 pub use key_tracking::{KeyTracking, WithoutKeys};
 pub use ownedbytes::{OwnedBytes, StableDeref};
 pub use serialize::{BinarySerializable, DeserializeFrom, FixedSize};
+pub use sorted_set_u32::{SortedSetU32, SortedSetU32Ref};
 pub use versatile_buffer::VersatileBuffer;
 pub use vint::{
     VInt, VIntU128, read_u32_vint, read_u32_vint_no_advance, serialize_vint_u32, write_u32_vint,

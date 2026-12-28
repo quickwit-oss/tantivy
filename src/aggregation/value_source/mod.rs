@@ -14,6 +14,7 @@ use columnar::{
     Cardinality, Column, ColumnType, ColumnValues, Dictionary, DictionaryEncodedStrColumn,
     MonotonicallyMappableToU64, RowId,
 };
+use common::SortedSetU32Ref;
 #[cfg(feature = "jitexpr")]
 pub use jitexpr_value_source::JitExprValueSourceProvider;
 pub use value_source_registry::{ValueSourceProvider, ValueSourceRegistry};
@@ -31,8 +32,6 @@ pub trait ValueSource: std::fmt::Debug {
 
     /// Loads the values for `docs` into `values`.
     ///
-    /// Precondition: `docs` has to be strictly increasing.
-    ///
     /// The output buffers are reused across blocks: on entry, `values` and `docids`
     /// hold stale data from a previous call. Implementations must clear their
     /// content (not append to it).
@@ -41,7 +40,8 @@ pub trait ValueSource: std::fmt::Debug {
     /// - `Full`: `values.len() == docs.len()` and `values[i]` is the value of `docs[i]`. `docids`
     ///   is left unspecified and must not be read by the caller.
     /// - `Optional` / `Multivalued`: `docids.len() == values.len()` and `values[i]` is a value of
-    ///   `docids[i]`. `docids` only contains docs from `docs`. A doc is repeated once per value.
+    ///   `docids[i]`. `docids` only contains docs from `docs`, in the same order. A doc is repeated
+    ///   once per value, so `docids` is sorted, with possible duplicates.
     ///
     /// `row_ids` is scratch the implementation may use freely.
     ///
@@ -49,7 +49,7 @@ pub trait ValueSource: std::fmt::Debug {
     /// buffers) across blocks. Each source is owned by a single collector.
     fn load_block(
         &mut self,
-        docs: &[DocId],
+        docs: SortedSetU32Ref<'_>,
         values: &mut Vec<u64>,
         docids: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
@@ -147,7 +147,7 @@ impl<ColumnRef: Borrow<Column<u64>> + std::fmt::Debug> ValueSource for (ColumnRe
     #[inline]
     fn load_block(
         &mut self,
-        docs: &[DocId],
+        docs: SortedSetU32Ref<'_>,
         values: &mut Vec<u64>,
         docids: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
@@ -159,7 +159,7 @@ impl<ColumnRef: Borrow<Column<u64>> + std::fmt::Debug> ValueSource for (ColumnRe
         } else {
             docids.clear();
             row_ids.clear();
-            column.row_ids_for_docs(docs, docids, row_ids);
+            column.row_ids_for_docs(&docs, docids, row_ids);
             values.resize(row_ids.len(), 0u64);
             column.values.get_vals(row_ids, values);
         }
@@ -189,7 +189,7 @@ impl ValueSource for DictionaryEncodedStrColumn {
     #[inline]
     fn load_block(
         &mut self,
-        docs: &[DocId],
+        docs: SortedSetU32Ref<'_>,
         values: &mut Vec<u64>,
         docids: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
@@ -249,7 +249,7 @@ impl ValueSource for F64CoercedValueSource {
 
     fn load_block(
         &mut self,
-        docs: &[DocId],
+        docs: SortedSetU32Ref<'_>,
         values: &mut Vec<u64>,
         docids: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
@@ -267,10 +267,9 @@ impl ValueSource for F64CoercedValueSource {
     }
 }
 
-/// `docs` has to be sorted ascending and free of duplicates.
 #[inline]
 fn load_full_column_values(
-    docs: &[DocId],
+    docs: SortedSetU32Ref<'_>,
     column_values: &dyn ColumnValues<u64>,
     values: &mut Vec<u64>,
 ) {
@@ -283,21 +282,17 @@ fn load_full_column_values(
     if is_contiguous(docs) {
         column_values.get_range(docs[0] as u64, values);
     } else {
-        column_values.get_vals(docs, values);
+        column_values.get_vals(&docs, values);
     }
 }
 
 /// Returns true if `docs` is a contiguous ascending run `[d, d + 1, ..., d + n - 1]`.
 ///
-/// `docs` has to be sorted ascending and free of duplicates.
+/// Only correct because `docs` has no duplicates: `[0, 0, 2]` would pass this check.
 #[inline]
-fn is_contiguous(docs: &[u32]) -> bool {
+fn is_contiguous(docs: SortedSetU32Ref<'_>) -> bool {
     let (Some(&first), Some(&last)) = (docs.first(), docs.last()) else {
         return false;
     };
-    debug_assert!(
-        docs.windows(2).all(|w| w[0] < w[1]),
-        "fetch_block requires docs sorted ascending without duplicates"
-    );
     (last - first) as usize + 1 == docs.len()
 }
