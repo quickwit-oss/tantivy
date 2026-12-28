@@ -5,6 +5,10 @@ Tantivy Upcoming Release
 - MSRV is now 1.91, required by the `onpair` crate [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
 - `DynamicColumn` has new `PlainStr` and `PlainBytes` variants; exhaustive matches on `DynamicColumn` need new arms [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
 
+## Bugfixes
+- **Aggregation**
+    - Fix composite aggregation counting a document several times when it yields the same key several times, because of a repeated value or of several values in the same histogram interval. `doc_count` is now the number of documents, like in Elasticsearch, so it can be lower than before on multivalued fields. Sub-aggregations also received these documents several times, and could read the values of documents outside of the bucket [#3394](https://github.com/quickwit-oss/tantivy/pull/3394)(@fulmicoton)
+
 
 Tantivy 0.27.0
 ================================

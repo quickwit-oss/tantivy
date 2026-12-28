@@ -1537,9 +1537,9 @@ mod tests {
                 {"key": {"text_terms": "banana"}, "doc_count": 1},
                 {"key": {"text_terms": "cherry"}, "doc_count": 1},
                 {"key": {"text_terms": "date"}, "doc_count": 1},
-                // this is not the doc count but the term occurrence count
+                // The duplicate value is counted once.
                 // https://github.com/quickwit-oss/tantivy/issues/2721
-                {"key": {"text_terms": "elderberry"}, "doc_count": 2}
+                {"key": {"text_terms": "elderberry"}, "doc_count": 1}
             ]),
         );
 
@@ -1871,5 +1871,47 @@ mod tests {
             &json!([{"key": {"dt_hist": null}, "doc_count": 2}])
         );
         Ok(())
+    }
+
+    /// A doc yielding the same key several times is counted once, and sent once to the
+    /// sub-aggregations.
+    #[test]
+    fn composite_aggregation_counts_doc_once_per_bucket() {
+        let mut schema_builder = Schema::builder();
+        let tag = schema_builder.add_text_field("tag", STRING | FAST);
+        let score = schema_builder.add_u64_field("score", FAST);
+        let amount = schema_builder.add_u64_field("amount", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer
+            .add_document(doc!(tag => "a", tag => "b", tag => "a", score => 1u64, score => 12u64, score => 2u64, amount => 1u64))
+            .unwrap();
+        writer
+            .add_document(doc!(tag => "b", score => 15u64, amount => 100u64))
+            .unwrap();
+        writer
+            .add_document(doc!(tag => "a", score => 3u64, amount => 10_000u64))
+            .unwrap();
+        writer.commit().unwrap();
+
+        let sources = [
+            json!({"key": {"terms": {"field": "tag"}}}),
+            json!({"key": {"histogram": {"field": "score", "interval": 10}}}),
+        ];
+        for source in sources {
+            let agg_req: Aggregations = serde_json::from_value(json!({
+                "composite": {
+                    "composite": {"sources": [source], "size": 10},
+                    "aggs": {"total": {"sum": {"field": "amount"}}}
+                }
+            }))
+            .unwrap();
+            let res = exec_request(agg_req, &index).unwrap();
+            let buckets = &res["composite"]["buckets"];
+            assert_eq!(buckets[0]["doc_count"], 2, "{source}");
+            assert_eq!(buckets[0]["total"]["value"], 10_001.0, "{source}");
+            assert_eq!(buckets[1]["doc_count"], 2, "{source}");
+            assert_eq!(buckets[1]["total"]["value"], 101.0, "{source}");
+        }
     }
 }
