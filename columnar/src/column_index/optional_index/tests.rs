@@ -51,6 +51,34 @@ fn test_next_non_null_doc_across_sparse_and_dense_blocks() {
     assert_eq!(index.next_non_null_doc(ELEMENTS_PER_BLOCK + 6_000), None);
 }
 
+#[test]
+fn test_full_blocks_between_sparse_and_dense_blocks() {
+    let n = ELEMENTS_PER_BLOCK;
+    let mut docs = vec![1, 5];
+    docs.extend(n..3 * n);
+    // A nearly full block after two full ones must still read its bitmap at the right offset.
+    docs.extend(3 * n + 1..4 * n);
+    let index = OptionalIndex::for_test(4 * n, &docs);
+    assert!(matches!(
+        index.block_metas[1].block_variant,
+        BlockVariant::Full
+    ));
+    assert_eq!(index.iter_non_null_docs().collect::<Vec<_>>(), docs);
+    assert_eq!(index.next_non_null_doc(6), Some(n));
+    assert_eq!(index.next_non_null_doc(2 * n + 3), Some(2 * n + 3));
+    assert_eq!(index.next_non_null_doc(3 * n), Some(3 * n + 1));
+    let probes = [5, n - 1, n, 2 * n - 1, 2 * n, 3 * n - 1, 3 * n, 3 * n + 1];
+    for doc in probes {
+        let rank = docs.partition_point(|&id| id < doc) as u32;
+        assert_eq!(index.rank(doc), rank);
+        let present = docs[rank as usize] == doc;
+        assert_eq!(index.contains(doc), present);
+        assert_eq!(index.rank_if_exists(doc), present.then_some(rank));
+        assert_eq!(index.select(rank), docs[rank as usize]);
+    }
+    assert_rank_if_exists_batch_matches_scalar(&index, &probes);
+}
+
 fn random_bitvec() -> BoxedStrategy<Vec<bool>> {
     prop_oneof![
         1 => prop::collection::vec(proptest::bool::weighted(1.0), 0..100),

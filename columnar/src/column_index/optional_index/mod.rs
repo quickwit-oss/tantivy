@@ -30,6 +30,8 @@ struct BlockMeta {
 
 #[derive(Clone, Copy, Debug)]
 enum BlockVariant {
+    // All 2^16 rows are present. The on-disk block is still dense.
+    Full,
     Dense,
     Sparse { num_vals: u16 },
 }
@@ -40,7 +42,7 @@ impl BlockVariant {
     }
     pub fn num_bytes_in_block(&self) -> u32 {
         match *self {
-            BlockVariant::Dense => set_block::DENSE_BLOCK_NUM_BYTES,
+            BlockVariant::Full | BlockVariant::Dense => set_block::DENSE_BLOCK_NUM_BYTES,
             BlockVariant::Sparse { num_vals } => num_vals as u32 * 2,
         }
     }
@@ -119,13 +121,15 @@ fn row_addr_from_row_id(row_id: RowId) -> RowAddr {
 }
 
 enum BlockSelectCursor<'a> {
-    Dense(<DenseBlock<'a> as Set<u16>>::SelectCursor<'a>),
     Sparse(<SparseBlock<'a> as Set<u16>>::SelectCursor<'a>),
+    Dense(<DenseBlock<'a> as Set<u16>>::SelectCursor<'a>),
+    Full,
 }
 
 impl BlockSelectCursor<'_> {
     fn select(&mut self, rank: u16) -> u16 {
         match self {
+            BlockSelectCursor::Full => rank,
             BlockSelectCursor::Dense(dense_select_cursor) => dense_select_cursor.select(rank),
             BlockSelectCursor::Sparse(sparse_select_cursor) => sparse_select_cursor.select(rank),
         }
@@ -159,6 +163,7 @@ impl OptionalIndexSelectCursor<'_> {
         self.num_null_rows_before_block = block_meta.non_null_rows_before_block;
         let block: Block<'_> = self.optional_index.block(block_meta);
         self.current_block_cursor = match block {
+            Block::Full => BlockSelectCursor::Full,
             Block::Dense(dense_block) => BlockSelectCursor::Dense(dense_block.select_cursor()),
             Block::Sparse(sparse_block) => BlockSelectCursor::Sparse(sparse_block.select_cursor()),
         };
@@ -186,6 +191,7 @@ impl Set<RowId> for OptionalIndex {
         } = row_addr_from_row_id(row_id);
         let block_meta = self.block_metas[block_id as usize];
         match self.block(block_meta) {
+            Block::Full => true,
             Block::Dense(dense_block) => dense_block.contains(in_block_row_id),
             Block::Sparse(sparse_block) => sparse_block.contains(in_block_row_id),
         }
@@ -206,6 +212,7 @@ impl Set<RowId> for OptionalIndex {
         let block = self.block(block_meta);
 
         let block_offset_row_id = match block {
+            Block::Full => in_block_row_id,
             Block::Dense(dense_block) => dense_block.rank(in_block_row_id),
             Block::Sparse(sparse_block) => sparse_block.rank(in_block_row_id),
         } as u32;
@@ -223,6 +230,7 @@ impl Set<RowId> for OptionalIndex {
         let block_meta = *self.block_metas.get(block_id as usize)?;
         let block = self.block(block_meta);
         let block_offset_row_id = match block {
+            Block::Full => Some(in_block_row_id),
             Block::Dense(dense_block) => dense_block.rank_if_exists(in_block_row_id),
             Block::Sparse(sparse_block) => sparse_block.rank_if_exists(in_block_row_id),
         }? as u32;
@@ -237,6 +245,7 @@ impl Set<RowId> for OptionalIndex {
         let block: Block<'_> = self.block(block_meta);
         let index_in_block = (rank - block_meta.non_null_rows_before_block) as u16;
         let in_block_rank = match block {
+            Block::Full => index_in_block,
             Block::Dense(dense_block) => dense_block.select(index_in_block),
             Block::Sparse(sparse_block) => sparse_block.select(index_in_block),
         };
@@ -295,6 +304,7 @@ impl OptionalIndex {
             };
             let block_meta = self.block_metas[block_id as usize];
             match self.block(block_meta) {
+                Block::Full => return Some(block_start + in_block_start as u32),
                 Block::Sparse(block) => {
                     let rank = block.rank(in_block_start);
                     let block_end_rank = self
@@ -396,6 +406,7 @@ impl OptionalIndex {
         let start_byte_offset = start_byte_offset as usize;
         let bytes = self.block_data.as_slice();
         match block_variant {
+            BlockVariant::Full => Block::Full,
             BlockVariant::Dense => Block::Dense(DenseBlockCodec::open(
                 &bytes[start_byte_offset..start_byte_offset + DENSE_BLOCK_NUM_BYTES as usize],
             )),
@@ -424,6 +435,7 @@ impl OptionalIndex {
 
 #[derive(Copy, Clone)]
 enum Block<'a> {
+    Full,
     Dense(DenseBlock<'a>),
     Sparse(SparseBlock<'a>),
 }
@@ -436,6 +448,11 @@ impl Block<'_> {
         mut collect: impl FnMut(u16, u16),
     ) {
         match self {
+            Block::Full => {
+                for doc_id in doc_ids {
+                    collect(doc_id, doc_id);
+                }
+            }
             Block::Dense(dense_block) => {
                 for doc_id in doc_ids {
                     if let Some(row_id) = dense_block.rank_if_exists(doc_id) {
@@ -519,7 +536,7 @@ const SERIALIZED_BLOCK_META_NUM_BYTES: usize = 4;
 #[derive(Clone, Copy, Debug)]
 struct SerializedBlockMeta {
     block_id: u16,
-    num_non_null_rows: u32, //< takes values in 1..=u16::MAX
+    num_non_null_rows: u32, //< takes values in 1..=ELEMENTS_PER_BLOCK
 }
 
 // TODO unit tests
@@ -573,7 +590,9 @@ fn deserialize_optional_index_block_metadatas(
                 block_variant: BlockVariant::empty(),
             },
         );
-        let block_variant = if is_sparse(num_non_null_rows) {
+        let block_variant = if num_non_null_rows == ELEMENTS_PER_BLOCK {
+            BlockVariant::Full
+        } else if is_sparse(num_non_null_rows) {
             BlockVariant::Sparse {
                 num_vals: num_non_null_rows as u16,
             }

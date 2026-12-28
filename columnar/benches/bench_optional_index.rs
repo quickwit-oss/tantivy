@@ -88,6 +88,10 @@ fn main() {
         ("fill=10%".to_string(), gen_optional_index(0.10)),
         ("fill=50%".to_string(), gen_optional_index(0.50)),
         ("fill=90%".to_string(), gen_optional_index(0.90)),
+        (
+            "all but first doc".to_string(),
+            OptionalIndex::for_test(TOTAL_NUM_VALUES, &(1..TOTAL_NUM_VALUES).collect::<Vec<_>>()),
+        ),
     ];
 
     let mut group: InputGroup<OptionalIndex> = InputGroup::new_with_inputs(inputs);
