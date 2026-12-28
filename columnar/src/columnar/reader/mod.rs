@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn test_generated_tie_breaker_column() {
         let mut columnar_writer = ColumnarWriter::default();
-        columnar_writer.record_tie_breaker_column("tie");
+        columnar_writer.record_i32_sequential_id_column("tie");
         let mut buffer = Vec::new();
         columnar_writer.serialize(1_025, None, &mut buffer).unwrap();
 

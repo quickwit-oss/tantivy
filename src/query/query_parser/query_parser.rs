@@ -457,7 +457,10 @@ impl QueryParser {
                 let val: u64 = u64::from_str(phrase)?;
                 Ok(Term::from_field_u64(field, val))
             }
-            FieldType::I64(_) | FieldType::TieBreaker => {
+            FieldType::I64(_)
+            | FieldType::SequentialId(crate::schema::SequentialIdOptions {
+                size: crate::schema::SequentialIdSize::Bits32,
+            }) => {
                 let val: i64 = i64::from_str(phrase)?;
                 Ok(Term::from_field_i64(field, val))
             }
@@ -527,6 +530,12 @@ impl QueryParser {
             FieldType::IpAddr(_) => {
                 let ip_v6 = IpAddr::from_str(phrase)?.into_ipv6_addr();
                 Ok(Term::from_field_ip_addr(field, ip_v6))
+            }
+            FieldType::SequentialId(crate::schema::SequentialIdOptions {
+                size: crate::schema::SequentialIdSize::Bits128,
+            }) => {
+                let val: u128 = u128::from_str(phrase)?;
+                Ok(Term::from_field_u128(field, val))
             }
             // Custom fields are neither indexed nor fast, so the guard above returns
             // `FieldNotIndexed` before this match.
@@ -637,7 +646,7 @@ impl QueryParser {
             }
             // These fields are not indexed, so the `is_indexed()` guard above returns
             // `FieldNotIndexed` before this match.
-            FieldType::TieBreaker | FieldType::Custom(_) => {
+            FieldType::SequentialId(_) | FieldType::Custom(_) => {
                 unreachable!("the query parser does not support this field type")
             }
         }

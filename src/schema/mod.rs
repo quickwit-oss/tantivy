@@ -145,7 +145,7 @@ pub use self::facet::{Facet, FacetParseError};
 pub use self::facet_options::FacetOptions;
 pub use self::field::Field;
 pub use self::field_entry::FieldEntry;
-pub use self::field_type::{FieldType, Type};
+pub use self::field_type::{FieldType, SequentialIdOptions, SequentialIdSize, Type};
 pub use self::flags::{COERCE, FAST, INDEXED, STORED};
 pub use self::index_record_option::IndexRecordOption;
 pub use self::ip_options::{IntoIpv6Addr, IpAddrOptions};

@@ -98,8 +98,15 @@ impl FastFieldsWriter {
             if !field_entry.field_type().is_fast() {
                 continue;
             }
-            if matches!(field_entry.field_type(), FieldType::TieBreaker) {
-                columnar_writer.record_tie_breaker_column(field_entry.name());
+            if let FieldType::SequentialId(options) = field_entry.field_type() {
+                match options.size {
+                    crate::schema::SequentialIdSize::Bits32 => {
+                        columnar_writer.record_i32_sequential_id_column(field_entry.name());
+                    }
+                    crate::schema::SequentialIdSize::Bits128 => {
+                        columnar_writer.record_u128_sequential_id_column(field_entry.name());
+                    }
+                }
                 continue;
             }
             fast_field_names[field_id.field_id() as usize] = Some(field_entry.name().to_string());

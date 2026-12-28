@@ -185,21 +185,56 @@ impl Type {
     }
 }
 
+/// Bit width of a generated [`FieldType::SequentialId`] field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SequentialIdSize {
+    /// 32-bit signed sequential ID exposed as an `i64` fast field (legacy tie-breaker).
+    Bits32,
+    /// 128-bit unsigned sequential ID exposed as a `u128` fast field.
+    Bits128,
+}
+
+/// Options for a generated [`FieldType::SequentialId`] field.
+///
+/// Sequential ID fields are always `fast = true`, `indexed = false`, `stored = false`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequentialIdOptions {
+    /// Bit width of the generated sequential ID.
+    pub size: SequentialIdSize,
+}
+
+impl SequentialIdOptions {
+    /// 32-bit sequential ID (equivalent to legacy `tie_breaker`).
+    pub const fn bits32() -> Self {
+        Self {
+            size: SequentialIdSize::Bits32,
+        }
+    }
+
+    /// 128-bit sequential ID.
+    pub const fn bits128() -> Self {
+        Self {
+            size: SequentialIdSize::Bits128,
+        }
+    }
+}
+
 /// A `FieldType` describes the type (text, u64) of a field as well as
 /// how it should be handled by tantivy.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "options")]
-#[serde(rename_all = "snake_case")]
+#[serde(into = "FieldTypeSerde", from = "FieldTypeSerde")]
 pub enum FieldType {
     /// String field type configuration
-    #[serde(rename = "text")]
     Str(TextOptions),
     /// Unsigned 64-bits integers field type configuration
     U64(NumericOptions),
-    /// Generated tie-breaker field, exposed as an `i64` fast field.
+    /// Generated sequential ID fast field (`fast = true`, `indexed = false`, `stored = false`).
     ///
-    /// Values are almost always distinct, but not guaranteed to be unique across segments.
-    TieBreaker,
+    /// `Bits32` serializes as `"type": "tie_breaker"` for rolling-upgrade compatibility with
+    /// existing readers, and deserializes from both `"type": "tie_breaker"` and
+    /// `"type": "sequential_id"`.
+    SequentialId(SequentialIdOptions),
     /// Signed 64-bits integers 64 field type configuration
     I64(NumericOptions),
     /// 64-bits float 64 field type configuration
@@ -222,13 +257,78 @@ pub enum FieldType {
     Custom(CustomOptions),
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", content = "options")]
+#[serde(rename_all = "snake_case")]
+enum FieldTypeSerde {
+    #[serde(rename = "text")]
+    Str(TextOptions),
+    U64(NumericOptions),
+    TieBreaker,
+    SequentialId(SequentialIdOptions),
+    I64(NumericOptions),
+    F64(NumericOptions),
+    Bool(NumericOptions),
+    Date(DateOptions),
+    Facet(FacetOptions),
+    Bytes(BytesOptions),
+    JsonObject(JsonObjectOptions),
+    IpAddr(IpAddrOptions),
+    Custom(CustomOptions),
+}
+
+impl From<FieldTypeSerde> for FieldType {
+    fn from(de: FieldTypeSerde) -> Self {
+        match de {
+            FieldTypeSerde::Str(o) => FieldType::Str(o),
+            FieldTypeSerde::U64(o) => FieldType::U64(o),
+            FieldTypeSerde::TieBreaker => FieldType::SequentialId(SequentialIdOptions::bits32()),
+            FieldTypeSerde::SequentialId(o) => FieldType::SequentialId(o),
+            FieldTypeSerde::I64(o) => FieldType::I64(o),
+            FieldTypeSerde::F64(o) => FieldType::F64(o),
+            FieldTypeSerde::Bool(o) => FieldType::Bool(o),
+            FieldTypeSerde::Date(o) => FieldType::Date(o),
+            FieldTypeSerde::Facet(o) => FieldType::Facet(o),
+            FieldTypeSerde::Bytes(o) => FieldType::Bytes(o),
+            FieldTypeSerde::JsonObject(o) => FieldType::JsonObject(o),
+            FieldTypeSerde::IpAddr(o) => FieldType::IpAddr(o),
+            FieldTypeSerde::Custom(o) => FieldType::Custom(o),
+        }
+    }
+}
+
+impl From<FieldType> for FieldTypeSerde {
+    fn from(ft: FieldType) -> Self {
+        match ft {
+            FieldType::Str(o) => FieldTypeSerde::Str(o),
+            FieldType::U64(o) => FieldTypeSerde::U64(o),
+            FieldType::SequentialId(SequentialIdOptions {
+                size: SequentialIdSize::Bits32,
+            }) => FieldTypeSerde::TieBreaker,
+            FieldType::SequentialId(o) => FieldTypeSerde::SequentialId(o),
+            FieldType::I64(o) => FieldTypeSerde::I64(o),
+            FieldType::F64(o) => FieldTypeSerde::F64(o),
+            FieldType::Bool(o) => FieldTypeSerde::Bool(o),
+            FieldType::Date(o) => FieldTypeSerde::Date(o),
+            FieldType::Facet(o) => FieldTypeSerde::Facet(o),
+            FieldType::Bytes(o) => FieldTypeSerde::Bytes(o),
+            FieldType::JsonObject(o) => FieldTypeSerde::JsonObject(o),
+            FieldType::IpAddr(o) => FieldTypeSerde::IpAddr(o),
+            FieldType::Custom(o) => FieldTypeSerde::Custom(o),
+        }
+    }
+}
+
 impl FieldType {
     /// Returns the value type associated for this field.
     pub fn value_type(&self) -> Type {
         match *self {
             FieldType::Str(_) => Type::Str,
             FieldType::U64(_) => Type::U64,
-            FieldType::I64(_) | FieldType::TieBreaker => Type::I64,
+            FieldType::I64(_)
+            | FieldType::SequentialId(SequentialIdOptions {
+                size: SequentialIdSize::Bits32,
+            }) => Type::I64,
             FieldType::F64(_) => Type::F64,
             FieldType::Bool(_) => Type::Bool,
             FieldType::Date(_) => Type::Date,
@@ -236,6 +336,9 @@ impl FieldType {
             FieldType::Bytes(_) => Type::Bytes,
             FieldType::JsonObject(_) => Type::Json,
             FieldType::IpAddr(_) => Type::IpAddr,
+            FieldType::SequentialId(SequentialIdOptions {
+                size: SequentialIdSize::Bits128,
+            }) => Type::U128,
             FieldType::Custom(_) => Type::Custom,
         }
     }
@@ -283,7 +386,7 @@ impl FieldType {
             FieldType::Bytes(ref bytes_options) => bytes_options.is_indexed(),
             FieldType::JsonObject(ref json_object_options) => json_object_options.is_indexed(),
             FieldType::IpAddr(ref ip_addr_options) => ip_addr_options.is_indexed(),
-            FieldType::TieBreaker | FieldType::Custom(_) => false,
+            FieldType::SequentialId(_) | FieldType::Custom(_) => false,
         }
     }
 
@@ -325,7 +428,7 @@ impl FieldType {
             | FieldType::Facet(_)
             | FieldType::IpAddr(_)
             | FieldType::JsonObject(_)
-            | FieldType::TieBreaker
+            | FieldType::SequentialId(_)
             | FieldType::Custom(_) => None,
         }
     }
@@ -343,7 +446,7 @@ impl FieldType {
             FieldType::IpAddr(ref ip_addr_options) => ip_addr_options.is_fast(),
             FieldType::Facet(_) => true,
             FieldType::JsonObject(ref json_object_options) => json_object_options.is_fast(),
-            FieldType::TieBreaker => true,
+            FieldType::SequentialId(_) => true,
             FieldType::Custom(_) => false,
         }
     }
@@ -364,7 +467,7 @@ impl FieldType {
             FieldType::Bytes(ref bytes_options) => bytes_options.fieldnorms(),
             FieldType::JsonObject(ref _json_object_options) => false,
             FieldType::IpAddr(ref ip_addr_options) => ip_addr_options.fieldnorms(),
-            FieldType::TieBreaker | FieldType::Custom(_) => false,
+            FieldType::SequentialId(_) | FieldType::Custom(_) => false,
         }
     }
 
@@ -416,7 +519,7 @@ impl FieldType {
                     None
                 }
             }
-            FieldType::TieBreaker | FieldType::Custom(_) => None,
+            FieldType::SequentialId(_) | FieldType::Custom(_) => None,
         }
     }
 
@@ -525,8 +628,8 @@ impl FieldType {
 
                     Ok(OwnedValue::IpAddr(ip_addr.into_ipv6_addr()))
                 }
-                FieldType::TieBreaker => Err(ValueParsingError::TypeError {
-                    expected: "a generated tie-breaker field",
+                FieldType::SequentialId(_) => Err(ValueParsingError::TypeError {
+                    expected: "a generated sequential ID field",
                     json: JsonValue::String(field_text),
                 }),
                 FieldType::Custom(_) => Err(custom_not_json_error(JsonValue::String(field_text))),
@@ -588,8 +691,8 @@ impl FieldType {
                     expected: "a string with an ip addr",
                     json: JsonValue::Number(field_val_num),
                 }),
-                FieldType::TieBreaker => Err(ValueParsingError::TypeError {
-                    expected: "a generated tie-breaker field",
+                FieldType::SequentialId(_) => Err(ValueParsingError::TypeError {
+                    expected: "a generated sequential ID field",
                     json: JsonValue::Number(field_val_num),
                 }),
                 FieldType::Custom(_) => {

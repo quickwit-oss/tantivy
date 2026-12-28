@@ -57,13 +57,30 @@ impl SchemaBuilder {
         self.add_field(field_entry)
     }
 
-    /// Adds a generated tie-breaker fast field.
+    /// Adds a generated sequential ID fast field (`fast = true`, `indexed = false`, `stored =
+    /// false`).
     ///
-    /// The field is exposed as an `i64` fast field with values in the `i32` range. Values are
-    /// consecutive within a segment, starting at a random offset. Ranges of different segments
-    /// may overlap, so values are almost always distinct but not guaranteed to be unique.
+    /// Values are consecutive within each initial segment, starting at a random offset, and are
+    /// preserved across segment merges. `Bits32` is exposed as an `i64` fast field (values in the
+    /// `i32` range); `Bits128` is exposed as a `u128` fast field.
     ///
     /// Values supplied by documents for this field are ignored.
+    ///
+    /// # Panics
+    ///
+    /// Panics when field already exists.
+    pub fn add_sequential_id_field(
+        &mut self,
+        field_name_str: &str,
+        options: crate::schema::SequentialIdOptions,
+    ) -> Field {
+        self.add_field(FieldEntry::new_sequential_id(
+            field_name_str.to_string(),
+            options,
+        ))
+    }
+
+    /// Adds a generated tie-breaker fast field (alias for 32-bit [`FieldType::SequentialId`]).
     ///
     /// # Panics
     ///

@@ -26,7 +26,7 @@ pub fn serialize_column_mappable_to_u128<T: MonotonicallyMappableToU128>(
     Ok(())
 }
 
-pub(crate) fn serialize_generated_tie_breaker_column(
+pub(crate) fn serialize_generated_i32_sequential_id_column(
     num_docs: u32,
     output: &mut impl Write,
 ) -> io::Result<()> {
@@ -47,6 +47,16 @@ pub(crate) fn serialize_generated_tie_breaker_column(
     )?;
     output.write_all(&column_index_num_bytes.to_le_bytes())?;
     Ok(())
+}
+
+pub(crate) fn serialize_generated_u128_sequential_id_column(
+    num_docs: u32,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let max_start = u128::MAX - num_docs as u128;
+    let start: u128 = rand::rng().random_range(0u128..=max_start);
+    let values = start..start + num_docs as u128;
+    serialize_column_mappable_to_u128(SerializableColumnIndex::Full, &values, output)
 }
 
 pub fn serialize_column_mappable_to_u64<T: MonotonicallyMappableToU64>(

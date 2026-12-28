@@ -227,7 +227,7 @@ impl CompactDoc {
             if let Ok(field) = schema.get_field(&field_name) {
                 let field_entry = schema.get_field_entry(field);
                 let field_type = field_entry.field_type();
-                if matches!(field_type, FieldType::TieBreaker) {
+                if matches!(field_type, FieldType::SequentialId(_)) {
                     continue;
                 }
                 match json_value {

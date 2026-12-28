@@ -80,7 +80,7 @@ fn test_group_columns_with_required_column() {
 fn test_merge_generated_tie_breaker_columns_stays_small() {
     fn make_tie_breaker_columnar(num_docs: u32) -> ColumnarReader {
         let mut writer = ColumnarWriter::default();
-        writer.record_tie_breaker_column("tie");
+        writer.record_i32_sequential_id_column("tie");
         let mut buffer = Vec::new();
         writer.serialize(num_docs, None, &mut buffer).unwrap();
         assert!(

@@ -152,20 +152,31 @@ mod tests {
 
     #[test]
     fn test_generated_tie_breaker_fast_field() {
+        use crate::schema::{SequentialIdOptions, SequentialIdSize};
+
         let mut schema_builder = Schema::builder();
         let tie = schema_builder.add_tie_breaker_field("tie");
         let schema = schema_builder.build();
         let entry = schema.get_field_entry(tie);
-        assert!(matches!(entry.field_type(), FieldType::TieBreaker));
+        assert!(matches!(
+            entry.field_type(),
+            FieldType::SequentialId(SequentialIdOptions {
+                size: SequentialIdSize::Bits32
+            })
+        ));
         assert!(entry.is_fast());
         assert!(!entry.is_indexed());
         assert!(!entry.is_stored());
+        // Bits32 preserves `"type":"tie_breaker"` serialization for rolling-upgrade safety,
+        // and accepts both `"tie_breaker"` and `"sequential_id"` (`bits32`) on deserialization.
         let schema_json = serde_json::to_string(&schema).unwrap();
         assert!(schema_json.contains(r#""type":"tie_breaker""#));
         assert_eq!(
             serde_json::from_str::<Schema>(&schema_json).unwrap(),
             schema
         );
+        let seq_json = r#"[{"name":"tie","type":"sequential_id","options":{"size":"bits32"}}]"#;
+        assert_eq!(serde_json::from_str::<Schema>(seq_json).unwrap(), schema);
 
         let mut writer = FastFieldsWriter::from_schema(&schema).unwrap();
         for _ in 0..1_025 {
@@ -179,6 +190,181 @@ mod tests {
         for doc in 1..1_025 {
             assert_eq!(values.get_val(doc), values.get_val(doc - 1) + 1);
         }
+    }
+
+    #[test]
+    fn test_generated_sequential_id_128_u128_column_merge_query_and_aggs() {
+        use crate::aggregation::agg_req::Aggregations;
+        use crate::aggregation::AggregationCollector;
+        use crate::collector::DocSetCollector;
+        use crate::query::RangeQuery;
+        use crate::schema::{SequentialIdOptions, Type};
+        use crate::Term;
+
+        let mut schema_builder = Schema::builder();
+        let id_field =
+            schema_builder.add_sequential_id_field("event_id", SequentialIdOptions::bits128());
+        let body_field = schema_builder.add_u64_field("seq", FAST);
+        let schema = schema_builder.build();
+
+        let entry = schema.get_field_entry(id_field);
+        assert!(entry.is_fast());
+        assert!(!entry.is_indexed());
+        assert!(!entry.is_stored());
+        assert_eq!(entry.field_type().value_type(), Type::U128);
+        assert!(!entry.field_type().is_ip_addr());
+        let schema_json = serde_json::to_string(&schema).unwrap();
+        assert!(schema_json.contains(r#""type":"sequential_id""#));
+        assert_eq!(
+            serde_json::from_str::<Schema>(&schema_json).unwrap(),
+            schema
+        );
+
+        let index = Index::create_in_ram(schema);
+        let mut writer: IndexWriter = index.writer_for_tests().unwrap();
+        for seg in 0..3u64 {
+            for k in 0..100u64 {
+                writer
+                    .add_document(doc!(body_field => seg * 100 + k))
+                    .unwrap();
+            }
+            writer.commit().unwrap();
+        }
+
+        // Capture each doc's generated u128 ID before merging.
+        let searcher_before = index.reader().unwrap().searcher();
+        assert_eq!(searcher_before.segment_readers().len(), 3);
+        let mut id_by_seq = std::collections::HashMap::new();
+        for seg in searcher_before.segment_readers() {
+            let ids = seg.fast_fields().u128("event_id").unwrap();
+            // Must NOT open as IpAddr!
+            assert!(seg.fast_fields().ip_addr("event_id").is_err());
+            let seqs = seg.fast_fields().u64("seq").unwrap();
+            for doc_id in 0..seg.num_docs() {
+                let id = ids.first(doc_id).unwrap();
+                let seq = seqs.first(doc_id).unwrap();
+                if doc_id > 0 {
+                    let prev = ids.first(doc_id - 1).unwrap();
+                    assert_eq!(id, prev + 1);
+                }
+                id_by_seq.insert(seq, id);
+            }
+        }
+        assert_eq!(id_by_seq.len(), 300);
+
+        // Merge all 3 segments and verify every doc preserves its exact gen-0 u128 ID.
+        let seg_ids = index.searchable_segment_ids().unwrap();
+        writer.merge(&seg_ids).wait().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        let seg = searcher.segment_reader(0);
+
+        // Segment metadata reports Type::U128 (never Type::IpAddr).
+        let meta = seg
+            .fields_metadata()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.field_name == "event_id")
+            .unwrap();
+        assert_eq!(meta.typ, Type::U128);
+
+        let ids = seg.fast_fields().u128("event_id").unwrap();
+        let seqs = seg.fast_fields().u64("seq").unwrap();
+        for doc_id in 0..seg.num_docs() {
+            let seq = seqs.first(doc_id).unwrap();
+            assert_eq!(ids.first(doc_id).unwrap(), id_by_seq[&seq]);
+        }
+
+        // FastFieldRangeQuery works via Term::from_field_u128.
+        let target = id_by_seq[&142];
+        let term = Term::from_field_u128(id_field, target);
+        let q = RangeQuery::new(
+            std::ops::Bound::Included(term.clone()),
+            std::ops::Bound::Included(term),
+        );
+        let hits = searcher.search(&q, &DocSetCollector).unwrap();
+        assert_eq!(hits.len(), 1);
+        let hit_doc = hits.into_iter().next().unwrap().doc_id;
+        assert_eq!(seqs.first(hit_doc).unwrap(), 142);
+
+        // Aggregations emit decimal u128 strings (never IPv6!).
+        let agg_req: Aggregations = serde_json::from_value(json!({
+            "card": { "cardinality": { "field": "event_id" } },
+            "top_ids": { "terms": { "field": "event_id", "size": 5 } },
+            "comp": {
+                "composite": {
+                    "size": 5,
+                    "sources": [
+                        { "id": { "terms": { "field": "event_id" } } }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let agg_res = searcher
+            .search(
+                &crate::query::AllQuery,
+                &AggregationCollector::from_aggs(agg_req, Default::default()),
+            )
+            .unwrap();
+        let res_json = serde_json::to_value(&agg_res).unwrap();
+        let card_val = res_json["card"]["value"].as_f64().unwrap();
+        assert!((card_val - 300.0).abs() < 15.0);
+        for bucket in res_json["top_ids"]["buckets"].as_array().unwrap() {
+            let key_str = bucket["key"].as_str().unwrap();
+            assert!(
+                key_str.parse::<u128>().is_ok(),
+                "expected decimal u128 key, got {key_str:?}"
+            );
+        }
+        let mut comp_keys: Vec<u128> = Vec::new();
+        for bucket in res_json["comp"]["buckets"].as_array().unwrap() {
+            let key_str = bucket["key"]["id"].as_str().unwrap();
+            let parsed = key_str
+                .parse::<u128>()
+                .unwrap_or_else(|_| panic!("expected decimal u128 composite key, got {key_str:?}"));
+            comp_keys.push(parsed);
+        }
+        // Composite keys must be strictly ascending (verifying CIKey::U128 ordering).
+        assert!(comp_keys.windows(2).all(|w| w[0] < w[1]));
+
+        // QueryParser parses decimal u128 ranges on SequentialId(Bits128).
+        let qp = crate::query::QueryParser::for_index(&index, vec![]);
+        let parsed_q = qp
+            .parse_query(&format!("event_id:[{target} TO {target}]"))
+            .unwrap();
+        let qp_hits = searcher.search(&parsed_q, &DocSetCollector).unwrap();
+        assert_eq!(qp_hits.len(), 1);
+        assert_eq!(
+            seqs.first(qp_hits.into_iter().next().unwrap().doc_id)
+                .unwrap(),
+            142
+        );
+
+        // parse_json ignores user-supplied values for SequentialId(Bits128).
+        let parsed_doc =
+            TantivyDocument::parse_json(&index.schema(), r#"{"event_id":"123","seq":999}"#)
+                .unwrap();
+        assert_eq!(parsed_doc.get_all(id_field).count(), 0);
+
+        // Empty (num_docs == 0) segment serializes cleanly.
+        let mut empty_writer = FastFieldsWriter::from_schema(&index.schema()).unwrap();
+        let mut empty_bytes = Vec::new();
+        empty_writer.serialize(&mut empty_bytes, None).unwrap();
+        let empty_readers = FastFieldReaders::open(empty_bytes.into(), index.schema()).unwrap();
+        assert_eq!(empty_readers.u128("event_id").unwrap().num_docs(), 0);
+
+        // IndexBuilder rejects sort_by_field on SequentialId(Bits128).
+        let mut bad_settings = crate::IndexSettings::default();
+        bad_settings.sort_by_field = Some(crate::IndexSortByField {
+            field: "event_id".to_string(),
+            order: crate::Order::Asc,
+        });
+        assert!(Index::builder()
+            .schema(index.schema())
+            .settings(bad_settings)
+            .create_in_ram()
+            .is_err());
     }
 
     #[test]

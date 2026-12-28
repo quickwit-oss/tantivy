@@ -61,7 +61,8 @@ pub struct ColumnarWriter {
     u128_field_hash_map: Option<ArenaHashMap>,
     bytes_field_hash_map: ArenaHashMap,
     str_field_hash_map: ArenaHashMap,
-    generated_tie_breaker_columns: HashSet<Vec<u8>>,
+    generated_i32_sequential_id_columns: HashSet<Vec<u8>>,
+    generated_u128_sequential_id_columns: HashSet<Vec<u8>>,
     arena: MemoryArena,
     // Dictionaries used to store dictionary-encoded values.
     dictionaries: Vec<DictionaryBuilder>,
@@ -343,10 +344,24 @@ impl ColumnarWriter {
         );
     }
 
-    /// Registers a full `i64` column whose values are generated when this writer is serialized.
-    pub fn record_tie_breaker_column(&mut self, column_name: &str) {
+    /// Registers a full `i64` column whose sequential IDs (in the `i32` range) are generated
+    /// when this writer is serialized.
+    pub fn record_i32_sequential_id_column(&mut self, column_name: &str) {
         self.record_column_type(column_name, ColumnType::I64, false);
-        self.generated_tie_breaker_columns
+        self.generated_i32_sequential_id_columns
+            .insert(column_name.as_bytes().to_vec());
+    }
+
+    /// Deprecated alias for [`Self::record_i32_sequential_id_column`].
+    #[deprecated(note = "Renamed to `record_i32_sequential_id_column`")]
+    pub fn record_tie_breaker_column(&mut self, column_name: &str) {
+        self.record_i32_sequential_id_column(column_name);
+    }
+
+    /// Registers a full `u128` column whose sequential IDs are generated when this writer is
+    /// serialized.
+    pub fn record_u128_sequential_id_column(&mut self, column_name: &str) {
+        self.generated_u128_sequential_id_columns
             .insert(column_name.as_bytes().to_vec());
     }
 
@@ -510,9 +525,21 @@ impl ColumnarWriter {
             columns.extend(
                 u128_hash_map
                     .iter()
+                    .filter(|(name, _)| !self.generated_u128_sequential_id_columns.contains(*name))
                     .map(|(column_name, addr)| (column_name, ColumnTypeAndCodec::U128, addr)),
             );
         }
+        columns.extend(
+            self.generated_u128_sequential_id_columns
+                .iter()
+                .map(|column_name| {
+                    (
+                        column_name.as_slice(),
+                        ColumnTypeAndCodec::U128,
+                        Addr::null_pointer(),
+                    )
+                }),
+        );
         // The serializer requires the columns in the order of their keys. The key code of
         // plain columns does not follow the order of the column types.
         columns.sort_unstable_by_key(|(column_name, column_type_and_codec, _)| {
@@ -566,25 +593,35 @@ impl ColumnarWriter {
                     column_serializer.finalize()?;
                 }
                 ColumnType::U128 => {
-                    let column_writer: ColumnWriter = self
-                        .u128_field_hash_map
-                        .as_ref()
-                        .expect("u128 column present without u128_field_hash_map")
-                        .read(addr);
-                    let cardinality = column_writer.get_cardinality(num_docs);
                     let mut column_serializer =
                         serializer.start_serialize_column(column_name, column_type_and_codec);
-                    serialize_u128_column(
-                        cardinality,
-                        num_docs,
-                        column_writer.operation_iterator(
-                            arena,
-                            old_to_new_row_ids,
-                            &mut symbol_byte_buffer,
-                        ),
-                        buffers,
-                        &mut column_serializer,
-                    )?;
+                    if self
+                        .generated_u128_sequential_id_columns
+                        .contains(column_name)
+                    {
+                        crate::column::serialize_generated_u128_sequential_id_column(
+                            num_docs,
+                            &mut column_serializer,
+                        )?;
+                    } else {
+                        let column_writer: ColumnWriter = self
+                            .u128_field_hash_map
+                            .as_ref()
+                            .expect("u128 column present without u128_field_hash_map")
+                            .read(addr);
+                        let cardinality = column_writer.get_cardinality(num_docs);
+                        serialize_u128_column(
+                            cardinality,
+                            num_docs,
+                            column_writer.operation_iterator(
+                                arena,
+                                old_to_new_row_ids,
+                                &mut symbol_byte_buffer,
+                            ),
+                            buffers,
+                            &mut column_serializer,
+                        )?;
+                    }
                     column_serializer.finalize()?;
                 }
                 ColumnType::Bytes | ColumnType::Str => {
@@ -651,8 +688,11 @@ impl ColumnarWriter {
                 ColumnType::F64 | ColumnType::I64 | ColumnType::U64 => {
                     let mut column_serializer =
                         serializer.start_serialize_column(column_name, column_type_and_codec);
-                    if self.generated_tie_breaker_columns.contains(column_name) {
-                        crate::column::serialize_generated_tie_breaker_column(
+                    if self
+                        .generated_i32_sequential_id_columns
+                        .contains(column_name)
+                    {
+                        crate::column::serialize_generated_i32_sequential_id_column(
                             num_docs,
                             &mut column_serializer,
                         )?;

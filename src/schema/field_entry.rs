@@ -5,7 +5,7 @@ use crate::schema::bytes_options::BytesOptions;
 use crate::schema::custom_options::CustomOptions;
 use crate::schema::{
     is_valid_field_name, DateOptions, FacetOptions, FieldType, JsonObjectOptions, NumericOptions,
-    TextOptions,
+    SequentialIdOptions, TextOptions,
 };
 
 /// A `FieldEntry` represents a field and its configuration.
@@ -41,9 +41,14 @@ impl FieldEntry {
         Self::new(field_name, FieldType::U64(int_options))
     }
 
-    /// Creates a generated tie-breaker field entry.
+    /// Creates a generated sequential ID field entry.
+    pub fn new_sequential_id(field_name: String, options: SequentialIdOptions) -> FieldEntry {
+        Self::new(field_name, FieldType::SequentialId(options))
+    }
+
+    /// Creates a generated tie-breaker field entry (alias for 32-bit [`FieldType::SequentialId`]).
     pub fn new_tie_breaker(field_name: String) -> FieldEntry {
-        Self::new(field_name, FieldType::TieBreaker)
+        Self::new_sequential_id(field_name, SequentialIdOptions::bits32())
     }
 
     /// Creates a new i64 field entry.
@@ -140,7 +145,7 @@ impl FieldEntry {
             FieldType::Bytes(ref options) => options.is_stored(),
             FieldType::JsonObject(ref options) => options.is_stored(),
             FieldType::IpAddr(ref options) => options.is_stored(),
-            FieldType::TieBreaker | FieldType::Custom(_) => false,
+            FieldType::SequentialId(_) | FieldType::Custom(_) => false,
         }
     }
 }
