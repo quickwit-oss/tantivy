@@ -32,6 +32,8 @@ pub use u64_based::{
 };
 #[allow(deprecated)]
 pub use u128_based::CompactSpaceU64Accessor;
+#[doc(hidden)]
+pub use u128_based::serialize_column_values_u128_compact_space;
 pub use u128_based::{
     CompactHit, CompactU64Accessor, open_u128_as_compact_u64, open_u128_mapped,
     serialize_column_values_u128,
