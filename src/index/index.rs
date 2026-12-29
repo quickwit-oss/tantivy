@@ -157,6 +157,32 @@ fn save_new_metas(
 /// let settings = IndexSettings{
 ///     docstore_blocksize: 100_000,
 ///     ..Default::default()
+/// Provides the starting [`UniqueId`](crate::UniqueId) for each gen-0 segment written by an
+/// [`Index`].
+///
+/// Called once during segment finalization (never on merges — merged segments preserve the
+/// `UniqueId`s of their input segments).
+pub trait UniqueIdSeedProvider: Send + Sync + 'static {
+    /// Returns the starting [`UniqueId`](crate::UniqueId) for `0..num_docs` in `segment_id`.
+    ///
+    /// Tantivy validates that `start + num_docs` does not overflow `u128::MAX`.
+    fn next_start_id(&self, segment_id: SegmentId, num_docs: u32) -> crate::UniqueId;
+}
+
+/// Default [`UniqueIdSeedProvider`] deriving the high 96 bits from `segment_id`'s UUID bytes
+/// and leaving the low 32 bits as `0`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultUniqueIdSeedProvider;
+
+impl UniqueIdSeedProvider for DefaultUniqueIdSeedProvider {
+    fn next_start_id(&self, segment_id: SegmentId, _num_docs: u32) -> crate::UniqueId {
+        let uuid_bytes = segment_id.as_bytes();
+        let mut seed = [0u8; 12];
+        seed.copy_from_slice(&uuid_bytes[..12]);
+        crate::UniqueId::from_seed_and_doc_id(seed, 0)
+    }
+}
+
 /// };
 /// let index = Index::builder().schema(schema).settings(settings).create_in_ram();
 /// ```
@@ -166,6 +192,7 @@ pub struct IndexBuilder {
     tokenizer_manager: TokenizerManager,
     fast_field_tokenizer_manager: TokenizerManager,
     custom_plugins: Vec<Arc<dyn SegmentPlugin>>,
+    unique_id_seed_provider: Arc<dyn UniqueIdSeedProvider>,
 }
 impl Default for IndexBuilder {
     fn default() -> Self {
@@ -181,7 +208,16 @@ impl IndexBuilder {
             tokenizer_manager: TokenizerManager::default(),
             fast_field_tokenizer_manager: TokenizerManager::default(),
             custom_plugins: Vec::new(),
+            unique_id_seed_provider: Arc::new(DefaultUniqueIdSeedProvider),
         }
+    }
+
+    /// Sets a custom [`UniqueIdSeedProvider`] used to mint starting [`UniqueId`](crate::UniqueId)s
+    /// for gen-0 segments.
+    #[must_use]
+    pub fn unique_id_seed_provider(mut self, provider: Arc<dyn UniqueIdSeedProvider>) -> Self {
+        self.unique_id_seed_provider = provider;
+        self
     }
 
     /// Set the settings
@@ -294,6 +330,7 @@ impl IndexBuilder {
         index.set_tokenizers(self.tokenizer_manager.clone());
         if index.schema() == self.get_expect_schema()? {
             index.custom_plugins.extend(self.custom_plugins);
+            index.unique_id_seed_provider = self.unique_id_seed_provider;
             Ok(index)
         } else {
             Err(TantivyError::SchemaError(
@@ -320,9 +357,12 @@ impl IndexBuilder {
                     ))
                 })?;
                 let entry = schema.get_field_entry(schema_field);
-                if matches!(entry.field_type(), FieldType::TieBreaker) {
+                if matches!(
+                    entry.field_type(),
+                    FieldType::TieBreaker | FieldType::UniqueId
+                ) {
                     return Err(TantivyError::InvalidArgument(format!(
-                        "Field {} is a tie-breaker field and cannot be used to sort an index",
+                        "Field {} is a generated field and cannot be used to sort an index",
                         sort_by_field.field
                     )));
                 }
@@ -376,6 +416,7 @@ impl IndexBuilder {
         index.set_tokenizers(self.tokenizer_manager);
         index.set_fast_field_tokenizers(self.fast_field_tokenizer_manager);
         index.custom_plugins.extend(self.custom_plugins);
+        index.unique_id_seed_provider = self.unique_id_seed_provider;
         Ok(index)
     }
 }
@@ -391,6 +432,7 @@ pub struct Index {
     fast_field_tokenizers: TokenizerManager,
     inventory: SegmentMetaInventory,
     custom_plugins: Vec<Arc<dyn SegmentPlugin>>,
+    unique_id_seed_provider: Arc<dyn UniqueIdSeedProvider>,
     #[cfg(feature = "jitexpr")]
     expr_compilation_cache: ExprCompilationCache,
 }
@@ -513,6 +555,7 @@ impl Index {
             executor: Executor::single_thread(),
             inventory,
             custom_plugins: Vec::new(),
+            unique_id_seed_provider: Arc::new(DefaultUniqueIdSeedProvider),
             // We default to a capacity of 64, but it only allocates if used.
             #[cfg(feature = "jitexpr")]
             expr_compilation_cache: ExprCompilationCache::with_capacity(64),
@@ -765,6 +808,11 @@ impl Index {
     /// The custom (non-built-in) plugins registered on this index.
     pub fn custom_plugins(&self) -> &[Arc<dyn SegmentPlugin>] {
         &self.custom_plugins
+    }
+
+    /// Returns the [`UniqueIdSeedProvider`] configured on this index.
+    pub fn unique_id_seed_provider(&self) -> &dyn UniqueIdSeedProvider {
+        self.unique_id_seed_provider.as_ref()
     }
 
     /// The sorted set of extensions claimed by the registered custom (non-built-in) plugins.

@@ -131,6 +131,18 @@ impl Query for TermQuery {
         // TODO: The range query would gain from having a single-value optimization
         let schema = enable_scoring.schema();
         let field_entry = schema.get_field_entry(self.term.field());
+        if matches!(field_entry.field_type(), crate::schema::FieldType::UniqueId) {
+            let target = self.term.value().as_unique_id().ok_or_else(|| {
+                crate::TantivyError::SchemaError(format!(
+                    "Expected UniqueId term for field {:?}",
+                    field_entry.name()
+                ))
+            })?;
+            return Ok(Box::new(crate::query::UniqueIdTermWeight::new(
+                field_entry.name().to_string(),
+                target,
+            )));
+        }
         if !field_entry.is_indexed()
             && field_entry.is_fast()
             && is_type_valid_for_fastfield_range_query(self.term.typ())

@@ -104,6 +104,9 @@ pub enum QueryParserError {
     /// The format for the ip field is invalid.
     #[error("The ip field is malformed: {0}")]
     IpFormatError(#[from] AddrParseError),
+    /// The format for the unique_id field is invalid.
+    #[error("The unique_id field is malformed: {0}")]
+    UniqueIdFormatError(#[from] common::ParseUniqueIdError),
 }
 
 /// Recursively remove empty clause from the AST
@@ -528,6 +531,10 @@ impl QueryParser {
                 let ip_v6 = IpAddr::from_str(phrase)?.into_ipv6_addr();
                 Ok(Term::from_field_ip_addr(field, ip_v6))
             }
+            FieldType::UniqueId => {
+                let id = crate::UniqueId::from_str(phrase)?;
+                Ok(Term::from_field_unique_id(field, id))
+            }
             // Custom fields are neither indexed nor fast, so the guard above returns
             // `FieldNotIndexed` before this match.
             FieldType::Custom(_) => {
@@ -547,7 +554,7 @@ impl QueryParser {
         let field_entry = self.schema.get_field_entry(field);
         let field_type = field_entry.field_type();
         let field_name = field_entry.name();
-        if !field_type.is_indexed() {
+        if !field_type.is_indexed() && !matches!(field_type, FieldType::UniqueId) {
             return Err(QueryParserError::FieldNotIndexed(field_name.to_string()));
         }
         if field_type.value_type() != Type::Json && !json_path.is_empty() {
@@ -633,6 +640,11 @@ impl QueryParser {
             FieldType::IpAddr(_) => {
                 let ip_v6 = IpAddr::from_str(phrase)?.into_ipv6_addr();
                 let term = Term::from_field_ip_addr(field, ip_v6);
+                Ok(vec![LogicalLiteral::Term(term)])
+            }
+            FieldType::UniqueId => {
+                let id = crate::UniqueId::from_str(phrase)?;
+                let term = Term::from_field_unique_id(field, id);
                 Ok(vec![LogicalLiteral::Term(term)])
             }
             // These fields are not indexed, so the `is_indexed()` guard above returns

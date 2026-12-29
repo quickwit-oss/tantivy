@@ -46,6 +46,11 @@ impl FieldEntry {
         Self::new(field_name, FieldType::TieBreaker)
     }
 
+    /// Creates a generated 128-bit unique ID field entry.
+    pub fn new_unique_id(field_name: String) -> FieldEntry {
+        Self::new(field_name, FieldType::UniqueId)
+    }
+
     /// Creates a new i64 field entry.
     pub fn new_i64(field_name: String, int_options: NumericOptions) -> FieldEntry {
         Self::new(field_name, FieldType::I64(int_options))
@@ -140,7 +145,7 @@ impl FieldEntry {
             FieldType::Bytes(ref options) => options.is_stored(),
             FieldType::JsonObject(ref options) => options.is_stored(),
             FieldType::IpAddr(ref options) => options.is_stored(),
-            FieldType::TieBreaker | FieldType::Custom(_) => false,
+            FieldType::TieBreaker | FieldType::UniqueId | FieldType::Custom(_) => false,
         }
     }
 }

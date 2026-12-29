@@ -126,11 +126,16 @@ impl FastFieldsPluginWriter {
 impl PluginWriter for FastFieldsPluginWriter {
     fn serialize(
         mut self: Box<Self>,
-        _segment: &Segment,
+        segment: &Segment,
         doc_id_map: Option<&DocIdMapping>,
     ) -> crate::Result<()> {
         self.writer
-            .serialize(&mut self.fast_field_write, doc_id_map)
+            .serialize_with_unique_id_provider(
+                segment.id(),
+                segment.index().unique_id_seed_provider(),
+                &mut self.fast_field_write,
+                doc_id_map,
+            )
             .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
         self.fast_field_write.terminate()?;
         Ok(())

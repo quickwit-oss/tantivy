@@ -1504,4 +1504,192 @@ mod tests {
             std::cmp::Ordering::Equal
         );
     }
+
+    #[test]
+    fn test_unique_id_field_e2e_provider_merge_term_set_query_and_aggs() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        use crate::collector::{Count, DocSetCollector, TopDocs};
+        use crate::query::{Query, QueryParser, RangeQuery, TermQuery, TermSetQuery};
+        use crate::schema::{IndexRecordOption, Schema};
+        use crate::{Index, SegmentId, TantivyDocument, Term, UniqueId, UniqueIdSeedProvider};
+
+        // Custom seed provider embedding a monotonic segment prefix (like a timestamp + seq).
+        struct PrefixSeedProvider(AtomicU64);
+        impl UniqueIdSeedProvider for PrefixSeedProvider {
+            fn next_start_id(&self, _segment_id: SegmentId, _num_docs: u32) -> UniqueId {
+                let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                let mut seed = [0u8; 12];
+                seed[0..8].copy_from_slice(&n.to_be_bytes());
+                UniqueId::from_seed_and_doc_id(seed, 0)
+            }
+        }
+
+        let mut schema_builder = Schema::builder();
+        let uid_field = schema_builder.add_unique_id_field("uid");
+        let seq_field = schema_builder.add_u64_field("seq", FAST | STORED);
+        let schema = schema_builder.build();
+
+        // Schema JSON serializes cleanly as zero-option `"type":"unique_id"` and roundtrips.
+        let schema_json = serde_json::to_string(&schema).unwrap();
+        assert!(schema_json.contains(r#""type":"unique_id""#));
+        let roundtripped_schema: Schema = serde_json::from_str(&schema_json).unwrap();
+        assert_eq!(roundtripped_schema, schema);
+
+        let provider = Arc::new(PrefixSeedProvider(AtomicU64::new(0)));
+        let index = Index::builder()
+            .schema(schema.clone())
+            .unique_id_seed_provider(provider)
+            .create_in_ram()
+            .unwrap();
+
+        let mut writer: crate::IndexWriter = index.writer_for_tests().unwrap();
+        writer.set_merge_policy(Box::new(crate::merge_policy::NoMergePolicy));
+
+        // Write 3 separate gen-0 segments (200 docs each = 600 docs).
+        for seg in 0..3u64 {
+            for i in 0..200u64 {
+                writer
+                    .add_document(doc!(seq_field => seg * 200 + i))
+                    .unwrap();
+            }
+            writer.commit().unwrap();
+        }
+
+        // Snapshot IDs before merge.
+        let reader = index.reader().unwrap();
+        let mut expected: Vec<(u64, UniqueId)> = Vec::new();
+        for seg_reader in reader.searcher().segment_readers() {
+            let uids = seg_reader.fast_fields().unique_id("uid").unwrap();
+            let seqs = seg_reader.fast_fields().u64("seq").unwrap();
+            for doc_id in 0..seg_reader.max_doc() {
+                expected.push((seqs.first(doc_id).unwrap(), uids.first(doc_id).unwrap()));
+            }
+        }
+        assert_eq!(expected.len(), 600);
+        expected.sort_by_key(|&(seq, _)| seq);
+
+        // Merge all 3 segments into 1 segment and verify IDs are preserved verbatim!
+        let seg_ids = index.searchable_segment_ids().unwrap();
+        assert_eq!(seg_ids.len(), 3);
+        writer.merge(&seg_ids).wait().unwrap();
+        reader.reload().unwrap();
+        let searcher = reader.searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+
+        let merged_seg = &searcher.segment_readers()[0];
+        let merged_uids = merged_seg.fast_fields().unique_id("uid").unwrap();
+        let merged_seqs = merged_seg.fast_fields().u64("seq").unwrap();
+        let mut actual: Vec<(u64, UniqueId)> = (0..merged_seg.max_doc())
+            .map(|d| (merged_seqs.first(d).unwrap(), merged_uids.first(d).unwrap()))
+            .collect();
+        actual.sort_by_key(|&(seq, _)| seq);
+        assert_eq!(actual, expected);
+
+        // 1. Specialized TermQuery (both scored TopDocs & unscored Count / DocSetCollector +
+        //    explain).
+        let target_uid = expected[342].1;
+        let term = Term::from_field_unique_id(uid_field, target_uid);
+        let term_q = TermQuery::new(term.clone(), IndexRecordOption::Basic);
+        assert_eq!(searcher.search(&term_q, &Count).unwrap(), 1);
+        let top = searcher
+            .search(&term_q, &TopDocs::with_limit(5).order_by_score())
+            .unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(merged_seqs.first(top[0].1.doc_id).unwrap(), 342);
+        let expl = term_q.explain(&searcher, top[0].1).unwrap();
+        assert!(expl.value() > 0.0);
+
+        // 2. Specialized TermSetQuery (batch lookup across all 3 merged runs!).
+        let batch_seqs = [5usize, 199, 200, 342, 401, 599];
+        let batch_terms: Vec<Term> = batch_seqs
+            .iter()
+            .map(|&s| Term::from_field_unique_id(uid_field, expected[s].1))
+            .collect();
+        let set_q = TermSetQuery::new(batch_terms);
+        assert_eq!(searcher.search(&set_q, &Count).unwrap(), batch_seqs.len());
+        let set_hits = searcher.search(&set_q, &DocSetCollector).unwrap();
+        let mut found_seqs: Vec<u64> = set_hits
+            .into_iter()
+            .map(|addr| merged_seqs.first(addr.doc_id).unwrap())
+            .collect();
+        found_seqs.sort_unstable();
+        assert_eq!(
+            found_seqs,
+            batch_seqs.iter().map(|&s| s as u64).collect::<Vec<_>>()
+        );
+
+        // 3. QueryParser term + range queries (32-char lowercase hex).
+        let qp = QueryParser::for_index(&index, vec![]);
+        let parsed_term = qp.parse_query(&format!("uid:{target_uid}")).unwrap();
+        assert_eq!(searcher.search(&parsed_term, &Count).unwrap(), 1);
+
+        let range_lo = expected[210].1;
+        let range_hi = expected[219].1;
+        let parsed_range = qp
+            .parse_query(&format!("uid:[{range_lo} TO {range_hi}]"))
+            .unwrap();
+        assert_eq!(searcher.search(&parsed_range, &Count).unwrap(), 10);
+
+        // 4. Direct FastFieldRangeQuery.
+        let ff_range = RangeQuery::new(
+            std::ops::Bound::Included(Term::from_field_unique_id(uid_field, range_lo)),
+            std::ops::Bound::Included(Term::from_field_unique_id(uid_field, range_hi)),
+        );
+        assert_eq!(searcher.search(&ff_range, &Count).unwrap(), 10);
+
+        // 5. TopHits aggregation returns UniqueId as a 32-char lowercase hex string.
+        let agg_req: crate::aggregation::agg_req::Aggregations =
+            serde_json::from_value(serde_json::json!({
+                "top": {
+                    "top_hits": {
+                        "size": 1,
+                        "sort": [{ "seq": "asc" }],
+                        "docvalue_fields": ["uid"]
+                    }
+                }
+            }))
+            .unwrap();
+        let agg_res = searcher
+            .search(
+                &crate::query::AllQuery,
+                &crate::aggregation::AggregationCollector::from_aggs(agg_req, Default::default()),
+            )
+            .unwrap();
+        let agg_json = serde_json::to_value(&agg_res).unwrap();
+        let top_uid = agg_json["top"]["hits"][0]["docvalue_fields"]["uid"][0]
+            .as_str()
+            .unwrap()
+            .parse::<UniqueId>()
+            .unwrap();
+        assert_eq!(top_uid, expected[0].1);
+
+        // 6. parse_json ignores user-supplied values for UniqueId.
+        let parsed_doc = TantivyDocument::parse_json(
+            &schema,
+            r#"{"uid":"00000000000000000000000000000001","seq":999}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed_doc.get_all(uid_field).count(), 0);
+
+        // 7. Empty (num_docs == 0) segment serializes cleanly.
+        let mut empty_writer = FastFieldsWriter::from_schema(&schema).unwrap();
+        let mut empty_bytes = Vec::new();
+        empty_writer.serialize(&mut empty_bytes, None).unwrap();
+        let empty_readers = FastFieldReaders::open(empty_bytes.into(), schema.clone()).unwrap();
+        assert_eq!(empty_readers.unique_id("uid").unwrap().num_docs(), 0);
+
+        // 8. IndexBuilder rejects sort_by_field on UniqueId.
+        let mut bad_settings = crate::IndexSettings::default();
+        bad_settings.sort_by_field = Some(crate::IndexSortByField {
+            field: "uid".to_string(),
+            order: crate::Order::Asc,
+        });
+        assert!(Index::builder()
+            .schema(schema)
+            .settings(bad_settings)
+            .create_in_ram()
+            .is_err());
+    }
 }

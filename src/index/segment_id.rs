@@ -68,6 +68,11 @@ impl SegmentId {
         self.0.as_simple().to_string()
     }
 
+    /// Returns the raw 16-byte UUID representation of this segment ID.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        self.0.as_bytes()
+    }
+
     /// Build a `SegmentId` string from the full uuid string.
     ///
     /// E.g. "a5c4dfcbdfe645089129e308e26d5523"

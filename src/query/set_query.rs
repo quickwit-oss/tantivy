@@ -39,6 +39,20 @@ impl TermSetQuery {
         for (&field, sorted_terms) in self.terms_map.iter() {
             let field_entry = schema.get_field_entry(field);
             let field_type = field_entry.field_type();
+            if matches!(field_type, crate::schema::FieldType::UniqueId) {
+                let ids: Vec<crate::UniqueId> = sorted_terms
+                    .iter()
+                    .filter_map(|t| t.value().as_unique_id())
+                    .collect();
+                sub_queries.push((
+                    Occur::Should,
+                    Box::new(crate::query::UniqueIdSetWeight::new(
+                        field_entry.name().to_string(),
+                        ids,
+                    )),
+                ));
+                continue;
+            }
             if !field_type.is_indexed() {
                 let error_msg = format!("Field {:?} is not indexed.", field_entry.name());
                 return Err(crate::TantivyError::SchemaError(error_msg));
