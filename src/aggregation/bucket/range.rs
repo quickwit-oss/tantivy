@@ -44,19 +44,14 @@ impl RangeAggReqData {
     }
 
     fn range_type(&self) -> ColumnType {
-        // If the path is absent everywhere, preserve bounds the empty U64
-        // placeholder cannot represent. A typed segment takes precedence at merge.
-        if self.is_missing()
-            && self
-                .req
-                .ranges
-                .iter()
-                .flat_map(|range| range.from.into_iter().chain(range.to))
-                .any(|bound| bound < 0.0 || bound.fract() != 0.0)
-        {
-            return ColumnType::F64;
+        // An absent path has no column type. Keep the request's f64 bounds
+        // until a typed segment supplies the buckets at merge time. Converting
+        // to the empty U64 placeholder can collapse distinct ranges.
+        if self.is_missing() {
+            ColumnType::F64
+        } else {
+            self.accessor.column_type()
         }
-        self.accessor.column_type()
     }
 
     /// Estimate the memory consumption of this struct in bytes.
@@ -782,6 +777,47 @@ mod tests {
         assert_eq!(buckets[2]["doc_count"], 1);
         assert_eq!(buckets[3]["key"], "0.1-0.2");
         assert_eq!(buckets[3]["doc_count"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_path_preserves_float_range_bounds() -> crate::Result<()> {
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        let mut schema = Schema::builder();
+        let data = schema.add_json_field("data", FAST);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+        writer.add_document(doc!(data => json!({"other": 1})))?;
+        writer.commit()?;
+
+        let large = json!([{"from": 1e20, "to": 2e20}, {"from": 2e20, "to": 3e20}]);
+        let boundary = json!([{"to": u64::MAX as f64}, {"from": u64::MAX as f64}]);
+        let zero = json!([{"to": 1.0}, {"from": 0.0, "to": 1.0}]);
+        let aggregate = |ranges: &Value| -> crate::Result<_> {
+            let request = json!({"values": {"range": {"field": "data.value", "ranges": ranges}}});
+            let result = exec_request(serde_json::from_value(request)?, &index)?;
+            Ok(result["values"]["buckets"].as_array().unwrap().clone())
+        };
+        let empty = aggregate(&large)?;
+        assert_eq!(empty.len(), 4);
+        assert!(empty.iter().all(|bucket| bucket["doc_count"] == 0));
+        assert_eq!(aggregate(&boundary)?[0]["to"], u64::MAX as f64);
+        assert_eq!(aggregate(&zero)?[1]["from"], 0.0);
+
+        for value in [0.5, 1.5e20, 2.5e20] {
+            writer.add_document(doc!(data => json!({"value": value})))?;
+        }
+        writer.commit()?;
+        assert_eq!(index.searchable_segment_ids()?.len(), 2);
+        let buckets = aggregate(&large)?;
+        assert_eq!(buckets[1]["doc_count"], 1);
+        assert_eq!(buckets[2]["doc_count"], 1);
+        assert_eq!(aggregate(&boundary)?[1]["doc_count"], 2);
+        let buckets = aggregate(&zero)?;
+        assert_eq!(buckets[0]["doc_count"], 1);
+        assert_eq!(buckets[1]["doc_count"], 1);
         Ok(())
     }
 
