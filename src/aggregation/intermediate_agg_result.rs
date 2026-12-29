@@ -679,6 +679,11 @@ impl IntermediateBucketResult {
                     left.from
                         .unwrap_or(f64::MIN)
                         .total_cmp(&right.from.unwrap_or(f64::MIN))
+                        .then_with(|| {
+                            left.to
+                                .unwrap_or(f64::MAX)
+                                .total_cmp(&right.to.unwrap_or(f64::MAX))
+                        })
                 });
 
                 let is_keyed = req

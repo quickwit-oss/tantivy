@@ -43,8 +43,9 @@ impl RangeAggReqData {
 
 /// Provide user-defined buckets to aggregate on.
 ///
-/// Two special buckets will automatically be created to cover the whole range of values.
-/// The provided buckets have to be continuous.
+/// Buckets are added automatically to cover gaps and values outside the requested ranges.
+/// Ranges may overlap. Each document contributes once to every matching bucket, even
+/// when several of its values fall in that bucket.
 /// During the aggregation, the values extracted from the fast_field `field` will be checked
 /// against each bucket range. Note that this aggregation includes the from value and excludes the
 /// to value for each range.
@@ -59,7 +60,7 @@ impl RangeAggReqData {
 /// `DistributedAggregationCollector`.
 ///
 /// # Limitations/Compatibility
-/// Overlapping ranges are not yet supported.
+/// Ranges must have distinct bounds after conversion to the field type.
 ///
 /// # Request JSON Format
 /// ```json
@@ -158,6 +159,8 @@ pub struct SegmentRangeCollector<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVAL
     /// The buckets containing the aggregation data.
     /// One for each ParentBucketId
     parent_buckets: Vec<Vec<SegmentRangeAndBucketEntry>>,
+    // Only for overlapping ranges. All parents share the same range boundaries.
+    prefix_max_ends: Vec<u64>,
     pub(crate) req_data: RangeAggReqData,
     sub_agg: Option<BufferedSubAggs<B>>,
     /// Here things get a bit weird. We need to assign unique bucket ids across all
@@ -291,20 +294,54 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
 
         // Known single-valued sources compile out deduplication; otherwise check the loaded batch.
         let multivalued = SOURCE_CONTAINS_MULTIVALUES && accessor.is_batch_multivalued();
-        let mut previous = None;
-        for (doc, val) in accessor.iter_docid_vals(docs) {
-            let bucket_pos = get_bucket_pos(val, buckets);
-            if multivalued {
-                // The fetcher makes equal range hits consecutive within each document.
-                if previous == Some((doc, bucket_pos)) {
-                    continue;
-                }
-                previous = Some((doc, bucket_pos));
-            }
-            let bucket = &mut buckets[bucket_pos];
-            bucket.bucket.doc_count += 1;
+        let mut record = |entry: &mut SegmentRangeAndBucketEntry, doc| {
+            entry.bucket.doc_count += 1;
             if let Some(sub_agg) = self.sub_agg.as_mut() {
-                sub_agg.push(bucket.bucket.bucket_id, doc);
+                sub_agg.push(entry.bucket.bucket_id, doc);
+            }
+        };
+        if self.prefix_max_ends.is_empty() {
+            // Disjoint ranges need only one lookup per value.
+            let mut previous = None;
+            for (doc, val) in accessor.iter_docid_vals(docs) {
+                let pos = get_bucket_pos(val, buckets);
+                if multivalued {
+                    if previous == Some((doc, pos)) {
+                        continue;
+                    }
+                    previous = Some((doc, pos));
+                }
+                record(&mut buckets[pos], doc);
+            }
+        } else {
+            let mut previous = None;
+            for (doc, val) in accessor.iter_docid_vals(docs) {
+                // Skip the prefix that has already ended, and stop at the first
+                // range that has not started yet. Nested ranges can end in any order.
+                let first = self
+                    .prefix_max_ends
+                    .partition_point(|&end| is_past_end(val, end));
+                for entry in &mut buckets[first..] {
+                    if entry.range.start > val {
+                        break;
+                    }
+                    if is_past_end(val, entry.range.end) {
+                        continue;
+                    }
+                    // Values are sorted within a document except for pairs. In
+                    // either case a repeat hit also contains the preceding value.
+                    if multivalued
+                        && previous.is_some_and(|(prev_doc, prev_val)| {
+                            prev_doc == doc
+                                && entry.range.start <= prev_val
+                                && !is_past_end(prev_val, entry.range.end)
+                        })
+                    {
+                        continue;
+                    }
+                    record(entry, doc);
+                }
+                previous = Some((doc, val));
             }
         }
 
@@ -385,6 +422,7 @@ fn build_range_collector_with_cardinality<const SOURCE_CONTAINS_MULTIVALUES: boo
             sub_agg: sub_agg.map(LowCardBufferedSubAggs::new),
             req_data,
             parent_buckets: Vec::new(),
+            prefix_max_ends: Vec::new(),
             bucket_id_provider: BucketIdProvider::default(),
             limits: agg_data.context.limits.clone(),
         }))
@@ -396,6 +434,7 @@ fn build_range_collector_with_cardinality<const SOURCE_CONTAINS_MULTIVALUES: boo
             sub_agg: sub_agg.map(BufferedSubAggs::new),
             req_data,
             parent_buckets: Vec::new(),
+            prefix_max_ends: Vec::new(),
             bucket_id_provider: BucketIdProvider::default(),
             limits: agg_data.context.limits.clone(),
         }))
@@ -445,18 +484,42 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool>
             })
             .collect::<crate::Result<_>>()?;
 
+        if self.parent_buckets.is_empty()
+            && buckets.windows(2).any(|pair| {
+                pair[0].range.end > pair[1].range.start
+                    || pair[0].range.start == pair[1].range.start
+            })
+        {
+            self.limits
+                .add_memory_consumed((buckets.len() * std::mem::size_of::<u64>()) as u64)?;
+            let mut end = u64::MIN;
+            self.prefix_max_ends = buckets
+                .iter()
+                .map(|entry| {
+                    end = end.max(entry.range.end);
+                    end
+                })
+                .collect();
+        }
         self.limits.add_memory_consumed(
             buckets.len() as u64 * std::mem::size_of::<SegmentRangeAndBucketEntry>() as u64,
         )?;
         Ok(buckets)
     }
 }
+
+// The maximum encoded bound denotes an open end, including for a u64::MAX value.
+#[inline]
+fn is_past_end(val: u64, end: u64) -> bool {
+    end != u64::MAX && val >= end
+}
+
 #[inline]
 fn get_bucket_pos(val: u64, buckets: &[SegmentRangeAndBucketEntry]) -> usize {
     let pos = buckets
         .binary_search_by_key(&val, |probe| probe.range.start)
         .unwrap_or_else(|pos| pos - 1);
-    debug_assert!(buckets[pos].range.contains(&val));
+    debug_assert!(buckets[pos].range.start <= val && !is_past_end(val, buckets[pos].range.end));
     pos
 }
 
@@ -507,39 +570,36 @@ fn extend_validate_ranges(
         .map(|range| to_u64_range(range, field_type))
         .collect::<crate::Result<Vec<_>>>()?;
 
-    converted_buckets.sort_by_key(|bucket| bucket.range.start);
-    if converted_buckets[0].range.start != u64::MIN {
-        converted_buckets.insert(0, (u64::MIN..converted_buckets[0].range.start).into());
+    converted_buckets.sort_by_key(|bucket| (bucket.range.start, bucket.range.end));
+    // Intermediate results are merged by bounds, even if a custom key is supplied.
+    if converted_buckets
+        .windows(2)
+        .any(|pair| pair[0].range == pair[1].range)
+    {
+        return Err(TantivyError::InvalidArgument(
+            "Duplicate range bounds".to_string(),
+        ));
     }
 
-    if converted_buckets[converted_buckets.len() - 1].range.end != u64::MAX {
-        converted_buckets
-            .push((converted_buckets[converted_buckets.len() - 1].range.end..u64::MAX).into());
-    }
-
-    // fill up holes in the ranges
-    let find_hole = |converted_buckets: &[InternalRangeAggregationRange]| {
-        for (pos, ranges) in converted_buckets.windows(2).enumerate() {
-            if ranges[0].range.end > ranges[1].range.start {
-                return Err(TantivyError::InvalidArgument(format!(
-                    "Overlapping ranges not supported range {:?}, range+1 {:?}",
-                    ranges[0], ranges[1]
-                )));
-            }
-            if ranges[0].range.end != ranges[1].range.start {
-                return Ok(Some(pos));
-            }
+    let mut extended = Vec::with_capacity(converted_buckets.len() + 2);
+    let mut covered_end = u64::MIN;
+    for bucket in converted_buckets {
+        if bucket.range.start > bucket.range.end {
+            return Err(TantivyError::InvalidArgument(
+                "Range start exceeds its end".to_string(),
+            ));
         }
-        Ok(None)
-    };
-
-    while let Some(hole_pos) = find_hole(&converted_buckets)? {
-        let new_range =
-            converted_buckets[hole_pos].range.end..converted_buckets[hole_pos + 1].range.start;
-        converted_buckets.insert(hole_pos + 1, new_range.into());
+        if covered_end < bucket.range.start {
+            extended.push((covered_end..bucket.range.start).into());
+        }
+        // An inner range must not create a gap inside an enclosing range.
+        covered_end = covered_end.max(bucket.range.end);
+        extended.push(bucket);
     }
-
-    Ok(converted_buckets)
+    if covered_end < u64::MAX {
+        extended.push((covered_end..u64::MAX).into());
+    }
+    Ok(extended)
 }
 
 pub(crate) fn range_to_string(
@@ -623,6 +683,138 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn overlapping_ranges_with_open_ends() -> crate::Result<()> {
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        let mut schema = Schema::builder();
+        let value = schema.add_u64_field("value", FAST);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+        writer.add_document(doc!(value => 10u64))?;
+        writer.add_document(doc!(value => 20u64))?;
+        writer.add_document(doc!(value => u64::MAX, value => 30u64))?;
+        writer.commit()?;
+        let request = serde_json::from_value(json!({
+            "windows": {"range": {"field": "value", "ranges": [
+                {"from": 30}, {"from": 10}, {"from": 20}
+            ]}}
+        }))?;
+        let result = exec_request(request, &index)?;
+        let buckets = result["windows"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 4);
+        for (bucket, expected) in buckets.iter().zip([0, 3, 2, 1]) {
+            assert_eq!(bucket["doc_count"], expected);
+        }
+
+        // Buckets with the same start are ordered by end after merging.
+        let request = serde_json::from_value(json!({
+            "windows": {"range": {"field": "value", "ranges": [
+                {"to": 30}, {"to": 10}, {"to": 20}
+            ]}}
+        }))?;
+        let result = exec_request(request, &index)?;
+        let buckets = result["windows"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 4);
+        for (bucket, expected) in buckets.iter().zip([0, 1, 2, 1]) {
+            assert_eq!(bucket["doc_count"], expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_and_reversed_range_bounds_are_rejected() {
+        let ranges = [(10.0..20.0).into(), (10.0..20.0).into()];
+        assert!(extend_validate_ranges(&ranges, &ColumnType::U64).is_err());
+        let reversed = RangeAggregationRange {
+            key: None,
+            from: Some(20.0),
+            to: Some(10.0),
+        };
+        assert!(extend_validate_ranges(&[reversed], &ColumnType::U64).is_err());
+    }
+
+    #[test]
+    fn overlapping_ranges_count_each_document_once_per_bucket() -> crate::Result<()> {
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        let mut schema = Schema::builder();
+        let value = schema.add_u64_field("value", FAST);
+        let score = schema.add_u64_field("score", FAST);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+        let rows: &[&[u64]] = &[
+            &[0],
+            &[10],
+            &[15],
+            &[20],
+            &[30],
+            &[40],
+            &[50],
+            &[60],
+            &[19, 11],
+            &[31, 11],
+            &[15, 10, 15, 25],
+            &[],
+        ];
+        for (i, values) in rows.iter().enumerate() {
+            let mut document = doc!(score => i as u64 + 1);
+            for &val in *values {
+                document.add_u64(value, val);
+            }
+            writer.add_document(document)?;
+            if i == 7 {
+                writer.commit()?;
+            }
+        }
+        writer.commit()?;
+
+        for nested in [false, true] {
+            let mut request = json!({"ranges": {
+                "range": {"field": "value", "keyed": true, "ranges": [
+                    {"from": 15, "to": 30, "key": "crossing"},
+                    {"from": 10, "to": 40, "key": "outer"},
+                    {"from": 10, "to": 20, "key": "inner"},
+                    {"from": 30, "to": 40, "key": "last"},
+                    {"from": 50, "key": "tail"}
+                ]},
+                "aggs": {"score": {"sum": {"field": "score"}}}
+            }});
+            if nested {
+                request = json!({"parent": {"filter": "*", "aggs": request}});
+            }
+            let result = exec_request(serde_json::from_value(request)?, &index)?;
+            let result = if nested { &result["parent"] } else { &result };
+            let buckets = result["ranges"]["buckets"].as_object().unwrap();
+            assert_eq!(buckets.len(), 7);
+            for (key, range) in [
+                ("*-10", 0..10),
+                ("outer", 10..40),
+                ("inner", 10..20),
+                ("crossing", 15..30),
+                ("last", 30..40),
+                ("40-50", 40..50),
+                ("tail", 50..u64::MAX),
+            ] {
+                let docs: Vec<_> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, values)| values.iter().any(|v| range.contains(v)))
+                    .map(|(i, _)| i as u64 + 1)
+                    .collect();
+                assert_eq!(buckets[key]["doc_count"], docs.len() as u64, "{key}");
+                assert_eq!(
+                    buckets[key]["score"]["value"],
+                    docs.iter().sum::<u64>() as f64,
+                    "{key}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
