@@ -837,7 +837,13 @@ impl IntermediateBucketResult {
                 IntermediateBucketResult::Range(range_res_left),
                 IntermediateBucketResult::Range(range_res_right),
             ) => {
-                merge_maps(&mut range_res_left.buckets, range_res_right.buckets)?;
+                // A segment without the field has only placeholder buckets. Its
+                // bounds may differ from those converted using the actual column.
+                match (range_res_left.column_type, range_res_right.column_type) {
+                    (None, Some(_)) => *range_res_left = range_res_right,
+                    (Some(_), None) => {}
+                    _ => merge_maps(&mut range_res_left.buckets, range_res_right.buckets)?,
+                }
             }
             (
                 IntermediateBucketResult::Histogram {

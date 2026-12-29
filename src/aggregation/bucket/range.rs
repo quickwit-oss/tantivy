@@ -35,15 +35,18 @@ pub(crate) struct RangeAggReqData {
 }
 
 impl RangeAggReqData {
-    fn range_type(&self) -> ColumnType {
-        let field_type = self.accessor.column_type();
-        // A missing path gets an empty U64 placeholder. Preserve bounds it cannot
-        // represent so empty buckets merge by the same keys as the populated ones.
-        if field_type == ColumnType::U64
+    fn is_missing(&self) -> bool {
+        self.accessor.column_type() == ColumnType::U64
             && self
                 .accessor
                 .as_physical_column()
                 .is_some_and(|col| matches!(col.index, columnar::ColumnIndex::Empty { .. }))
+    }
+
+    fn range_type(&self) -> ColumnType {
+        // If the path is absent everywhere, preserve bounds the empty U64
+        // placeholder cannot represent. A typed segment takes precedence at merge.
+        if self.is_missing()
             && self
                 .req
                 .ranges
@@ -53,7 +56,7 @@ impl RangeAggReqData {
         {
             return ColumnType::F64;
         }
-        field_type
+        self.accessor.column_type()
     }
 
     /// Estimate the memory consumption of this struct in bytes.
@@ -288,7 +291,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
 
         let bucket = IntermediateBucketResult::Range(IntermediateRangeBucketResult {
             buckets,
-            column_type: Some(field_type),
+            column_type: (!self.req_data.is_missing()).then_some(field_type),
         });
 
         results.push(name, IntermediateAggregationResult::Bucket(bucket))?;
@@ -779,6 +782,49 @@ mod tests {
         assert_eq!(buckets[2]["doc_count"], 1);
         assert_eq!(buckets[3]["key"], "0.1-0.2");
         assert_eq!(buckets[3]["doc_count"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_path_preserves_integer_range_buckets() -> crate::Result<()> {
+        use crate::aggregation::DistributedAggregationCollector;
+        use crate::query::AllQuery;
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        let request: Aggregations = serde_json::from_value(json!({"values": {
+            "range": {"field": "data.value", "keyed": true, "ranges": [
+                {"from": 1.5, "to": 3.5, "key": "hit"}
+            ]},
+            "aggs": {"total": {"sum": {"field": "score"}}}
+        }}))?;
+        let collector =
+            DistributedAggregationCollector::from_aggs(request.clone(), Default::default());
+        let collect = |object: Value| -> crate::Result<_> {
+            let mut schema = Schema::builder();
+            let data = schema.add_json_field("data", FAST);
+            let score = schema.add_u64_field("score", FAST);
+            let index = Index::create_in_ram(schema.build());
+            let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+            writer.add_document(doc!(data => object, score => 7u64))?;
+            writer.commit()?;
+            index.reader()?.searcher().search(&AllQuery, &collector)
+        };
+        let present = collect(json!({"value": 2}))?;
+        let missing = collect(json!({"other": 2}))?;
+        let expected = serde_json::to_value(
+            present
+                .clone()
+                .into_final_result(request.clone(), Default::default())?,
+        )?;
+        let hit = &expected["values"]["buckets"]["hit"];
+        assert_eq!(hit["doc_count"], 1);
+        assert_eq!(hit["total"]["value"], 7.0);
+        for (mut left, right) in [(missing.clone(), present.clone()), (present, missing)] {
+            left.merge_fruits(right)?;
+            let actual = left.into_final_result(request.clone(), Default::default())?;
+            assert_eq!(serde_json::to_value(actual)?, expected);
+        }
         Ok(())
     }
 
