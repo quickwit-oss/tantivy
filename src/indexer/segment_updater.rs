@@ -303,6 +303,12 @@ impl SegmentUpdater {
         let pool = ThreadPoolBuilder::new()
             .thread_name(|_| "segment_updater".to_string())
             .num_threads(1)
+            .panic_handler(|_| {
+                // Without a handler, rayon aborts the whole process.
+                // The panic itself is already printed during the unwinding, and the caller
+                // gets an error, because the sender of its `FutureResult` is dropped.
+                error!("uncaught panic in the segment_updater thread")
+            })
             .build()
             .map_err(|_| {
                 crate::TantivyError::SystemError(
@@ -734,7 +740,22 @@ mod tests {
     use crate::indexer::segment_updater::merge_filtered_segments;
     use crate::query::QueryParser;
     use crate::schema::*;
-    use crate::{Directory, DocAddress, Index, Segment};
+    use crate::{Directory, DocAddress, Index, IndexWriter, Segment};
+
+    #[test]
+    fn test_panic_in_segment_updater_thread_does_not_abort() -> crate::Result<()> {
+        let index = Index::create_in_ram(Schema::builder().build());
+        let index_writer: IndexWriter = index.writer_for_tests()?;
+        let segment_updater = index_writer.segment_updater();
+
+        let panicking = segment_updater
+            .schedule_task(|| -> crate::Result<()> { panic!("panic in a segment_updater task") });
+        assert!(panicking.wait().is_err());
+
+        // The thread is still there for the next task.
+        assert_eq!(segment_updater.schedule_task(|| Ok(1)).wait()?, 1);
+        Ok(())
+    }
 
     #[test]
     fn test_segment_sort_large_max_doc() {
