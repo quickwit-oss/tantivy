@@ -35,6 +35,27 @@ pub(crate) struct RangeAggReqData {
 }
 
 impl RangeAggReqData {
+    fn range_type(&self) -> ColumnType {
+        let field_type = self.accessor.column_type();
+        // A missing path gets an empty U64 placeholder. Preserve bounds it cannot
+        // represent so empty buckets merge by the same keys as the populated ones.
+        if field_type == ColumnType::U64
+            && self
+                .accessor
+                .as_physical_column()
+                .is_some_and(|col| matches!(col.index, columnar::ColumnIndex::Empty { .. }))
+            && self
+                .req
+                .ranges
+                .iter()
+                .flat_map(|range| range.from.into_iter().chain(range.to))
+                .any(|bound| bound < 0.0 || bound.fract() != 0.0)
+        {
+            return ColumnType::F64;
+        }
+        field_type
+    }
+
     /// Estimate the memory consumption of this struct in bytes.
     pub fn get_memory_consumption(&self) -> usize {
         std::mem::size_of::<Self>()
@@ -242,7 +263,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         parent_bucket_id: BucketId,
     ) -> crate::Result<()> {
         self.prepare_max_bucket(parent_bucket_id, agg_data)?;
-        let field_type = self.req_data.accessor.column_type();
+        let field_type = self.req_data.range_type();
         let name = self.req_data.name.to_string();
 
         let buckets = std::mem::take(&mut self.parent_buckets[parent_bucket_id as usize]);
@@ -446,7 +467,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool>
 {
     pub(crate) fn create_new_buckets(&mut self) -> crate::Result<Vec<SegmentRangeAndBucketEntry>> {
         let req_data = &self.req_data;
-        let field_type = req_data.accessor.column_type();
+        let field_type = req_data.range_type();
         // The range input on the request is f64.
         // We need to convert to u64 ranges, because we read the values as u64.
         // The mapping from the conversion is monotonic so ordering is preserved.
@@ -722,6 +743,42 @@ mod tests {
         for (bucket, expected) in buckets.iter().zip([0, 1, 2, 1]) {
             assert_eq!(bucket["doc_count"], expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_ranges_with_a_missing_path() -> crate::Result<()> {
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        let mut schema = Schema::builder();
+        let data = schema.add_json_field("data", FAST);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+        writer.add_document(doc!(data => json!({"other": 1})))?;
+        writer.commit()?;
+        let request = json!({"values": {"range": {"field": "data.value", "ranges": [
+            {"from": 0.0, "to": 0.1},
+            {"from": 0.1, "to": 0.2},
+            {"from": 0.0, "to": 0.2}
+        ]}}});
+        let empty = exec_request(serde_json::from_value(request.clone())?, &index)?;
+        let buckets = empty["values"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 5);
+        assert!(buckets.iter().all(|bucket| bucket["doc_count"] == 0));
+
+        writer.add_document(doc!(data => json!({"value": 0.15})))?;
+        writer.commit()?;
+        assert_eq!(index.searchable_segment_ids()?.len(), 2);
+        let result = exec_request(serde_json::from_value(request)?, &index)?;
+        let buckets = result["values"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 5);
+        assert_eq!(buckets[1]["key"], "0-0.1");
+        assert_eq!(buckets[1]["doc_count"], 0);
+        assert_eq!(buckets[2]["key"], "0-0.2");
+        assert_eq!(buckets[2]["doc_count"], 1);
+        assert_eq!(buckets[3]["key"], "0.1-0.2");
+        assert_eq!(buckets[3]["doc_count"], 1);
         Ok(())
     }
 
