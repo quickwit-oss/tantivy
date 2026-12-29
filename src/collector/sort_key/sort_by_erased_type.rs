@@ -5,7 +5,7 @@ use crate::collector::sort_key::{
 };
 use crate::collector::{SegmentSortKeyComputer, SortKeyComputer};
 use crate::fastfield::FastFieldNotAvailableError;
-use crate::schema::OwnedValue;
+use crate::schema::{FieldType, OwnedValue};
 use crate::{DateTime, DocId, Score};
 
 /// Sort by the boxed / OwnedValue representation of either a fast field, or of the score.
@@ -63,6 +63,22 @@ struct ScoreSegmentSortKeyComputer {
     segment_computer: SortBySimilarityScore,
 }
 
+struct DenseUuidSegmentSortKeyComputer {
+    ranges: std::sync::Arc<crate::dense_uuid::DenseUuidRanges>,
+}
+
+impl ErasedSegmentSortKeyComputer for DenseUuidSegmentSortKeyComputer {
+    fn segment_sort_key(&mut self, doc: DocId, _score: Score) -> Option<u64> {
+        Some(u64::from(self.ranges.doc_id_to_rank(doc)))
+    }
+
+    fn convert_segment_sort_key(&self, sort_key: Option<u64>) -> OwnedValue {
+        sort_key
+            .map(|rank| OwnedValue::DenseUuid(self.ranges.rank_to_id(rank as u32)))
+            .unwrap_or(OwnedValue::Null)
+    }
+}
+
 impl ErasedSegmentSortKeyComputer for ScoreSegmentSortKeyComputer {
     fn segment_sort_key(&mut self, doc: DocId, score: Score) -> Option<u64> {
         let score_value: f64 = self.segment_computer.segment_sort_key(doc, score).into();
@@ -90,6 +106,23 @@ impl SortKeyComputer for SortByErasedType {
     ) -> crate::Result<Self::Child> {
         let inner: Box<dyn ErasedSegmentSortKeyComputer> = match self {
             Self::Field(column_name) => {
+                if let Ok(field) = segment_reader.schema().get_field(column_name) {
+                    if matches!(
+                        segment_reader.schema().get_field_entry(field).field_type(),
+                        FieldType::DenseUuid
+                    ) {
+                        let ranges = segment_reader
+                            .dense_uuid_ranges(field)
+                            .ok_or_else(|| FastFieldNotAvailableError {
+                                field_name: column_name.to_owned(),
+                            })?
+                            .clone();
+                        return Ok(ErasedColumnSegmentSortKeyComputer {
+                            inner: Box::new(DenseUuidSegmentSortKeyComputer { ranges }),
+                        });
+                    }
+                }
+
                 let fast_fields = segment_reader.fast_fields();
                 // TODO: We currently double-open the column to avoid relying on the implementation
                 // details of `SortByString` or `SortByStaticFastValue`. Once

@@ -152,6 +152,13 @@ impl Term {
         term
     }
 
+    /// Builds a term given a field and a `DenseUuid` (`u128`) value.
+    pub fn from_field_dense_uuid(field: Field, id: u128) -> Term {
+        let mut term = Self::with_type_and_field(Type::DenseUuid, field);
+        term.set_bytes(id.to_be_bytes().as_ref());
+        term
+    }
+
     /// Builds a term given a field, and a `u64`-value
     pub fn from_field_u64(field: Field, val: u64) -> Term {
         Term::from_fast_value(field, &val)
@@ -414,6 +421,16 @@ where B: AsRef<[u8]>
         Some(Ipv6Addr::from_u128(ip_u128))
     }
 
+    /// Returns a `DenseUuid` (`u128`) value from the term.
+    pub fn as_dense_uuid(&self) -> Option<u128> {
+        if self.typ() != Type::DenseUuid {
+            return None;
+        }
+        Some(u128::from_be_bytes(
+            self.raw_value_bytes_payload().try_into().ok()?,
+        ))
+    }
+
     /// Returns the json path type.
     ///
     /// Returns `None` if the value is not JSON.
@@ -512,6 +529,13 @@ where B: AsRef<[u8]>
             }
             Type::IpAddr => {
                 write_opt(f, self.as_ip_addr())?;
+            }
+            Type::DenseUuid => {
+                write_opt(
+                    f,
+                    self.as_dense_uuid()
+                        .map(crate::dense_uuid::format_dense_uuid),
+                )?;
             }
             // Custom fields produce no terms, so no term ever carries this type.
             Type::Custom => unreachable!("the term does not support custom field types"),

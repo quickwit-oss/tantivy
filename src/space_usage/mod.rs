@@ -134,6 +134,7 @@ impl SegmentSpaceUsage {
             Terms => TERMDICT,
             Store | TempStore => STORE,
             Delete => DELETES,
+            DenseUuid => "dense_uuid",
             Custom(ext) => ext.as_str(),
         };
         self.components

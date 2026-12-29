@@ -137,6 +137,10 @@ impl IndexMerger {
             let field_entry = schema.get_field_entry(schema_field);
             let field_type = field_entry.field_type().value_type();
             readers = Self::sort_readers_by_min_sort_field(readers, sort_by_field, field_type)?;
+        } else if let Some(&dense_uuid_field) =
+            crate::dense_uuid::dense_uuid_fields(&schema).first()
+        {
+            readers = crate::dense_uuid::order_readers_for_merge(readers, dense_uuid_field);
         }
         // sort segments by their natural sort setting
         if max_doc >= MAX_DOC_LIMIT {

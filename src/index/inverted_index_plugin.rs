@@ -391,6 +391,8 @@ impl InvertedIndexPluginWriter {
                         self.fieldnorms_writer.record(doc_id, field, num_vals);
                     }
                 }
+                // DenseUuid is queried directly from its segment ranges without postings.
+                FieldType::DenseUuid => {}
                 // These fields are not indexed; the `is_indexed()` guard above skips them.
                 FieldType::TieBreaker | FieldType::Custom(_) => {
                     unreachable!("the inverted index does not support this field type")
@@ -691,7 +693,7 @@ fn write_postings_merge(
 ) -> crate::Result<()> {
     for (field, field_entry) in schema.fields() {
         let fieldnorm_reader = fieldnorm_readers.get_field(field)?;
-        if field_entry.is_indexed() {
+        if field_entry.is_indexed() && !matches!(field_entry.field_type(), FieldType::DenseUuid) {
             write_postings_for_field(
                 readers,
                 schema,

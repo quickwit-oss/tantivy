@@ -191,6 +191,7 @@ pub mod tokenizer;
 
 pub mod aggregation;
 pub mod collector;
+pub mod dense_uuid;
 pub mod directory;
 pub mod fastfield;
 pub mod fieldnorm;
@@ -227,6 +228,7 @@ use serde::{Deserialize, Serialize};
 
 pub use self::docset::{DocSet, SeekDangerResult, COLLECT_BLOCK_BUFFER_LEN, TERMINATED};
 pub use crate::core::{json_utils, Executor, Searcher, SearcherGeneration};
+pub use crate::dense_uuid::{IdStartProvider, RandomIdStartProvider};
 pub use crate::directory::Directory;
 pub use crate::index::{
     Index, IndexBuilder, IndexMeta, IndexSettings, IndexSortByField, InvertedIndexReader, Order,

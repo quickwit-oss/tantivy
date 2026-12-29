@@ -128,9 +128,24 @@ impl Searcher {
             .sum::<u64>()
     }
 
+    fn dense_uuid_doc_freq(&self, term: &Term, id: u128) -> u64 {
+        self.inner
+            .segment_readers
+            .iter()
+            .filter(|r| {
+                r.dense_uuid_ranges(term.field())
+                    .and_then(|ranges| ranges.find_doc_id(id))
+                    .is_some()
+            })
+            .count() as u64
+    }
+
     /// Return the overall number of documents containing
     /// the given term.
     pub fn doc_freq(&self, term: &Term) -> crate::Result<u64> {
+        if let Some(id) = term.value().as_dense_uuid() {
+            return Ok(self.dense_uuid_doc_freq(term, id));
+        }
         let mut total_doc_freq = 0;
         for segment_reader in &self.inner.segment_readers {
             let inverted_index = segment_reader.inverted_index(term.field())?;
@@ -144,6 +159,9 @@ impl Searcher {
     /// the given term in an asynchronous manner.
     #[cfg(feature = "quickwit")]
     pub async fn doc_freq_async(&self, term: &Term) -> crate::Result<u64> {
+        if let Some(id) = term.value().as_dense_uuid() {
+            return Ok(self.dense_uuid_doc_freq(term, id));
+        }
         let mut total_doc_freq = 0;
         for segment_reader in &self.inner.segment_readers {
             let inverted_index = segment_reader.inverted_index(term.field())?;

@@ -6,7 +6,9 @@ use crate::postings::SegmentPostings;
 use crate::query::bm25::Bm25Weight;
 use crate::query::explanation::does_not_match;
 use crate::query::weight::{for_each_docset_buffered, for_each_scorer};
-use crate::query::{AllScorer, AllWeight, EmptyScorer, Explanation, Scorer, Weight};
+use crate::query::{
+    AllScorer, AllWeight, ConstScorer, EmptyScorer, Explanation, Scorer, VecDocSet, Weight,
+};
 use crate::schema::IndexRecordOption;
 use crate::{DocId, Score, TantivyError, Term};
 
@@ -19,6 +21,7 @@ pub struct TermWeight {
 
 enum TermOrEmptyOrAllScorer {
     TermScorer(Box<TermScorer>),
+    SingleDoc(ConstScorer<VecDocSet>),
     Empty,
     AllMatch(AllScorer),
 }
@@ -27,6 +30,7 @@ impl TermOrEmptyOrAllScorer {
     pub fn into_boxed_scorer(self) -> Box<dyn Scorer> {
         match self {
             TermOrEmptyOrAllScorer::TermScorer(scorer) => scorer,
+            TermOrEmptyOrAllScorer::SingleDoc(scorer) => Box::new(scorer),
             TermOrEmptyOrAllScorer::Empty => Box::new(EmptyScorer),
             TermOrEmptyOrAllScorer::AllMatch(scorer) => Box::new(scorer),
         }
@@ -48,12 +52,33 @@ impl Weight for TermWeight {
                 explanation.add_context(format!("Term={:?}", self.term,));
                 Ok(explanation)
             }
+            TermOrEmptyOrAllScorer::SingleDoc(mut scorer) => {
+                if scorer.doc() > doc || scorer.seek(doc) != doc {
+                    return Err(does_not_match(doc));
+                }
+                let mut explanation = Explanation::new("DenseUuid", scorer.score());
+                explanation.add_context(format!("Term={:?}", self.term));
+                Ok(explanation)
+            }
             TermOrEmptyOrAllScorer::Empty => Err(does_not_match(doc)),
             TermOrEmptyOrAllScorer::AllMatch(_) => AllWeight.explain(reader, doc),
         }
     }
 
     fn count(&self, reader: &SegmentReader) -> crate::Result<u32> {
+        if let Some(id) = self.term.value().as_dense_uuid() {
+            let Some(doc_id) = reader
+                .dense_uuid_ranges(self.term.field())
+                .and_then(|ranges| ranges.find_doc_id(id))
+            else {
+                return Ok(0);
+            };
+            let is_alive = reader
+                .alive_bitset()
+                .map(|bitset| bitset.is_alive(doc_id))
+                .unwrap_or(true);
+            return Ok(u32::from(is_alive));
+        }
         if let Some(alive_bitset) = reader.alive_bitset() {
             Ok(self.scorer(reader, 1.0)?.count(alive_bitset))
         } else {
@@ -75,6 +100,9 @@ impl Weight for TermWeight {
             TermOrEmptyOrAllScorer::TermScorer(mut term_scorer) => {
                 for_each_scorer(&mut *term_scorer, callback);
             }
+            TermOrEmptyOrAllScorer::SingleDoc(mut scorer) => {
+                for_each_scorer(&mut scorer, callback);
+            }
             TermOrEmptyOrAllScorer::Empty => {}
             TermOrEmptyOrAllScorer::AllMatch(mut all_scorer) => {
                 for_each_scorer(&mut all_scorer, callback);
@@ -94,6 +122,9 @@ impl Weight for TermWeight {
             TermOrEmptyOrAllScorer::TermScorer(mut term_scorer) => {
                 let mut buffer = [0u32; COLLECT_BLOCK_BUFFER_LEN];
                 for_each_docset_buffered(&mut term_scorer, &mut buffer, callback);
+            }
+            TermOrEmptyOrAllScorer::SingleDoc(scorer) => {
+                callback(&[scorer.doc()]);
             }
             TermOrEmptyOrAllScorer::Empty => {}
             TermOrEmptyOrAllScorer::AllMatch(mut all_scorer) => {
@@ -129,6 +160,12 @@ impl Weight for TermWeight {
                     threshold,
                     callback,
                 );
+            }
+            TermOrEmptyOrAllScorer::SingleDoc(mut scorer) => {
+                let score = scorer.score();
+                if score > threshold {
+                    callback(scorer.doc(), score);
+                }
             }
             TermOrEmptyOrAllScorer::Empty => {}
             TermOrEmptyOrAllScorer::AllMatch(_) => {
@@ -182,6 +219,23 @@ impl TermWeight {
         boost: Score,
     ) -> crate::Result<TermOrEmptyOrAllScorer> {
         let field = self.term.field();
+        if let Some(id) = self.term.value().as_dense_uuid() {
+            let Some(doc_id) = reader
+                .dense_uuid_ranges(field)
+                .and_then(|ranges| ranges.find_doc_id(id))
+            else {
+                return Ok(TermOrEmptyOrAllScorer::Empty);
+            };
+            let score = if self.scoring_enabled {
+                self.similarity_weight.score(1, 1) * boost
+            } else {
+                boost
+            };
+            return Ok(TermOrEmptyOrAllScorer::SingleDoc(ConstScorer::new(
+                VecDocSet::from(vec![doc_id]),
+                score,
+            )));
+        }
         let inverted_index = reader.inverted_index(field)?;
         let Some(term_info) = inverted_index.get_term_info(&self.term)? else {
             // The term was not found.

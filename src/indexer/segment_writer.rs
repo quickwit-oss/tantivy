@@ -144,11 +144,13 @@ impl SegmentWriter {
     }
 
     fn finalize_inner(self, mapping: Option<&DocIdMapping>) -> crate::Result<Vec<u64>> {
-        // Serialize in write order: inverted index, fast fields, store, then custom plugins.
+        // Serialize in write order: inverted index, fast fields, store, dense_uuid, then custom
+        // plugins.
         let segment = &self.segment;
         Box::new(self.inverted_index).serialize(segment, mapping)?;
         Box::new(self.fast_fields).serialize(segment, mapping)?;
         Box::new(self.store_writer).serialize(segment, mapping)?;
+        crate::dense_uuid::write_segment_dense_uuids(segment, self.max_doc)?;
         for writer in self.custom_plugins {
             writer.serialize(segment, mapping)?;
         }

@@ -33,7 +33,6 @@ mod weight;
 
 #[cfg(test)]
 mod seek_danger_tests;
-#[cfg(test)]
 mod vec_docset;
 
 pub(crate) mod score_combiner;
@@ -69,6 +68,8 @@ pub use self::term_query::TermQuery;
 pub use self::union::BufferedUnionScorer;
 #[cfg(test)]
 pub use self::vec_docset::VecDocSet;
+#[cfg(not(test))]
+pub(crate) use self::vec_docset::VecDocSet;
 pub use self::weight::Weight;
 
 #[cfg(test)]
