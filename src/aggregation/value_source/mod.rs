@@ -159,7 +159,7 @@ impl<ColumnRef: Borrow<Column<u64>> + std::fmt::Debug> ValueSource for (ColumnRe
         } else {
             docids.clear();
             row_ids.clear();
-            column.row_ids_for_docs(&docs, docids, row_ids);
+            column.row_ids_for_docs(docs, docids, row_ids);
             values.resize(row_ids.len(), 0u64);
             column.values.get_vals(row_ids, values);
         }

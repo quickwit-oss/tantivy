@@ -70,7 +70,7 @@ pub struct RowAddr {
 pub use sstable::{Dictionary, TermOrdHit};
 pub type Streamer<'a> = sstable::Streamer<'a, VoidSSTable>;
 
-pub use common::DateTime;
+pub use common::{DateTime, SortedSetU32Ref};
 
 #[derive(Copy, Clone, Debug)]
 pub struct InvalidData;
