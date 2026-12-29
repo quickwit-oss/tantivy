@@ -287,8 +287,6 @@ fn load_full_column_values(
 }
 
 /// Returns true if `docs` is a contiguous ascending run `[d, d + 1, ..., d + n - 1]`.
-///
-/// Only correct because `docs` has no duplicates: `[0, 0, 2]` would pass this check.
 #[inline]
 fn is_contiguous(docs: SortedSetU32Ref<'_>) -> bool {
     let (Some(&first), Some(&last)) = (docs.first(), docs.last()) else {

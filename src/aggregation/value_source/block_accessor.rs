@@ -139,7 +139,7 @@ impl ColumnBlockAccessor {
             return;
         }
 
-        find_missing_docs(&docs, &self.docid_cache, &mut self.missing_docids_cache);
+        find_missing_docs(docs, &self.docid_cache, &mut self.missing_docids_cache);
 
         if !ordered {
             self.val_cache.resize(
@@ -264,7 +264,6 @@ impl ColumnBlockAccessor {
     /// Precondition: `docs` are the docs passed to the last `fetch_block*` call.
     #[inline]
     pub(crate) fn has_one_value_per_doc(&self, docs: SortedSetU32Ref<'_>) -> bool {
-        // `docs` has no duplicates, so if `docid_cache` is equal to it, no doc has several values.
         self.val_cache.len() == docs.len()
             && (self.cardinality.is_full() || self.docid_cache == docs.as_slice())
     }
@@ -303,13 +302,14 @@ impl ColumnBlockAccessor {
     }
 }
 
-/// Given two sorted lists of docids `docs` and `hits`, hits is a subset of `docs`.
-/// Write in the output Vec all of the docs that are not in `hits`.
+/// Writes in the output Vec all of the docs of `docs` that are not in `hits`.
+///
+/// Precondition: `hits` only contains docs from `docs`, in the same order. A doc can be repeated.
 ///
 /// If output contains elements when called they will be cleared as a preliminary step.
 ///
 /// TODO optimize me. It could work with run length and branch-free.
-fn find_missing_docs(docs: &[u32], hits: &[u32], output: &mut Vec<u32>) {
+fn find_missing_docs(docs: SortedSetU32Ref<'_>, hits: &[u32], output: &mut Vec<u32>) {
     output.clear();
     let mut docs_iter = docs.iter().copied();
     let mut hits_iter = hits.iter().copied();
@@ -516,7 +516,7 @@ mod tests {
         let hits: Vec<u32> = vec![2, 4, 6, 8, 10];
 
         let mut missing_docs: Vec<u32> = Vec::new();
-        find_missing_docs(&docs, &hits, &mut missing_docs);
+        find_missing_docs(sorted(&docs), &hits, &mut missing_docs);
         assert_eq!(missing_docs, [1, 3, 5, 7, 9]);
     }
 
@@ -525,7 +525,7 @@ mod tests {
         let docs: Vec<u32> = Vec::new();
         let hits: Vec<u32> = vec![2, 4, 6, 8, 10];
         let mut missing_docs: Vec<u32> = Vec::new();
-        find_missing_docs(&docs, &hits, &mut missing_docs);
+        find_missing_docs(sorted(&docs), &hits, &mut missing_docs);
         assert_eq!(missing_docs, [0u32; 0]);
     }
 
@@ -534,7 +534,7 @@ mod tests {
         let docs: &[u32] = &[1, 2, 3, 4, 5];
         let hits: &[u32] = &[];
         let mut missing_docs: Vec<u32> = vec![10];
-        find_missing_docs(docs, hits, &mut missing_docs);
+        find_missing_docs(sorted(docs), hits, &mut missing_docs);
         assert_eq!(&missing_docs, &[1u32, 2, 3, 4, 5]);
     }
 

@@ -291,7 +291,7 @@ impl ValueSource for JitExprValueSource {
         match evaluation {
             Evaluation::PerTermOrd(results) => {
                 let input = expect_dictionary_encoded(inputs);
-                input.load_block_ords(&docs, |ord| results.is_unknown(ord));
+                input.load_block_ords(docs, |ord| results.is_unknown(ord));
                 for (&doc, &term_ord) in docs.iter().zip(input.first_values()) {
                     let value_opt = results.get_or_eval(term_ord, || {
                         let value = input.get_decoded_str(term_ord);
@@ -306,7 +306,7 @@ impl ValueSource for JitExprValueSource {
             }
             Evaluation::PerDoc => {
                 for input in inputs.iter_mut() {
-                    input.load_block(&docs);
+                    input.load_block(docs);
                 }
                 let result_type: VarType = compiled_fn.result_type();
                 let mut args = args.borrow::<VariableValue>();

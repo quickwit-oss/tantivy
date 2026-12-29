@@ -3,6 +3,7 @@
 use columnar::{
     Column, ColumnIndex, DynamicColumn, DynamicColumnHandle, MonotonicallyMappableToU64, StrColumn,
 };
+use common::SortedSetU32Ref;
 use jitexpr::types::{VarType, VariableValue};
 
 use super::term_resolver::TermResolver;
@@ -41,11 +42,11 @@ impl U64MappedValues {
         }
     }
 
-    fn load_first_values(&mut self, docs: &[DocId]) {
+    fn load_first_values(&mut self, docs: SortedSetU32Ref<'_>) {
         // `first_vals` does not write the entries of the docs without a value: we reset them.
         self.first_values.clear();
         self.first_values.resize(docs.len(), None);
-        self.column.first_vals(docs, &mut self.first_values);
+        self.column.first_vals(&docs, &mut self.first_values);
     }
 }
 
@@ -96,7 +97,7 @@ impl DictionaryEncodedValues {
     /// Panics if the dictionary is corrupted.
     pub(super) fn load_block_ords(
         &mut self,
-        docs: &[DocId],
+        docs: SortedSetU32Ref<'_>,
         mut should_decode: impl FnMut(u64) -> bool,
     ) {
         self.term_ords.load_first_values(docs);
@@ -134,7 +135,7 @@ impl DictionaryEncodedValues {
     }
 
     /// Panics if the dictionary is corrupted.
-    fn load_block(&mut self, docs: &[DocId]) {
+    fn load_block(&mut self, docs: SortedSetU32Ref<'_>) {
         self.term_ords.load_first_values(docs);
         self.term_resolver.load(&self.term_ords.first_values);
     }
@@ -184,7 +185,7 @@ impl PlainStrValues {
     ///
     /// Panics if the column cannot be read or holds invalid UTF-8: `load_block` cannot return an
     /// error.
-    fn load_block(&mut self, docs: &[DocId]) {
+    fn load_block(&mut self, docs: SortedSetU32Ref<'_>) {
         let PlainStrValues {
             reader,
             block_values,
@@ -282,10 +283,8 @@ impl InputColumn {
 
     /// Loads the first value of each doc of `docs`.
     ///
-    /// Precondition: `docs` is sorted in increasing order.
-    ///
     /// Panics if a text column is corrupted, or if a plain-encoded column cannot be read.
-    pub(super) fn load_block(&mut self, docs: &[DocId]) {
+    pub(super) fn load_block(&mut self, docs: SortedSetU32Ref<'_>) {
         match &mut self.values {
             InputValues::Numeric(values) => values.load_first_values(docs),
             InputValues::DictionaryEncoded(values) => values.load_block(docs),

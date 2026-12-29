@@ -365,8 +365,7 @@ where
     /// Partial keys for the current block, grouped by document.
     keys_buf: Vec<Packing::PackingType>,
     /// Documents still able to form a key from the field accessors processed so far. A document
-    /// is removed when a field accessor has no value and no `missing` fallback. IDs remain unique
-    /// even when `keys_buf` contains multiple combinations for the same document.
+    /// is removed when a field accessor has no value and no `missing` fallback.
     alive_docs: SortedSetU32,
     /// One document ID per partial Cartesian-product combination in `keys_buf`. Empty while
     /// combinations and unique documents are one-to-one.
@@ -632,6 +631,7 @@ where
                     target_idx += 1;
                 }
                 // If no doc was dropped, `alive_docs` is already up to date.
+                // If not, we need to update it.
                 if target_idx != self.alive_docs.len() {
                     // Every doc of the block was alive, so these are the docs still alive. The
                     // block is not multivalued, so they are distinct.
