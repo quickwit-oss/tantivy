@@ -825,37 +825,52 @@ mod tests {
     fn missing_path_preserves_integer_range_buckets() -> crate::Result<()> {
         use crate::aggregation::DistributedAggregationCollector;
         use crate::query::AllQuery;
-        use crate::schema::{Schema, FAST};
+        use crate::schema::{Schema, FAST, STRING};
         use crate::Index;
 
         let request: Aggregations = serde_json::from_value(json!({"values": {
             "range": {"field": "data.value", "keyed": true, "ranges": [
-                {"from": 1.5, "to": 3.5, "key": "hit"}
+                {"from": 1, "to": 3, "key": "exact"},
+                {"from": 1.5, "to": 4.5, "key": "hit"}
             ]},
-            "aggs": {"total": {"sum": {"field": "score"}}}
+            "aggs": {
+                "total": {"sum": {"field": "score"}},
+                "tags": {"terms": {"field": "tag", "min_doc_count": 0}}
+            }
         }}))?;
         let collector =
             DistributedAggregationCollector::from_aggs(request.clone(), Default::default());
-        let collect = |object: Value| -> crate::Result<_> {
+        let collect = |docs: &[(Value, &str)]| -> crate::Result<_> {
             let mut schema = Schema::builder();
             let data = schema.add_json_field("data", FAST);
+            let tag = schema.add_text_field("tag", STRING | FAST);
             let score = schema.add_u64_field("score", FAST);
             let index = Index::create_in_ram(schema.build());
             let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
-            writer.add_document(doc!(data => object, score => 7u64))?;
+            for (object, name) in docs {
+                writer.add_document(doc!(data => object.clone(), tag => *name, score => 7u64))?;
+            }
             writer.commit()?;
             index.reader()?.searcher().search(&AllQuery, &collector)
         };
-        let present = collect(json!({"value": 2}))?;
-        let missing = collect(json!({"other": 2}))?;
+        let values = [(json!({"value": 2}), "b"), (json!({"other": 2}), "a")];
+        let present = collect(&values[..1])?;
+        let missing = collect(&values[1..])?;
+        // Splitting the documents across segments must preserve the term
+        // dictionary even when converting the bounds changes the bucket keys.
         let expected = serde_json::to_value(
-            present
-                .clone()
-                .into_final_result(request.clone(), Default::default())?,
+            collect(&values)?.into_final_result(request.clone(), Default::default())?,
         )?;
         let hit = &expected["values"]["buckets"]["hit"];
         assert_eq!(hit["doc_count"], 1);
         assert_eq!(hit["total"]["value"], 7.0);
+        assert_eq!(
+            hit["tags"]["buckets"],
+            json!([
+                {"key": "b", "doc_count": 1},
+                {"key": "a", "doc_count": 0}
+            ])
+        );
         for (mut left, right) in [(missing.clone(), present.clone()), (present, missing)] {
             left.merge_fruits(right)?;
             let actual = left.into_final_result(request.clone(), Default::default())?;
