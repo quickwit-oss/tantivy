@@ -14,16 +14,15 @@ impl ValueSource for Constant {
         ColumnType::U64
     }
 
-    fn load_block(
+    fn load_block<'a>(
         &mut self,
-        docs: StrictlySortedU32Slice<'_>,
-        values: &mut Vec<u64>,
-        _docids: &mut Vec<DocId>,
-        _row_ids: &mut Vec<columnar::RowId>,
-    ) -> Cardinality {
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> DocValueBlock<'a> {
+        let values: &'a mut Vec<u64> = &mut buffers.values;
         values.clear();
         values.resize(docs.len(), self.0);
-        Cardinality::Full
+        DocValueBlock::Full { docs, values }
     }
 
     fn to_f64(self: Box<Self>) -> Box<dyn ValueSource> {
@@ -127,16 +126,15 @@ impl ValueSource for TypedConstant {
         self.column_type
     }
 
-    fn load_block(
+    fn load_block<'a>(
         &mut self,
-        docs: StrictlySortedU32Slice<'_>,
-        values: &mut Vec<u64>,
-        _docids: &mut Vec<DocId>,
-        _row_ids: &mut Vec<columnar::RowId>,
-    ) -> Cardinality {
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> DocValueBlock<'a> {
+        let values: &'a mut Vec<u64> = &mut buffers.values;
         values.clear();
         values.resize(docs.len(), self.value);
-        Cardinality::Full
+        DocValueBlock::Full { docs, values }
     }
 
     fn to_f64(self: Box<Self>) -> Box<dyn ValueSource> {
@@ -246,17 +244,17 @@ impl ValueSource for EmptyStrValueSource {
         ColumnType::Str
     }
 
-    fn load_block(
+    fn load_block<'a>(
         &mut self,
-        _docs: StrictlySortedU32Slice<'_>,
-        values: &mut Vec<u64>,
-        docids: &mut Vec<DocId>,
-        row_ids: &mut Vec<columnar::RowId>,
-    ) -> Cardinality {
-        values.clear();
-        docids.clear();
-        row_ids.clear();
-        Cardinality::Optional
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> DocValueBlock<'a> {
+        buffers.clear();
+        DocValueBlock::Optional {
+            requested_docs: docs,
+            docs: &mut buffers.doc_ids,
+            values: &mut buffers.values,
+        }
     }
 
     fn to_f64(self: Box<Self>) -> Box<dyn ValueSource> {
@@ -329,21 +327,21 @@ fn test_to_f64_on_physical_columns() {
     use columnar::MonotonicallyMappableToU64;
 
     let docs: Vec<DocId> = vec![0, 1, 2];
-    let mut values = Vec::new();
-    let mut docids = Vec::new();
-    let mut row_ids = Vec::new();
+    let mut buffers = ValueSourceBuffers::default();
 
     let mut u64_source: Box<dyn ValueSource> =
         Box::new((full_column(&[3u64, 0, 7]), ColumnType::U64)).to_f64();
     assert_eq!(u64_source.column_type(), ColumnType::F64);
-    let cardinality = u64_source.load_block(
+    let block = u64_source.load_block(
         StrictlySortedU32Slice::try_new(&docs).unwrap(),
-        &mut values,
-        &mut docids,
-        &mut row_ids,
+        &mut buffers,
     );
-    assert!(cardinality.is_full());
-    let decoded: Vec<f64> = values.iter().map(|value| f64::from_u64(*value)).collect();
+    assert!(matches!(block, DocValueBlock::Full { .. }));
+    let decoded: Vec<f64> = buffers
+        .values
+        .iter()
+        .map(|value| f64::from_u64(*value))
+        .collect();
     assert_eq!(decoded, vec![3.0, 0.0, 7.0]);
 
     // A borrowed column works too.
@@ -352,11 +350,13 @@ fn test_to_f64_on_physical_columns() {
     assert_eq!(i64_source.column_type(), ColumnType::F64);
     i64_source.load_block(
         StrictlySortedU32Slice::try_new(&docs).unwrap(),
-        &mut values,
-        &mut docids,
-        &mut row_ids,
+        &mut buffers,
     );
-    let decoded: Vec<f64> = values.iter().map(|value| f64::from_u64(*value)).collect();
+    let decoded: Vec<f64> = buffers
+        .values
+        .iter()
+        .map(|value| f64::from_u64(*value))
+        .collect();
     assert_eq!(decoded, vec![-2.0, 5.0, 0.0]);
 
     // Other types are unchanged.
@@ -364,4 +364,145 @@ fn test_to_f64_on_physical_columns() {
     let f64_source: Box<dyn ValueSource> = Box::new((f64_column, ColumnType::F64)).to_f64();
     assert_eq!(f64_source.column_type(), ColumnType::F64);
     assert!(f64_source.as_physical_column().is_some());
+}
+
+#[test]
+fn test_as_physical_column_distinguishes_the_two_kinds() {
+    let column: Box<dyn ValueSource> = Box::new((full_column(&[5, 6, 7]), ColumnType::U64));
+    assert!(column.as_physical_column().is_some());
+    assert_eq!(column.bounds(), Some((5, 7)));
+
+    let computed: Box<dyn ValueSource> = Box::new(Constant(1));
+    assert!(computed.as_physical_column().is_none());
+    // No global view of a computed source, so no bounds and no bounds-driven fast paths.
+    assert_eq!(computed.bounds(), None);
+}
+
+/// A computed multivalued source, which relies on the default `load_values`.
+#[derive(Debug)]
+struct MultivaluedSource(Vec<(DocId, u64)>);
+
+impl ValueSource for MultivaluedSource {
+    fn column_type(&self) -> ColumnType {
+        ColumnType::U64
+    }
+
+    fn load_block<'a>(
+        &mut self,
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> DocValueBlock<'a> {
+        buffers.clear();
+        for &(doc, value) in &self.0 {
+            if docs.contains(&doc) {
+                buffers.doc_ids.push(doc);
+                buffers.values.push(value);
+            }
+        }
+        DocValueBlock::Multivalued {
+            requested_docs: docs,
+            docs: &mut buffers.doc_ids,
+            values: &mut buffers.values,
+        }
+    }
+
+    fn to_f64(self: Box<Self>) -> Box<dyn ValueSource> {
+        coerce_to_f64(self)
+    }
+}
+
+/// Checks `load_block` and `load_values` on each kind of source, with buffers holding stale data.
+#[test]
+fn test_load_block_and_load_values() {
+    use columnar::column_index::{ColumnIndex, MultiValueIndex, OptionalIndex};
+    use columnar::MonotonicallyMappableToU64;
+
+    let docs = StrictlySortedU32Slice::try_new(&[0, 1, 2, 3]).unwrap();
+    let column = |index: ColumnIndex| Column {
+        index,
+        values: full_column(&[10, 20, 20, 30]).values,
+    };
+    let full = column(ColumnIndex::Full);
+    let optional = column(OptionalIndex::for_test(4, &[1, 3]).into());
+    // Doc 0 has the value 10, doc 2 has 20, 20, and 30.
+    let multivalued = column(MultiValueIndex::for_test(&[0, 1, 1, 4, 4]).into());
+    let multivalued_pairs: &[(DocId, u64)] = &[(0, 10), (2, 20), (2, 20), (2, 30)];
+    let computed = MultivaluedSource(multivalued_pairs.to_vec());
+
+    // (source, expected (doc, value) pairs, expected number of docs without a value)
+    type TestCase<'a> = (Box<dyn ValueSource>, &'a [(DocId, u64)], usize);
+    let cases: [TestCase; 4] = [
+        (
+            Box::new((full, ColumnType::U64)),
+            &[(0, 10), (1, 20), (2, 20), (3, 30)],
+            0,
+        ),
+        (
+            Box::new((optional, ColumnType::U64)),
+            &[(1, 10), (3, 20)],
+            2,
+        ),
+        (
+            Box::new((multivalued, ColumnType::U64)),
+            multivalued_pairs,
+            2,
+        ),
+        (Box::new(computed), multivalued_pairs, 2),
+    ];
+    // The sources must not rely on empty buffers.
+    let mut buffers = ValueSourceBuffers {
+        values: vec![1; 7],
+        doc_ids: vec![2; 7],
+        row_ids: vec![3; 7],
+    };
+    for (mut source, expected_pairs, expected_num_missing) in cases {
+        let expected_values: Vec<u64> = expected_pairs.iter().map(|(_, value)| *value).collect();
+        let mut expected_distinct_pairs: Vec<(DocId, u64)> = expected_pairs.to_vec();
+        expected_distinct_pairs.dedup();
+
+        for _ in 0..2 {
+            let doc_values: DocValues = source
+                .load_block(docs, &mut buffers)
+                .into_distinct_doc_values(None);
+            assert_eq!(
+                doc_values.iter().collect::<Vec<_>>(),
+                expected_distinct_pairs
+            );
+            let loaded: LoadedValues = source.load_values(docs, &mut buffers);
+            assert_eq!(loaded.values, expected_values);
+            assert_eq!(loaded.num_docs_without_value, expected_num_missing);
+        }
+
+        // The values of the `f64` coerced source are converted.
+        let mut f64_source: Box<dyn ValueSource> = source.to_f64();
+        let expected_f64: Vec<u64> = expected_values
+            .iter()
+            .map(|&value| (value as f64).to_u64())
+            .collect();
+        let loaded: LoadedValues = f64_source.load_values(docs, &mut buffers);
+        assert_eq!(loaded.values, expected_f64);
+        assert_eq!(loaded.num_docs_without_value, expected_num_missing);
+    }
+}
+
+#[test]
+fn test_load_block_contiguous_and_gather_match() {
+    let vals: Vec<u64> = (0..200u64).map(|i| i * 7 + 3).collect();
+    let column = full_column(&vals);
+    let mut buffers = ValueSourceBuffers::default();
+    let mut check = |docs: &[DocId]| {
+        let doc_values: DocValues = (&column, ColumnType::U64)
+            .load_block(StrictlySortedU32Slice::try_new(docs).unwrap(), &mut buffers)
+            .into_distinct_doc_values(None);
+        let expected: Vec<(DocId, u64)> =
+            docs.iter().map(|&doc| (doc, vals[doc as usize])).collect();
+        assert_eq!(doc_values.iter().collect::<Vec<_>>(), expected);
+    };
+    // Contiguous block -> get_range fast path.
+    check(&(10..74).collect::<Vec<u32>>());
+    // Non-contiguous block -> get_vals gather path.
+    check(&[0, 5, 9, 100, 199]);
+    // Single doc and full span.
+    check(&[42]);
+    check(&(0..200).collect::<Vec<u32>>());
 }

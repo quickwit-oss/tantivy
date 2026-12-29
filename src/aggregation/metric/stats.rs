@@ -184,6 +184,22 @@ impl IntermediateStats {
         self.min = self.min.min(value);
         self.max = self.max.max(value);
     }
+
+    /// Same as calling [`Self::collect`] `num_values` times with `value`, up to rounding, in
+    /// constant time.
+    #[inline]
+    pub(in crate::aggregation::metric) fn collect_repeated(&mut self, value: f64, num_values: u64) {
+        if num_values == 0 {
+            return;
+        }
+        self.merge_fruits(IntermediateStats {
+            count: num_values,
+            sum: value * num_values as f64,
+            delta: 0.0,
+            min: value,
+            max: value,
+        });
+    }
 }
 
 /// The type of stats aggregation to perform.
@@ -309,14 +325,14 @@ impl<const COLUMN_TYPE_ID: u8> SegmentAggregationCollector
     ) -> crate::Result<()> {
         // Fast path: the caller hands us a single doc, which is the dominant case when a metric
         // sub-agg sits under a high-cardinality bucket agg. Streaming straight from the column
-        // skips the block accessor's buffers entirely.
+        // skips the shared buffers entirely.
         // Only valid without a missing value: `values_for_doc` yields nothing for a doc without a
         // value, so the substitute would be silently dropped.
         // Also only valid over a materialized column: `values_for_doc` is per-document random
         // access, which a computed source cannot offer. Those fall through to the block path
         // below, which is semantically identical.
         // TODO: remove once we fetch all values for all bucket ids in one go
-        if let Some(column_source) = &mut self.column_opt {
+        let loaded: LoadedValues = if let Some(column_source) = &mut self.column_opt {
             if docs.len() == 1 && self.missing_u64.is_none() {
                 collect_stats::<COLUMN_TYPE_ID>(
                     &mut self.buckets[parent_bucket_id as usize],
@@ -325,23 +341,22 @@ impl<const COLUMN_TYPE_ID: u8> SegmentAggregationCollector
                 )?;
                 return Ok(());
             }
-            agg_data.column_block_accessor.fetch_block_with_missing(
-                docs,
-                column_source,
-                self.missing_u64,
-            );
+            column_source.load_values(docs, &mut agg_data.value_source_buffers)
         } else {
-            agg_data.column_block_accessor.fetch_block_with_missing(
-                docs,
-                &mut *self.accessor,
-                self.missing_u64,
-            );
+            self.accessor
+                .load_values(docs, &mut agg_data.value_source_buffers)
+        };
+        let stats: &mut IntermediateStats = &mut self.buckets[parent_bucket_id as usize];
+        collect_stats_slice::<COLUMN_TYPE_ID>(stats, loaded.values, self.is_number_or_date_type);
+        if let Some(missing_u64) = self.missing_u64 {
+            // For the other types, we ignore the value and only record that we got something.
+            let missing: f64 = if self.is_number_or_date_type {
+                convert_to_f64::<COLUMN_TYPE_ID>(missing_u64)
+            } else {
+                0.0
+            };
+            stats.collect_repeated(missing, loaded.num_docs_without_value as u64);
         }
-        collect_stats_slice::<COLUMN_TYPE_ID>(
-            &mut self.buckets[parent_bucket_id as usize],
-            agg_data.column_block_accessor.values(),
-            self.is_number_or_date_type,
-        );
 
         Ok(())
     }
@@ -491,6 +506,25 @@ mod tests {
     use crate::query::{AllQuery, TermQuery};
     use crate::schema::{IndexRecordOption, Schema, FAST};
     use crate::{Index, IndexWriter, Term};
+
+    #[test]
+    fn test_collect_repeated() {
+        for num_values in [0, 1, 7, 64] {
+            for value in [-1.5, 0.0, 3.0, 0.1] {
+                let mut expected = super::IntermediateStats::default();
+                expected.collect(2.0);
+                let mut stats = expected;
+                for _ in 0..num_values {
+                    expected.collect(value);
+                }
+                stats.collect_repeated(value, num_values);
+                assert_eq!(stats.count, expected.count);
+                assert_eq!(stats.min, expected.min);
+                assert_eq!(stats.max, expected.max);
+                assert!((stats.sum - expected.sum).abs() < 1e-9);
+            }
+        }
+    }
 
     #[test]
     fn test_collect_stats_slice_keeps_lane_compensation() {

@@ -231,6 +231,11 @@ impl PercentilesCollector {
         self.sketch.add(val);
     }
 
+    /// Same as calling [`Self::collect`] `num_values` times with `val`, in constant time.
+    fn collect_repeated(&mut self, val: f64, num_values: u64) {
+        self.sketch.add_with_count(val, num_values);
+    }
+
     /// Encode the underlying DDSketch to Java-compatible binary format
     /// for cross-language serialization with Java consumers.
     pub fn to_sketch_bytes(&self) -> Vec<u8> {
@@ -291,16 +296,19 @@ impl SegmentAggregationCollector for SegmentPercentilesCollector {
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let percentiles = &mut self.buckets[parent_bucket_id as usize];
-        agg_data.column_block_accessor.fetch_block_with_missing(
-            docs,
-            &mut *self.accessor,
-            self.missing_u64,
-        );
-
         let field_type = self.accessor.column_type();
-        for val in agg_data.column_block_accessor.iter_vals() {
+        let loaded: LoadedValues = self
+            .accessor
+            .load_values(docs, &mut agg_data.value_source_buffers);
+        for &val in loaded.values.iter() {
             let val1 = f64_from_fastfield_u64(val, field_type);
             percentiles.collect(val1);
+        }
+        if let Some(missing_u64) = self.missing_u64 {
+            percentiles.collect_repeated(
+                f64_from_fastfield_u64(missing_u64, field_type),
+                loaded.num_docs_without_value as u64,
+            );
         }
 
         Ok(())
@@ -356,6 +364,24 @@ mod tests {
     use crate::query::AllQuery;
     use crate::schema::{Schema, FAST};
     use crate::{assert_nearly_equals, Index};
+
+    #[test]
+    fn test_collect_repeated() {
+        for value in [-4.0, 0.0, 5.0] {
+            let mut expected = super::PercentilesCollector::new();
+            let mut percentiles = super::PercentilesCollector::new();
+            for initial_value in [1.0, 2.0, 100.0] {
+                expected.collect(initial_value);
+                percentiles.collect(initial_value);
+            }
+            for _ in 0..10 {
+                expected.collect(value);
+            }
+            percentiles.collect_repeated(value, 0);
+            percentiles.collect_repeated(value, 10);
+            assert_eq!(percentiles.to_sketch_bytes(), expected.to_sketch_bytes());
+        }
+    }
 
     #[test]
     fn test_aggregation_percentiles_empty_index() -> crate::Result<()> {

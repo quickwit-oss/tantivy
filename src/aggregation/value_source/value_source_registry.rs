@@ -66,6 +66,7 @@ impl ValueSourceRegistry {
 mod tests {
     use super::*;
     use crate::aggregation::value_source::tests::ConstantProvider;
+    use crate::aggregation::value_source::{DocValueBlock, ValueSourceBuffers};
     use crate::schema::Schema;
 
     #[test]
@@ -123,12 +124,10 @@ mod tests {
             .for_segment(searcher.segment_reader(0u32), None)
             .unwrap()
             .unwrap();
-        let mut values = Vec::new();
-        let mut doc_ids = Vec::new();
-        let mut row_ids = Vec::new();
+        let mut buffers = ValueSourceBuffers::default();
         let docs = common::StrictlySortedU32Slice::try_new(&[1u32]).unwrap();
-        value_source.load_block(docs, &mut values, &mut doc_ids, &mut row_ids);
-        assert!(doc_ids.is_empty());
-        assert_eq!(&values, &[2u64]);
+        let block = value_source.load_block(docs, &mut buffers);
+        assert!(matches!(block, DocValueBlock::Full { .. }));
+        assert_eq!(&buffers.values, &[2u64]);
     }
 }

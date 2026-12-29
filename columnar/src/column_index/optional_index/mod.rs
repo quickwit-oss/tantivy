@@ -333,7 +333,20 @@ impl OptionalIndex {
         // in the middle of the batch.
         doc_ids_out.reserve(doc_ids.len());
         row_ids_out.reserve(doc_ids.len());
+        self.for_each_rank_if_exists(doc_ids, |doc_id, row_id| {
+            doc_ids_out.push(doc_id);
+            row_ids_out.push(row_id);
+        });
+    }
 
+    /// Calls `collect(doc_id, row_id)` for each doc of `doc_ids` that has a value, in the order of
+    /// `doc_ids`.
+    #[inline]
+    pub(crate) fn for_each_rank_if_exists(
+        &self,
+        doc_ids: StrictlySortedU32Slice<'_>,
+        mut collect: impl FnMut(DocId, RowId),
+    ) {
         let mut block_doc_start = 0usize;
         while block_doc_start < doc_ids.len() {
             let block_id = row_addr_from_row_id(doc_ids[block_doc_start]).block_id;
@@ -352,8 +365,10 @@ impl OptionalIndex {
                         .iter()
                         .map(|doc_id| row_addr_from_row_id(*doc_id).in_block_row_id),
                     |in_block_doc_id, in_block_row_id| {
-                        doc_ids_out.push(block_doc_id_start + in_block_doc_id as u32);
-                        row_ids_out.push(row_id_start + in_block_row_id as u32);
+                        collect(
+                            block_doc_id_start + in_block_doc_id as u32,
+                            row_id_start + in_block_row_id as u32,
+                        );
                     },
                 );
             }

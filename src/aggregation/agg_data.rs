@@ -29,7 +29,7 @@ use crate::aggregation::segment_agg_result::{
     GenericSegmentAggregationResultsCollector, SegmentAggregationCollector,
 };
 use crate::aggregation::{
-    f64_to_fastfield_u64, AggContextParams, ColumnBlockAccessor, Key, ValueSource,
+    f64_to_fastfield_u64, AggContextParams, Key, ValueSource, ValueSourceBuffers,
     ValueSourceRegistry,
 };
 use crate::{SegmentOrdinal, SegmentReader};
@@ -37,15 +37,15 @@ use crate::{SegmentOrdinal, SegmentReader};
 /// Shared state passed to the collectors during collection on a segment.
 pub struct AggregationsSegmentCtx {
     pub(crate) context: AggContextParams,
-    /// Scratch buffers shared by all of the collectors of the tree, to load a block of values.
-    pub(crate) column_block_accessor: ColumnBlockAccessor,
+    /// Buffers shared by all of the collectors of the tree, to load a block of values.
+    pub(crate) value_source_buffers: ValueSourceBuffers,
 }
 
 impl AggregationsSegmentCtx {
     pub(crate) fn new(context: AggContextParams) -> Self {
         AggregationsSegmentCtx {
             context,
-            column_block_accessor: ColumnBlockAccessor::default(),
+            value_source_buffers: ValueSourceBuffers::default(),
         }
     }
 }

@@ -1,6 +1,6 @@
 //! The value sources of a jitexpr expression on a segment.
 
-use columnar::{Cardinality, ColumnIndex, ColumnType, MonotonicallyMappableToU64, RowId};
+use columnar::{ColumnIndex, ColumnType, MonotonicallyMappableToU64};
 use common::{StrictlySortedU32Slice, VersatileBuffer};
 use jitexpr::compile::CompiledFnCtx;
 use jitexpr::types::{VarType, VariableValue};
@@ -8,7 +8,9 @@ use jitexpr::types::{VarType, VariableValue};
 use super::dynamic_term_dictionary::DynamicTermDictionary;
 use super::input_column::{DictionaryEncodedValues, InputColumn};
 use crate::aggregation::f64_from_fastfield_u64;
-use crate::aggregation::value_source::{coerce_to_f64, ValueSource, ValueSourceDictionary};
+use crate::aggregation::value_source::{
+    coerce_to_f64, DocValueBlock, ValueSource, ValueSourceBuffers, ValueSourceDictionary,
+};
 use crate::DocId;
 
 /// Maximum input dictionary size eligible for per-term-ord memoization ([`TermOrdResults`]).
@@ -271,15 +273,16 @@ impl ValueSource for JitExprValueSource {
         self.column_type
     }
 
-    fn load_block(
+    fn load_block<'a>(
         &mut self,
-        docs: StrictlySortedU32Slice<'_>,
-        values: &mut Vec<u64>,
-        docids: &mut Vec<DocId>,
-        _row_ids: &mut Vec<RowId>,
-    ) -> Cardinality {
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> DocValueBlock<'a> {
+        let ValueSourceBuffers {
+            values, doc_ids, ..
+        } = buffers;
         values.clear();
-        docids.clear();
+        doc_ids.clear();
         let JitExprValueSource {
             compiled_fn,
             inputs,
@@ -300,7 +303,7 @@ impl ValueSource for JitExprValueSource {
                     });
                     if let Some(value) = value_opt {
                         values.push(value);
-                        docids.push(doc);
+                        doc_ids.push(doc);
                     }
                 }
             }
@@ -323,16 +326,20 @@ impl ValueSource for JitExprValueSource {
                         unsafe { encode_result(result, result_type, term_dictionary) };
                     if let Some(value) = value_opt {
                         values.push(value);
-                        docids.push(doc);
+                        doc_ids.push(doc);
                     }
                 }
             }
         }
         if values.len() == docs.len() {
             // Each doc has exactly one value, in the order of `docs`.
-            Cardinality::Full
+            DocValueBlock::Full { docs, values }
         } else {
-            Cardinality::Optional
+            DocValueBlock::Optional {
+                requested_docs: docs,
+                docs: doc_ids,
+                values,
+            }
         }
     }
 
@@ -410,16 +417,15 @@ impl ValueSource for ConstantValueSource {
         self.column_type
     }
 
-    fn load_block(
+    fn load_block<'a>(
         &mut self,
-        docs: StrictlySortedU32Slice<'_>,
-        values: &mut Vec<u64>,
-        _docids: &mut Vec<DocId>,
-        _row_ids: &mut Vec<RowId>,
-    ) -> Cardinality {
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> DocValueBlock<'a> {
+        let values: &'a mut Vec<u64> = &mut buffers.values;
         values.clear();
         values.resize(docs.len(), self.value);
-        Cardinality::Full
+        DocValueBlock::Full { docs, values }
     }
 
     fn to_f64(mut self: Box<Self>) -> Box<dyn ValueSource> {
@@ -467,6 +473,8 @@ unsafe fn encode_result(
 
 #[cfg(test)]
 mod tests {
+    use columnar::Cardinality;
+
     use super::*;
     use crate::aggregation::jitexpr_value_source::{
         JitExprSegmentSource, JitExprValueSourceProvider,
@@ -511,19 +519,14 @@ mod tests {
         source: &mut dyn ValueSource,
         docs: &[DocId],
     ) -> (Cardinality, Vec<u64>, Vec<DocId>) {
-        let mut values = Vec::new();
-        let mut docids = Vec::new();
-        let mut row_ids = Vec::new();
-        let cardinality = source.load_block(
-            StrictlySortedU32Slice::try_new(docs).unwrap(),
-            &mut values,
-            &mut docids,
-            &mut row_ids,
-        );
-        if cardinality.is_full() {
-            docids.clear();
-        }
-        (cardinality, values, docids)
+        let mut buffers = ValueSourceBuffers::default();
+        let block = source.load_block(StrictlySortedU32Slice::try_new(docs).unwrap(), &mut buffers);
+        let cardinality = match block {
+            DocValueBlock::Full { .. } => Cardinality::Full,
+            DocValueBlock::Optional { .. } => Cardinality::Optional,
+            DocValueBlock::Multivalued { .. } => Cardinality::Multivalued,
+        };
+        (cardinality, buffers.values, buffers.doc_ids)
     }
 
     fn terms(source: &dyn ValueSource, term_ords: &[u64]) -> Vec<String> {
