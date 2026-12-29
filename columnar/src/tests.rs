@@ -775,6 +775,7 @@ proptest! {
                     assert_column_values(col, expected_col_values),
                 DynamicColumn::DateTime(col) =>
                     assert_column_values(col, expected_col_values),
+                DynamicColumn::UniqueId(_) => unreachable!(),
                 DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(col)) =>
                     assert_bytes_column_values(col, expected_col_values, false),
                 DynamicColumn::Str(StrColumn::DictionaryEncoded(col)) =>
@@ -825,6 +826,7 @@ proptest! {
                         assert_column_values(col, expected_col_values),
                     DynamicColumn::DateTime(col) =>
                         assert_column_values(col, expected_col_values),
+                    DynamicColumn::UniqueId(_) => unreachable!(),
                     DynamicColumn::Bytes(BytesColumn::DictionaryEncoded(col)) =>
                         assert_bytes_column_values(col, expected_col_values, false),
                     DynamicColumn::Str(StrColumn::DictionaryEncoded(col)) =>

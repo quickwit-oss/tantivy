@@ -3,6 +3,7 @@ mod dictionary_encoded;
 mod plain;
 mod serialize;
 mod str_and_bytes;
+mod unique_id;
 
 use std::fmt::{self, Debug};
 use std::io::Write;
@@ -25,6 +26,8 @@ pub use serialize::{
     serialize_column_mappable_to_u128,
 };
 pub use str_and_bytes::{BytesColumn, StrColumn};
+pub(crate) use unique_id::serialize_generated_unique_id_column;
+pub use unique_id::{open_column_unique_id, serialize_column_unique_id};
 
 use crate::column_index::{ColumnIndex, Set};
 use crate::column_values::monotonic_mapping::StrictlyMonotonicMappingToInternal;

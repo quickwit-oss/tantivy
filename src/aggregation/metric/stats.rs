@@ -238,6 +238,7 @@ pub(crate) fn build_segment_stats_collector(
         ColumnType::Bytes => Ok(create_collector::<{ ColumnType::Bytes as u8 }>(req)),
         ColumnType::Str => Ok(create_collector::<{ ColumnType::Str as u8 }>(req)),
         ColumnType::IpAddr => Ok(create_collector::<{ ColumnType::IpAddr as u8 }>(req)),
+        ColumnType::UniqueId => Ok(create_collector::<{ ColumnType::UniqueId as u8 }>(req)),
     }
 }
 

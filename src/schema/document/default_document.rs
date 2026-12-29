@@ -96,6 +96,11 @@ impl CompactDoc {
         self.add_leaf_field_value(field, value);
     }
 
+    /// Add a [`UniqueId`](crate::UniqueId) field
+    pub fn add_unique_id(&mut self, field: Field, value: crate::UniqueId) {
+        self.add_leaf_field_value(field, value);
+    }
+
     /// Add a i64 field
     pub fn add_i64(&mut self, field: Field, value: i64) {
         self.add_leaf_field_value(field, value);
@@ -268,6 +273,7 @@ impl CompactDoc {
                 write_into(&mut self.node_data, date.into_timestamp_nanos())
             }
             ReferenceValueLeaf::IpAddr(num) => write_into(&mut self.node_data, num.to_u128()),
+            ReferenceValueLeaf::UniqueId(num) => write_into(&mut self.node_data, num),
             ReferenceValueLeaf::PreTokStr(pre_tok) => write_into(&mut self.node_data, *pre_tok),
         };
         ValueAddr { type_id, val_addr }
@@ -479,6 +485,11 @@ impl<'a> CompactDocValue<'a> {
                 .read_from::<u128>(addr)
                 .map(|num| ReferenceValueLeaf::IpAddr(Ipv6Addr::from_u128(num)))
                 .map(Into::into),
+            ValueType::UniqueId => self
+                .container
+                .read_from::<crate::UniqueId>(addr)
+                .map(ReferenceValueLeaf::UniqueId)
+                .map(Into::into),
             ValueType::PreTokStr => self
                 .container
                 .read_from::<PreTokenizedString>(addr)
@@ -565,6 +576,8 @@ pub enum ValueType {
     Array = 12,
     /// Opaque payload of a plugin-defined custom field.
     Custom = 13,
+    /// 128-bit unique document identifier.
+    UniqueId = 14,
 }
 
 impl BinarySerializable for ValueType {
@@ -575,7 +588,7 @@ impl BinarySerializable for ValueType {
 
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<Self> {
         let num = u8::deserialize(reader)?;
-        let type_id = if (0..=13).contains(&num) {
+        let type_id = if (0..=14).contains(&num) {
             unsafe { std::mem::transmute::<u8, ValueType>(num) }
         } else {
             return Err(io::Error::new(
@@ -607,6 +620,7 @@ impl<'a> From<&ReferenceValueLeaf<'a>> for ValueType {
             ReferenceValueLeaf::Bool(_) => ValueType::Bool,
             ReferenceValueLeaf::Date(_) => ValueType::Date,
             ReferenceValueLeaf::IpAddr(_) => ValueType::IpAddr,
+            ReferenceValueLeaf::UniqueId(_) => ValueType::UniqueId,
             ReferenceValueLeaf::PreTokStr(_) => ValueType::PreTokStr,
             ReferenceValueLeaf::Facet(_) => ValueType::Facet,
             ReferenceValueLeaf::Bytes(_) => ValueType::Bytes,

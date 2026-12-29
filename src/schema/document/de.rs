@@ -123,6 +123,9 @@ pub trait ValueDeserializer<'de> {
     /// Attempts to deserialize an IP address value from the deserializer.
     fn deserialize_ip_address(self) -> Result<Ipv6Addr, DeserializeError>;
 
+    /// Attempts to deserialize a [`UniqueId`](crate::UniqueId) value from the deserializer.
+    fn deserialize_unique_id(self) -> Result<crate::UniqueId, DeserializeError>;
+
     /// Attempts to deserialize a bool value from the deserializer.
     fn deserialize_bool(self) -> Result<bool, DeserializeError>;
 
@@ -155,6 +158,8 @@ pub enum ValueType {
     Bytes,
     /// A IP address value.
     IpAddr,
+    /// A 128-bit unique document identifier.
+    UniqueId,
     /// A boolean value.
     Bool,
     /// A pre-tokenized string value.
@@ -223,6 +228,12 @@ pub trait ValueVisitor {
     /// Called when the deserializer visits an IP address value.
     fn visit_ip_address(&self, _val: Ipv6Addr) -> Result<Self::Value, DeserializeError> {
         Err(DeserializeError::UnsupportedType(ValueType::IpAddr))
+    }
+
+    #[inline]
+    /// Called when the deserializer visits a [`UniqueId`](crate::UniqueId) value.
+    fn visit_unique_id(&self, _val: crate::UniqueId) -> Result<Self::Value, DeserializeError> {
+        Err(DeserializeError::UnsupportedType(ValueType::UniqueId))
     }
 
     #[inline]
@@ -391,6 +402,7 @@ where R: Read
                 }
             }
             type_codes::IP_CODE => ValueType::IpAddr,
+            type_codes::UNIQUE_ID_CODE => ValueType::UniqueId,
             type_codes::NULL_CODE => ValueType::Null,
             type_codes::ARRAY_CODE => ValueType::Array,
             type_codes::OBJECT_CODE => ValueType::Object,
@@ -484,6 +496,12 @@ where R: Read
             .map_err(DeserializeError::from)
     }
 
+    fn deserialize_unique_id(self) -> Result<crate::UniqueId, DeserializeError> {
+        self.validate_type(ValueType::UniqueId)?;
+        <crate::UniqueId as BinarySerializable>::deserialize(self.reader)
+            .map_err(DeserializeError::from)
+    }
+
     fn deserialize_bool(self) -> Result<bool, DeserializeError> {
         self.validate_type(ValueType::Bool)?;
         <bool as BinarySerializable>::deserialize(self.reader).map_err(DeserializeError::from)
@@ -530,6 +548,10 @@ where R: Read
             ValueType::IpAddr => {
                 let val = self.deserialize_ip_address()?;
                 visitor.visit_ip_address(val)
+            }
+            ValueType::UniqueId => {
+                let val = self.deserialize_unique_id()?;
+                visitor.visit_unique_id(val)
             }
             ValueType::Bool => {
                 let val = self.deserialize_bool()?;
@@ -732,6 +754,14 @@ impl ValueDeserialize for Ipv6Addr {
     fn deserialize<'de, D>(deserializer: D) -> Result<Self, DeserializeError>
     where D: ValueDeserializer<'de> {
         deserializer.deserialize_ip_address()
+    }
+}
+
+impl ValueDeserialize for crate::UniqueId {
+    #[inline]
+    fn deserialize<'de, D>(deserializer: D) -> Result<Self, DeserializeError>
+    where D: ValueDeserializer<'de> {
+        deserializer.deserialize_unique_id()
     }
 }
 

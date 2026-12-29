@@ -64,6 +64,12 @@ pub trait Value<'a>: Send + Sync + Debug {
     }
 
     #[inline]
+    /// If the Value is a `UniqueId`, returns the associated `UniqueId`. Returns None otherwise.
+    fn as_unique_id(&self) -> Option<crate::UniqueId> {
+        self.as_leaf().and_then(|leaf| leaf.as_unique_id())
+    }
+
+    #[inline]
     /// If the Value is a bool, returns the associated bool. Returns None otherwise.
     fn as_bool(&self) -> Option<bool> {
         self.as_leaf().and_then(|leaf| leaf.as_bool())
@@ -138,6 +144,8 @@ pub enum ReferenceValueLeaf<'a> {
     Bytes(&'a [u8]),
     /// IpV6 Address. Internally there is no IpV4, it needs to be converted to `Ipv6Addr`.
     IpAddr(Ipv6Addr),
+    /// 128-bit unique document identifier.
+    UniqueId(crate::UniqueId),
     /// Bool value
     Bool(bool),
     /// Pre-tokenized str type,
@@ -203,6 +211,13 @@ impl From<Ipv6Addr> for ReferenceValueLeaf<'_> {
     }
 }
 
+impl From<crate::UniqueId> for ReferenceValueLeaf<'_> {
+    #[inline]
+    fn from(value: crate::UniqueId) -> Self {
+        ReferenceValueLeaf::UniqueId(value)
+    }
+}
+
 impl From<PreTokenizedString> for ReferenceValueLeaf<'_> {
     #[inline]
     fn from(val: PreTokenizedString) -> Self {
@@ -224,6 +239,9 @@ impl<'a, T: Value<'a> + ?Sized> From<ReferenceValueLeaf<'a>> for ReferenceValue<
             ReferenceValueLeaf::Bytes(val) => ReferenceValue::Leaf(ReferenceValueLeaf::Bytes(val)),
             ReferenceValueLeaf::IpAddr(val) => {
                 ReferenceValue::Leaf(ReferenceValueLeaf::IpAddr(val))
+            }
+            ReferenceValueLeaf::UniqueId(val) => {
+                ReferenceValue::Leaf(ReferenceValueLeaf::UniqueId(val))
             }
             ReferenceValueLeaf::Bool(val) => ReferenceValue::Leaf(ReferenceValueLeaf::Bool(val)),
             ReferenceValueLeaf::PreTokStr(val) => {
@@ -297,6 +315,16 @@ impl<'a> ReferenceValueLeaf<'a> {
     /// If the Value is a IP address, returns the associated IP. Returns None otherwise.
     pub fn as_ip_addr(&self) -> Option<Ipv6Addr> {
         if let Self::IpAddr(val) = self {
+            Some(*val)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    /// If the Value is a `UniqueId`, returns the associated `UniqueId`. Returns None otherwise.
+    pub fn as_unique_id(&self) -> Option<crate::UniqueId> {
+        if let Self::UniqueId(val) = self {
             Some(*val)
         } else {
             None
@@ -431,6 +459,12 @@ where V: Value<'a>
     /// If the Value is a IP address, returns the associated IP. Returns None otherwise.
     pub fn as_ip_addr(&self) -> Option<Ipv6Addr> {
         self.as_leaf().and_then(|leaf| leaf.as_ip_addr())
+    }
+
+    #[inline]
+    /// If the Value is a `UniqueId`, returns the associated `UniqueId`. Returns None otherwise.
+    pub fn as_unique_id(&self) -> Option<crate::UniqueId> {
+        self.as_leaf().and_then(|leaf| leaf.as_unique_id())
     }
 
     #[inline]

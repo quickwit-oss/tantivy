@@ -39,6 +39,7 @@ pub(crate) enum ColumnTypeCategory {
     Bool,
     IpAddr,
     DateTime,
+    UniqueId,
 }
 
 impl From<ColumnType> for ColumnTypeCategory {
@@ -52,6 +53,7 @@ impl From<ColumnType> for ColumnTypeCategory {
             ColumnType::Bool => ColumnTypeCategory::Bool,
             ColumnType::IpAddr => ColumnTypeCategory::IpAddr,
             ColumnType::DateTime => ColumnTypeCategory::DateTime,
+            ColumnType::UniqueId => ColumnTypeCategory::UniqueId,
         }
     }
 }
@@ -213,7 +215,10 @@ fn dynamic_column_to_u64_monotonic(dynamic_column: DynamicColumn) -> Option<Colu
         DynamicColumn::U64(column) => Some(column.to_u64_monotonic()),
         DynamicColumn::F64(column) => Some(column.to_u64_monotonic()),
         DynamicColumn::DateTime(column) => Some(column.to_u64_monotonic()),
-        DynamicColumn::IpAddr(_) | DynamicColumn::Bytes(_) | DynamicColumn::Str(_) => None,
+        DynamicColumn::IpAddr(_)
+        | DynamicColumn::UniqueId(_)
+        | DynamicColumn::Bytes(_)
+        | DynamicColumn::Str(_) => None,
     }
 }
 
@@ -232,6 +237,7 @@ fn merge_key_code(column_type_category: ColumnTypeCategory, codec: StrColumnCode
         ColumnTypeCategory::Bool => ColumnTypeAndCodec::Bool,
         ColumnTypeCategory::IpAddr => ColumnTypeAndCodec::IpAddr,
         ColumnTypeCategory::DateTime => ColumnTypeAndCodec::DateTime,
+        ColumnTypeCategory::UniqueId => ColumnTypeAndCodec::UniqueId,
     };
     column_type_and_codec.to_code()
 }
@@ -302,6 +308,38 @@ fn merge_column(
             };
 
             serialize_column_mappable_to_u128(merged_column_index, &merge_column_values, wrt)?;
+        }
+        ColumnTypeAndCodec::UniqueId => {
+            let mut column_indexes: Vec<ColumnIndex> = Vec::with_capacity(columns_to_merge.len());
+            let mut column_values: Vec<Option<Arc<dyn ColumnValues<crate::UniqueId>>>> =
+                Vec::with_capacity(columns_to_merge.len());
+            for (i, dynamic_column_opt) in columns_to_merge.into_iter().enumerate() {
+                if let Some(DynamicColumn::UniqueId(Column { index: idx, values })) =
+                    dynamic_column_opt
+                {
+                    column_indexes.push(idx);
+                    column_values.push(Some(values));
+                } else {
+                    column_indexes.push(ColumnIndex::Empty {
+                        num_docs: num_docs_per_column[i],
+                    });
+                    column_values.push(None);
+                }
+            }
+
+            let merged_column_index =
+                crate::column_index::merge_column_index(&column_indexes[..], merge_row_order);
+            let merge_column_values = MergedColumnValues {
+                column_indexes: &column_indexes[..],
+                column_values: &column_values,
+                merge_row_order,
+            };
+
+            crate::column::serialize_column_unique_id(
+                merged_column_index,
+                &merge_column_values,
+                wrt,
+            )?;
         }
         #[cfg(feature = "plain_codec")]
         ColumnTypeAndCodec::Bytes(StrColumnCodec::Plain)
@@ -638,6 +676,7 @@ fn min_max_if_numerical(column: &DynamicColumn) -> Option<(NumericalValue, Numer
         DynamicColumn::Bool(_)
         | DynamicColumn::IpAddr(_)
         | DynamicColumn::DateTime(_)
+        | DynamicColumn::UniqueId(_)
         | DynamicColumn::Bytes(_)
         | DynamicColumn::Str(_) => None,
     }

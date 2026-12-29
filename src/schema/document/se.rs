@@ -126,6 +126,9 @@ where W: Write
                 ReferenceValueLeaf::IpAddr(val) => {
                     self.serialize_with_type_code(type_codes::IP_CODE, &val.to_u128())
                 }
+                ReferenceValueLeaf::UniqueId(val) => {
+                    self.serialize_with_type_code(type_codes::UNIQUE_ID_CODE, &val)
+                }
                 ReferenceValueLeaf::Bool(val) => {
                     self.serialize_with_type_code(type_codes::BOOL_CODE, &val)
                 }

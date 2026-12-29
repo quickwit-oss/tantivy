@@ -155,6 +155,18 @@ impl SymbolValue for Ipv6Addr {
     }
 }
 
+impl SymbolValue for common::UniqueId {
+    fn serialize(self, buffer: &mut [u8]) -> u8 {
+        buffer[0..16].copy_from_slice(&self.to_u128().to_le_bytes());
+        16
+    }
+
+    fn deserialize(bytes: &[u8]) -> Self {
+        let octets: [u8; 16] = bytes[0..16].try_into().unwrap();
+        common::UniqueId::from_u128(u128::from_le_bytes(octets))
+    }
+}
+
 #[derive(Default)]
 struct MiniBuffer {
     pub bytes: [u8; 17],

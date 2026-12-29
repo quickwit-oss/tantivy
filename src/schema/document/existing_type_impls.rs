@@ -185,6 +185,14 @@ impl<'a> Value<'a> for &'a Ipv6Addr {
         ReferenceValue::Leaf(ReferenceValueLeaf::IpAddr(**self))
     }
 }
+impl<'a> Value<'a> for &'a crate::UniqueId {
+    type ArrayIter = Empty<&'a crate::UniqueId>;
+    type ObjectIter = Empty<(&'a str, &'a crate::UniqueId)>;
+    #[inline]
+    fn as_value(&self) -> ReferenceValue<'a, Self> {
+        ReferenceValue::Leaf(ReferenceValueLeaf::UniqueId(**self))
+    }
+}
 impl<'a> Value<'a> for &'a PreTokenizedString {
     type ArrayIter = Empty<&'a PreTokenizedString>;
     type ObjectIter = Empty<(&'a str, &'a PreTokenizedString)>;

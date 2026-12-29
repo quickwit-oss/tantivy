@@ -176,6 +176,7 @@ pub(crate) fn value_type_to_column_type(typ: Type) -> Option<ColumnType> {
         Type::Facet => Some(ColumnType::Str),
         Type::Bytes => Some(ColumnType::Bytes),
         Type::IpAddr => Some(ColumnType::IpAddr),
+        Type::UniqueId => Some(ColumnType::UniqueId),
         Type::Json => None,
         Type::Custom => None,
     }

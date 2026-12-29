@@ -133,6 +133,7 @@ impl Weight for FastFieldRangeWeight {
                 | Type::Bytes
                 | Type::Json
                 | Type::IpAddr
+                | Type::UniqueId
                 | Type::Custom => Err(crate::TantivyError::InvalidArgument(format!(
                     "unsupported value bytes type in json term value_bytes {:?}",
                     term_value.typ()
@@ -158,6 +159,30 @@ impl Weight for FastFieldRangeWeight {
                 ip_addr_column.max_value(),
             );
             let docset = RangeDocSet::new(value_range, ip_addr_column);
+            Ok(Box::new(ConstScorer::new(docset, boost)))
+        } else if field_type.value_type() == Type::UniqueId {
+            let parse_unique_id = |term: &Term| {
+                term.value().as_unique_id().ok_or_else(|| {
+                    crate::TantivyError::InvalidArgument("Expected UniqueId".to_string())
+                })
+            };
+            let bounds: BoundsRange<crate::UniqueId> =
+                self.bounds.map_bound_res(parse_unique_id)?;
+
+            let Some(uid_column): Option<Column<crate::UniqueId>> =
+                reader.fast_fields().column_opt(&field_name)?
+            else {
+                return Ok(Box::new(EmptyScorer));
+            };
+            let Some(value_range) = bound_range_inclusive_unique_id(
+                &bounds.lower_bound,
+                &bounds.upper_bound,
+                uid_column.min_value(),
+                uid_column.max_value(),
+            ) else {
+                return Ok(Box::new(EmptyScorer));
+            };
+            let docset = RangeDocSet::new(value_range, uid_column);
             Ok(Box::new(ConstScorer::new(docset, boost)))
         } else if field_type.is_str() {
             let Some(str_dict_column): Option<DictionaryEncodedStrColumn> =
@@ -459,7 +484,7 @@ fn search_on_u64_ff(
 pub(crate) fn maps_to_u64_fastfield(typ: Type) -> bool {
     match typ {
         Type::U64 | Type::I64 | Type::F64 | Type::Bool | Type::Date => true,
-        Type::IpAddr => false,
+        Type::IpAddr | Type::UniqueId => false,
         Type::Str | Type::Facet | Type::Bytes | Type::Json | Type::Custom => false,
     }
 }
@@ -482,6 +507,79 @@ fn bound_range_inclusive_ip(
         Bound::Unbounded => max_value,
     };
     start_value..=end_value
+}
+
+fn bound_range_inclusive_unique_id(
+    lower_bound: &Bound<crate::UniqueId>,
+    upper_bound: &Bound<crate::UniqueId>,
+    min_value: crate::UniqueId,
+    max_value: crate::UniqueId,
+) -> Option<RangeInclusive<crate::UniqueId>> {
+    let start_value = match lower_bound {
+        Bound::Included(v) => *v,
+        Bound::Excluded(v) => v.checked_add(1)?,
+        Bound::Unbounded => min_value,
+    };
+    let end_value = match upper_bound {
+        Bound::Included(v) => *v,
+        Bound::Excluded(v) => v.checked_sub(1)?,
+        Bound::Unbounded => max_value,
+    };
+    (start_value <= end_value).then_some(start_value..=end_value)
+}
+
+#[cfg(test)]
+mod unique_id_bound_tests {
+    use super::*;
+
+    #[test]
+    fn test_bound_range_inclusive_unique_id_edge_cases() {
+        assert_eq!(
+            bound_range_inclusive_unique_id(
+                &Bound::Excluded(crate::UniqueId::from_u128(u128::MAX)),
+                &Bound::Unbounded,
+                crate::UniqueId::from_u128(0),
+                crate::UniqueId::from_u128(u128::MAX)
+            ),
+            None
+        );
+        assert_eq!(
+            bound_range_inclusive_unique_id(
+                &Bound::Unbounded,
+                &Bound::Excluded(crate::UniqueId::from_u128(0)),
+                crate::UniqueId::from_u128(0),
+                crate::UniqueId::from_u128(u128::MAX)
+            ),
+            None
+        );
+        assert_eq!(
+            bound_range_inclusive_unique_id(
+                &Bound::Included(crate::UniqueId::from_u128(20)),
+                &Bound::Included(crate::UniqueId::from_u128(10)),
+                crate::UniqueId::from_u128(0),
+                crate::UniqueId::from_u128(100)
+            ),
+            None
+        );
+        assert_eq!(
+            bound_range_inclusive_unique_id(
+                &Bound::Excluded(crate::UniqueId::from_u128(10)),
+                &Bound::Excluded(crate::UniqueId::from_u128(20)),
+                crate::UniqueId::from_u128(0),
+                crate::UniqueId::from_u128(100)
+            ),
+            Some(crate::UniqueId::from_u128(11)..=crate::UniqueId::from_u128(19))
+        );
+        assert_eq!(
+            bound_range_inclusive_unique_id(
+                &Bound::Unbounded,
+                &Bound::Unbounded,
+                crate::UniqueId::from_u128(5),
+                crate::UniqueId::from_u128(50)
+            ),
+            Some(crate::UniqueId::from_u128(5)..=crate::UniqueId::from_u128(50))
+        );
+    }
 }
 
 // Returns None, if the range cannot be converted to a inclusive range (which equals to a empty

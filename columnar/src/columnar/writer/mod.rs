@@ -3,14 +3,14 @@ mod column_writers;
 mod serializer;
 mod value_index;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::Ipv6Addr;
 
 use column_operation::ColumnOperation;
 pub(crate) use column_writers::CompatibleNumericalTypes;
-use common::CountingWriter;
 use common::json_path_writer::JSON_END_OF_PATH;
+use common::{CountingWriter, UniqueId};
 pub(crate) use serializer::ColumnarSerializer;
 use stacker::{Addr, ArenaHashMap, ExpUnrolledLinkedList, MemoryArena};
 
@@ -33,6 +33,7 @@ struct SpareBuffers {
     value_index_builders: PreallocatedIndexBuilders,
     u64_values: Vec<u64>,
     ip_addr_values: Vec<Ipv6Addr>,
+    unique_id_values: Vec<UniqueId>,
     #[cfg(feature = "plain_codec")]
     plain_value_spans: Vec<PlainValueSpan>,
 }
@@ -56,9 +57,13 @@ pub struct ColumnarWriter {
     datetime_field_hash_map: ArenaHashMap,
     bool_field_hash_map: ArenaHashMap,
     ip_addr_field_hash_map: ArenaHashMap,
+    // Lazily initialized to avoid allocating a 1 MiB MemoryArena page when no UniqueId column is
+    // used.
+    unique_id_field_hash_map: Option<ArenaHashMap>,
     bytes_field_hash_map: ArenaHashMap,
     str_field_hash_map: ArenaHashMap,
     generated_tie_breaker_columns: HashSet<Vec<u8>>,
+    generated_unique_id_columns: HashMap<Vec<u8>, UniqueId>,
     arena: MemoryArena,
     // Dictionaries used to store dictionary-encoded values.
     dictionaries: Vec<DictionaryBuilder>,
@@ -73,6 +78,10 @@ impl ColumnarWriter {
             + self.bytes_field_hash_map.mem_usage()
             + self.str_field_hash_map.mem_usage()
             + self.ip_addr_field_hash_map.mem_usage()
+            + self
+                .unique_id_field_hash_map
+                .as_ref()
+                .map_or(0, ArenaHashMap::mem_usage)
             + self.datetime_field_hash_map.mem_usage()
             + self
                 .dictionaries
@@ -223,6 +232,13 @@ impl ColumnarWriter {
                 column_name.as_bytes(),
                 |column_opt: Option<ColumnWriter>| column_opt.unwrap_or_default(),
             ),
+            ColumnType::UniqueId => self
+                .unique_id_field_hash_map
+                .get_or_insert_with(ArenaHashMap::default)
+                .mutate_or_create(
+                    column_name.as_bytes(),
+                    |column_opt: Option<ColumnWriter>| column_opt.unwrap_or_default(),
+                ),
         }
     }
 
@@ -365,6 +381,28 @@ impl ColumnarWriter {
         );
     }
 
+    pub fn record_unique_id(&mut self, doc: RowId, column_name: &str, id: UniqueId) {
+        let hash_map = self
+            .unique_id_field_hash_map
+            .get_or_insert_with(ArenaHashMap::default);
+        let arena = &mut self.arena;
+        hash_map.mutate_or_create(
+            column_name.as_bytes(),
+            |column_opt: Option<ColumnWriter>| {
+                let mut column: ColumnWriter = column_opt.unwrap_or_default();
+                column.record(doc, id, arena);
+                column
+            },
+        );
+    }
+
+    /// Registers a full `UniqueId` column serialized as a single contiguous run starting at
+    /// `start_id` (`O(1)` at serialization time, zero per-doc arena allocation).
+    pub fn record_unique_id_column(&mut self, column_name: &str, start_id: UniqueId) {
+        self.generated_unique_id_columns
+            .insert(column_name.as_bytes().to_vec(), start_id);
+    }
+
     pub fn record_bool(&mut self, doc: RowId, column_name: &str, val: bool) {
         let (hash_map, arena) = (&mut self.bool_field_hash_map, &mut self.arena);
         hash_map.mutate_or_create(
@@ -477,6 +515,21 @@ impl ColumnarWriter {
                     .map(|(column_name, addr)| (column_name, column_type_and_codec, addr)),
             );
         }
+        if let Some(unique_id_hash_map) = &self.unique_id_field_hash_map {
+            columns.extend(
+                unique_id_hash_map
+                    .iter()
+                    .filter(|(name, _)| !self.generated_unique_id_columns.contains_key(*name))
+                    .map(|(column_name, addr)| (column_name, ColumnTypeAndCodec::UniqueId, addr)),
+            );
+        }
+        columns.extend(self.generated_unique_id_columns.keys().map(|column_name| {
+            (
+                column_name.as_slice(),
+                ColumnTypeAndCodec::UniqueId,
+                Addr::null_pointer(),
+            )
+        }));
         // The serializer requires the columns in the order of their keys. The key code of
         // plain columns does not follow the order of the column types.
         columns.sort_unstable_by_key(|(column_name, column_type_and_codec, _)| {
@@ -527,6 +580,36 @@ impl ColumnarWriter {
                         buffers,
                         &mut column_serializer,
                     )?;
+                    column_serializer.finalize()?;
+                }
+                ColumnType::UniqueId => {
+                    let mut column_serializer =
+                        serializer.start_serialize_column(column_name, column_type_and_codec);
+                    if let Some(&start_id) = self.generated_unique_id_columns.get(column_name) {
+                        crate::column::serialize_generated_unique_id_column(
+                            start_id,
+                            num_docs,
+                            &mut column_serializer,
+                        )?;
+                    } else {
+                        let column_writer: ColumnWriter = self
+                            .unique_id_field_hash_map
+                            .as_ref()
+                            .expect("unique_id column present without unique_id_field_hash_map")
+                            .read(addr);
+                        let cardinality = column_writer.get_cardinality(num_docs);
+                        serialize_unique_id_column(
+                            cardinality,
+                            num_docs,
+                            column_writer.operation_iterator(
+                                arena,
+                                old_to_new_row_ids,
+                                &mut symbol_byte_buffer,
+                            ),
+                            buffers,
+                            &mut column_serializer,
+                        )?;
+                    }
                     column_serializer.finalize()?;
                 }
                 ColumnType::Bytes | ColumnType::Str => {
@@ -924,6 +1007,34 @@ fn serialize_bool_column(
         false,
         value_index_builders,
         u64_values,
+        wrt,
+    )?;
+    Ok(())
+}
+
+fn serialize_unique_id_column(
+    cardinality: Cardinality,
+    num_docs: RowId,
+    column_operations_it: impl Iterator<Item = ColumnOperation<UniqueId>>,
+    buffers: &mut SpareBuffers,
+    wrt: &mut impl io::Write,
+) -> io::Result<()> {
+    let SpareBuffers {
+        value_index_builders,
+        unique_id_values,
+        ..
+    } = buffers;
+    unique_id_values.clear();
+    let serializable_column_index = build_serializable_column_index(
+        column_operations_it,
+        cardinality,
+        num_docs,
+        value_index_builders,
+        unique_id_values,
+    );
+    crate::column::serialize_column_unique_id(
+        serializable_column_index,
+        &&unique_id_values[..],
         wrt,
     )?;
     Ok(())

@@ -2,6 +2,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::net::Ipv6Addr;
 
+use common::UniqueId;
 use serde::{Deserialize, Serialize};
 
 use crate::InvalidData;
@@ -20,6 +21,7 @@ pub enum ColumnType {
     Bool = 5u8,
     IpAddr = 6u8,
     DateTime = 7u8,
+    UniqueId = 8u8,
 }
 
 impl fmt::Display for ColumnType {
@@ -33,13 +35,14 @@ impl fmt::Display for ColumnType {
             ColumnType::Bool => "bool",
             ColumnType::IpAddr => "ip",
             ColumnType::DateTime => "datetime",
+            ColumnType::UniqueId => "unique_id",
         };
         write!(f, "{short_str}")
     }
 }
 
 // The order needs to match _exactly_ the order in the enum
-const COLUMN_TYPES: [ColumnType; 8] = [
+const COLUMN_TYPES: [ColumnType; 9] = [
     ColumnType::I64,
     ColumnType::U64,
     ColumnType::F64,
@@ -48,6 +51,7 @@ const COLUMN_TYPES: [ColumnType; 8] = [
     ColumnType::Bool,
     ColumnType::IpAddr,
     ColumnType::DateTime,
+    ColumnType::UniqueId,
 ];
 
 impl ColumnType {
@@ -112,6 +116,7 @@ pub enum ColumnTypeAndCodec {
     Bool,
     IpAddr,
     DateTime,
+    UniqueId,
 }
 
 impl ColumnTypeAndCodec {
@@ -127,6 +132,7 @@ impl ColumnTypeAndCodec {
             ColumnType::Bool => ColumnTypeAndCodec::Bool,
             ColumnType::IpAddr => ColumnTypeAndCodec::IpAddr,
             ColumnType::DateTime => ColumnTypeAndCodec::DateTime,
+            ColumnType::UniqueId => ColumnTypeAndCodec::UniqueId,
         };
         Some(column_type_and_codec)
     }
@@ -141,6 +147,7 @@ impl ColumnTypeAndCodec {
             ColumnTypeAndCodec::Bool => ColumnType::Bool,
             ColumnTypeAndCodec::IpAddr => ColumnType::IpAddr,
             ColumnTypeAndCodec::DateTime => ColumnType::DateTime,
+            ColumnTypeAndCodec::UniqueId => ColumnType::UniqueId,
         }
     }
 
@@ -203,7 +210,8 @@ impl ColumnType {
             | ColumnType::Str
             | ColumnType::Bool
             | ColumnType::IpAddr
-            | ColumnType::DateTime => None,
+            | ColumnType::DateTime
+            | ColumnType::UniqueId => None,
         }
     }
 }
@@ -269,6 +277,16 @@ impl HasAssociatedColumnType for Ipv6Addr {
 
     fn default_value() -> Self {
         Ipv6Addr::from([0u8; 16])
+    }
+}
+
+impl HasAssociatedColumnType for UniqueId {
+    fn column_type() -> ColumnType {
+        ColumnType::UniqueId
+    }
+
+    fn default_value() -> Self {
+        UniqueId::default()
     }
 }
 

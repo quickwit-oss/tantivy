@@ -1,6 +1,8 @@
 use std::fmt::Debug;
 use std::net::Ipv6Addr;
 
+use common::UniqueId;
+
 /// Monotonic maps a value to u128 value space
 /// Monotonic mapping enables `PartialOrd` on u128 space without conversion to original space.
 pub trait MonotonicallyMappableToU128: 'static + PartialOrd + Copy + Debug + Send + Sync {
@@ -38,6 +40,20 @@ impl MonotonicallyMappableToU128 for Ipv6Addr {
 
     fn from_u128(val: u128) -> Self {
         Ipv6Addr::from(val.to_be_bytes())
+    }
+}
+
+impl MonotonicallyMappableToU128 for UniqueId {
+    const IS_IDENTITY: bool = true;
+
+    #[inline]
+    fn to_u128(self) -> u128 {
+        self.to_u128()
+    }
+
+    #[inline]
+    fn from_u128(val: u128) -> Self {
+        UniqueId::from_u128(val)
     }
 }
 

@@ -1432,4 +1432,76 @@ mod tests {
         let vals: Vec<i64> = column.values_for_doc(0u32).collect();
         assert_eq!(&vals, &[33]);
     }
+
+    #[test]
+    fn test_unique_id_type_term_owned_value_and_fast_field_reader() {
+        use columnar::ColumnarWriter;
+
+        use crate::schema::{Field, OwnedValue, Type};
+        use crate::{Term, UniqueId};
+
+        // 1. Type::UniqueId code roundtrip + Term::from_field_unique_id
+        assert_eq!(
+            Type::from_code(Type::UniqueId.to_code()),
+            Some(Type::UniqueId)
+        );
+        let val = UniqueId::from_u128(0x1234_5678_9abc_def0_fedc_ba98_7654_3210u128);
+        let term = Term::from_field_unique_id(Field::from_field_id(0), val);
+        assert_eq!(term.typ(), Type::UniqueId);
+        assert_eq!(term.value().as_unique_id(), Some(val));
+        assert_eq!(term.value().as_ip_addr(), None);
+
+        // 2. OwnedValue::UniqueId serializes as 32-char lowercase hex string (not IPv6)
+        let owned = OwnedValue::UniqueId(val);
+        let json_val = serde_json::to_value(&owned).unwrap();
+        assert_eq!(
+            json_val,
+            serde_json::Value::String("123456789abcdef0fedcba9876543210".to_string())
+        );
+
+        // 3. FastFieldReaders::unique_id opens ColumnType::UniqueId (single-run O(1) fast path),
+        //    while ip_addr rejects it
+        let mut sb = Schema::builder();
+        sb.add_json_field("attrs", FAST);
+        let schema = sb.build();
+        let col_key = format!(
+            "attrs{}event_id",
+            char::from(common::json_path_writer::JSON_PATH_SEGMENT_SEP)
+        );
+        let mut cw = ColumnarWriter::default();
+        cw.record_unique_id_column(&col_key, val);
+        let mut bytes = Vec::new();
+        cw.serialize(500, None, &mut bytes).unwrap();
+        assert!(
+            bytes.len() < 128,
+            "expected tiny single-run column, got {} B",
+            bytes.len()
+        );
+
+        let readers = FastFieldReaders::open(bytes.into(), schema).unwrap();
+        let col = readers.unique_id("attrs.event_id").unwrap();
+        assert_eq!(col.first(0), Some(val));
+        assert_eq!(
+            col.first(499),
+            Some(UniqueId::from_u128(val.to_u128() + 499))
+        );
+        assert!(readers.ip_addr("attrs.event_id").is_err());
+
+        // 4. OwnedValue::UniqueId ordering (NaturalComparator / compare_owned_value)
+        use crate::collector::sort_key::{Comparator, NaturalComparator};
+        assert_eq!(
+            NaturalComparator.compare(
+                &OwnedValue::UniqueId(UniqueId::from_u128(10)),
+                &OwnedValue::UniqueId(UniqueId::from_u128(20))
+            ),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            NaturalComparator.compare(
+                &OwnedValue::UniqueId(UniqueId::from_u128(u128::MAX)),
+                &OwnedValue::UniqueId(UniqueId::from_u128(u128::MAX))
+            ),
+            std::cmp::Ordering::Equal
+        );
+    }
 }
