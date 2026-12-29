@@ -200,6 +200,8 @@ pub enum FieldType {
     ///
     /// Values are almost always distinct, but not guaranteed to be unique across segments.
     TieBreaker,
+    /// Generated 128-bit unique document identifier (fast field with specialized term/set lookup).
+    UniqueId,
     /// Signed 64-bits integers 64 field type configuration
     I64(NumericOptions),
     /// 64-bits float 64 field type configuration
@@ -229,6 +231,7 @@ impl FieldType {
             FieldType::Str(_) => Type::Str,
             FieldType::U64(_) => Type::U64,
             FieldType::I64(_) | FieldType::TieBreaker => Type::I64,
+            FieldType::UniqueId => Type::UniqueId,
             FieldType::F64(_) => Type::F64,
             FieldType::Bool(_) => Type::Bool,
             FieldType::Date(_) => Type::Date,
@@ -283,7 +286,7 @@ impl FieldType {
             FieldType::Bytes(ref bytes_options) => bytes_options.is_indexed(),
             FieldType::JsonObject(ref json_object_options) => json_object_options.is_indexed(),
             FieldType::IpAddr(ref ip_addr_options) => ip_addr_options.is_indexed(),
-            FieldType::TieBreaker | FieldType::Custom(_) => false,
+            FieldType::TieBreaker | FieldType::UniqueId | FieldType::Custom(_) => false,
         }
     }
 
@@ -326,6 +329,7 @@ impl FieldType {
             | FieldType::IpAddr(_)
             | FieldType::JsonObject(_)
             | FieldType::TieBreaker
+            | FieldType::UniqueId
             | FieldType::Custom(_) => None,
         }
     }
@@ -343,7 +347,7 @@ impl FieldType {
             FieldType::IpAddr(ref ip_addr_options) => ip_addr_options.is_fast(),
             FieldType::Facet(_) => true,
             FieldType::JsonObject(ref json_object_options) => json_object_options.is_fast(),
-            FieldType::TieBreaker => true,
+            FieldType::TieBreaker | FieldType::UniqueId => true,
             FieldType::Custom(_) => false,
         }
     }
@@ -364,7 +368,7 @@ impl FieldType {
             FieldType::Bytes(ref bytes_options) => bytes_options.fieldnorms(),
             FieldType::JsonObject(ref _json_object_options) => false,
             FieldType::IpAddr(ref ip_addr_options) => ip_addr_options.fieldnorms(),
-            FieldType::TieBreaker | FieldType::Custom(_) => false,
+            FieldType::TieBreaker | FieldType::UniqueId | FieldType::Custom(_) => false,
         }
     }
 
@@ -416,7 +420,7 @@ impl FieldType {
                     None
                 }
             }
-            FieldType::TieBreaker | FieldType::Custom(_) => None,
+            FieldType::TieBreaker | FieldType::UniqueId | FieldType::Custom(_) => None,
         }
     }
 
@@ -529,6 +533,10 @@ impl FieldType {
                     expected: "a generated tie-breaker field",
                     json: JsonValue::String(field_text),
                 }),
+                FieldType::UniqueId => Err(ValueParsingError::TypeError {
+                    expected: "a generated unique_id field",
+                    json: JsonValue::String(field_text),
+                }),
                 FieldType::Custom(_) => Err(custom_not_json_error(JsonValue::String(field_text))),
             },
             JsonValue::Number(field_val_num) => match self {
@@ -590,6 +598,10 @@ impl FieldType {
                 }),
                 FieldType::TieBreaker => Err(ValueParsingError::TypeError {
                     expected: "a generated tie-breaker field",
+                    json: JsonValue::Number(field_val_num),
+                }),
+                FieldType::UniqueId => Err(ValueParsingError::TypeError {
+                    expected: "a generated unique_id field",
                     json: JsonValue::Number(field_val_num),
                 }),
                 FieldType::Custom(_) => {

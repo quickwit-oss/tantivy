@@ -67,6 +67,7 @@ pub struct FastFieldsWriter {
     per_field_tokenizer: Vec<Option<TextAnalyzer>>,
     date_precisions: Vec<DateTimePrecision>,
     expand_dots: Vec<bool>,
+    unique_id_fields: Vec<String>,
     num_docs: DocId,
     // Buffer that we recycle to avoid allocation.
     json_path_buffer: JsonPathWriter,
@@ -92,6 +93,7 @@ impl FastFieldsWriter {
                 .take(schema.num_fields())
                 .collect();
         let mut expand_dots = vec![false; schema.num_fields()];
+        let mut unique_id_fields: Vec<String> = Vec::new();
         let mut per_field_tokenizer: Vec<Option<TextAnalyzer>> = vec![None; schema.num_fields()];
         // TODO see other types
         for (field_id, field_entry) in schema.fields() {
@@ -100,6 +102,10 @@ impl FastFieldsWriter {
             }
             if matches!(field_entry.field_type(), FieldType::TieBreaker) {
                 columnar_writer.record_tie_breaker_column(field_entry.name());
+                continue;
+            }
+            if matches!(field_entry.field_type(), FieldType::UniqueId) {
+                unique_id_fields.push(field_entry.name().to_string());
                 continue;
             }
             fast_field_names[field_id.field_id() as usize] = Some(field_entry.name().to_string());
@@ -144,6 +150,7 @@ impl FastFieldsWriter {
             num_docs: 0u32,
             date_precisions,
             expand_dots,
+            unique_id_fields,
             json_path_buffer: JsonPathWriter::default(),
         })
     }
@@ -294,7 +301,29 @@ impl FastFieldsWriter {
         wrt: &mut dyn io::Write,
         doc_id_map_opt: Option<&DocIdMapping>,
     ) -> io::Result<()> {
+        self.serialize_with_unique_id_provider(
+            crate::SegmentId::generate_random(),
+            &crate::DefaultUniqueIdSeedProvider,
+            wrt,
+            doc_id_map_opt,
+        )
+    }
+
+    /// Serializes all fast fields, using `provider` to mint starting [`UniqueId`](crate::UniqueId)s
+    /// for any [`FieldType::UniqueId`] columns in this segment.
+    pub(crate) fn serialize_with_unique_id_provider(
+        &mut self,
+        segment_id: crate::SegmentId,
+        provider: &dyn crate::UniqueIdSeedProvider,
+        wrt: &mut dyn io::Write,
+        doc_id_map_opt: Option<&DocIdMapping>,
+    ) -> io::Result<()> {
         let num_docs = self.num_docs;
+        for field_name in &self.unique_id_fields {
+            let start_id = provider.next_start_id(segment_id, num_docs);
+            self.columnar_writer
+                .record_unique_id_column(field_name, start_id);
+        }
         let old_to_new_row_ids =
             doc_id_map_opt.map(|doc_id_mapping| doc_id_mapping.old_to_new_ids());
         self.columnar_writer

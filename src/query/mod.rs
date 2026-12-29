@@ -29,12 +29,12 @@ mod set_query;
 mod size_hint;
 mod term_query;
 mod union;
+mod unique_id_weight;
+mod vec_docset;
 mod weight;
 
 #[cfg(test)]
 mod seek_danger_tests;
-#[cfg(test)]
-mod vec_docset;
 
 pub(crate) mod score_combiner;
 pub use query_grammar::Occur;
@@ -67,6 +67,7 @@ pub use self::scorer::Scorer;
 pub use self::set_query::TermSetQuery;
 pub use self::term_query::TermQuery;
 pub use self::union::BufferedUnionScorer;
+pub(crate) use self::unique_id_weight::{UniqueIdSetWeight, UniqueIdTermWeight};
 #[cfg(test)]
 pub use self::vec_docset::VecDocSet;
 pub use self::weight::Weight;

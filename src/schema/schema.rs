@@ -72,6 +72,18 @@ impl SchemaBuilder {
         self.add_field(FieldEntry::new_tie_breaker(field_name_str.to_string()))
     }
 
+    /// Adds a generated 128-bit unique ID field (`fast = true`, `indexed = false`, `stored =
+    /// false`, searchable via specialized `TermQuery`, `TermSetQuery`, and `FastFieldRangeQuery`).
+    ///
+    /// Values supplied by documents for this field are ignored.
+    ///
+    /// # Panics
+    ///
+    /// Panics when field already exists.
+    pub fn add_unique_id_field(&mut self, field_name_str: &str) -> Field {
+        self.add_field(FieldEntry::new_unique_id(field_name_str.to_string()))
+    }
+
     /// Adds a new i64 field.
     /// Returns the associated field handle
     ///
