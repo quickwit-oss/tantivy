@@ -157,20 +157,23 @@ impl From<Range<f64>> for RangeAggregationRange {
 pub(crate) struct InternalRangeAggregationRange {
     /// Custom key for the range bucket
     key: Option<String>,
+    // A generated gap can end at MAX without including MAX.
+    open_end: bool,
     /// `u64` range value
     range: Range<u64>,
-}
-
-impl From<Range<u64>> for InternalRangeAggregationRange {
-    fn from(range: Range<u64>) -> Self {
-        InternalRangeAggregationRange { key: None, range }
-    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct SegmentRangeAndBucketEntry {
     range: Range<u64>,
     bucket: SegmentRangeBucketEntry,
+}
+
+impl SegmentRangeAndBucketEntry {
+    #[inline]
+    fn contains(&self, val: u64) -> bool {
+        self.range.start <= val && (val < self.range.end || self.bucket.to.is_none())
+    }
 }
 
 /// The collector puts values from the fast field into the correct buckets and does a conversion to
@@ -338,23 +341,22 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
             for (doc, val) in accessor.iter_docid_vals(&docs) {
                 // Skip the prefix that has already ended, and stop at the first
                 // range that has not started yet. Nested ranges can end in any order.
+                // MAX may be open. Check exact membership below.
                 let first = self
                     .prefix_max_ends
-                    .partition_point(|&end| is_past_end(val, end));
+                    .partition_point(|&end| end != u64::MAX && val >= end);
                 for entry in &mut buckets[first..] {
                     if entry.range.start > val {
                         break;
                     }
-                    if is_past_end(val, entry.range.end) {
+                    if !entry.contains(val) {
                         continue;
                     }
                     // Values are sorted within a document except for pairs. In
                     // either case a repeat hit also contains the preceding value.
                     if multivalued
                         && previous.is_some_and(|(prev_doc, prev_val)| {
-                            prev_doc == doc
-                                && entry.range.start <= prev_val
-                                && !is_past_end(prev_val, entry.range.end)
+                            prev_doc == doc && entry.contains(prev_val)
                         })
                     {
                         continue;
@@ -479,7 +481,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool>
                     .clone()
                     .map(|key| Ok(Key::Str(key)))
                     .unwrap_or_else(|| range_to_key(&range.range, &field_type))?;
-                let to = if range.range.end == u64::MAX {
+                let to = if range.open_end {
                     None
                 } else {
                     Some(f64_from_fastfield_u64(range.range.end, field_type))
@@ -528,18 +530,12 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool>
     }
 }
 
-// The maximum encoded bound denotes an open end, including for a u64::MAX value.
-#[inline]
-fn is_past_end(val: u64, end: u64) -> bool {
-    end != u64::MAX && val >= end
-}
-
 #[inline]
 fn get_bucket_pos(val: u64, buckets: &[SegmentRangeAndBucketEntry]) -> usize {
     let pos = buckets
         .binary_search_by_key(&val, |probe| probe.range.start)
         .unwrap_or_else(|pos| pos - 1);
-    debug_assert!(buckets[pos].range.start <= val && !is_past_end(val, buckets[pos].range.end));
+    debug_assert!(buckets[pos].contains(val));
     pos
 }
 
@@ -575,6 +571,7 @@ fn to_u64_range(
 
     Ok(InternalRangeAggregationRange {
         key: range.key.clone(),
+        open_end: end == u64::MAX,
         range: start..end,
     })
 }
@@ -610,14 +607,22 @@ fn extend_validate_ranges(
             ));
         }
         if covered_end < bucket.range.start {
-            extended.push((covered_end..bucket.range.start).into());
+            extended.push(InternalRangeAggregationRange {
+                key: None,
+                open_end: false,
+                range: covered_end..bucket.range.start,
+            });
         }
         // An inner range must not create a gap inside an enclosing range.
         covered_end = covered_end.max(bucket.range.end);
         extended.push(bucket);
     }
     if covered_end < u64::MAX {
-        extended.push((covered_end..u64::MAX).into());
+        extended.push(InternalRangeAggregationRange {
+            key: None,
+            open_end: true,
+            range: covered_end..u64::MAX,
+        });
     }
     Ok(extended)
 }
@@ -681,7 +686,7 @@ mod tests {
                     .map(|key| Ok(Key::Str(key)))
                     .unwrap_or_else(|| range_to_key(&range.range, &field_type))
                     .expect("unexpected error in range_to_key");
-                let to = if range.range.end == u64::MAX {
+                let to = if range.open_end {
                     None
                 } else {
                     Some(f64_from_fastfield_u64(range.range.end, field_type))
@@ -703,6 +708,41 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn maximum_value_belongs_to_tail_not_gap() -> crate::Result<()> {
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        let mut schema = Schema::builder();
+        let value = schema.add_u64_field("value", FAST);
+        let score = schema.add_u64_field("score", FAST);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+        writer.add_document(doc!(value => u64::MAX, score => 7u64))?;
+        writer.add_document(doc!(value => u64::MAX, value => 20u64, score => 3u64))?;
+        writer.commit()?;
+
+        for start in [10, 5] {
+            let request = serde_json::from_value(json!({
+                "windows": {
+                    "range": {"field": "value", "ranges": [
+                        {"to": 10}, {"from": start, "to": 20}, {"from": u64::MAX as f64}
+                    ]},
+                    "aggs": {"total": {"sum": {"field": "score"}}}
+                }
+            }))?;
+            let result = exec_request(request, &index)?;
+            let buckets = result["windows"]["buckets"].as_array().unwrap();
+            assert_eq!(buckets.len(), 4);
+            assert_eq!(buckets[2]["to"], u64::MAX as f64);
+            assert_eq!(buckets[2]["doc_count"], 1, "{buckets:?}");
+            assert_eq!(buckets[2]["total"]["value"], 3.0);
+            assert_eq!(buckets[3]["doc_count"], 2);
+            assert_eq!(buckets[3]["total"]["value"], 10.0);
+        }
+        Ok(())
     }
 
     #[test]
