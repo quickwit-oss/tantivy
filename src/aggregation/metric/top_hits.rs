@@ -503,7 +503,8 @@ impl TopHitsTopNComputer {
         // Truncating from end would be more efficient, but we need to truncate from the front
         // because `into_sorted_vec` gives us a descending order because of the inverted
         // `Ord` semantics of the heap elements.
-        hits.drain(..self.req.from.unwrap_or(0));
+        let from = self.req.from.unwrap_or(0).min(hits.len());
+        hits.drain(..from);
         TopHitsMetricResult { hits }
     }
 }
@@ -1030,5 +1031,34 @@ mod tests {
             let res = top_hits_doc_value_fields(columnar::StrColumnCodec::Plain, merge_segments);
             assert_eq!(res, expected_top_hits_doc_value_fields());
         }
+    }
+
+    #[test]
+    fn test_top_hits_from_exceeds_collected_hits() -> crate::Result<()> {
+        let mut schema_builder = crate::schema::Schema::builder();
+        let num_field = schema_builder.add_u64_field("num", crate::schema::FAST);
+        let schema = schema_builder.build();
+        let index = crate::Index::create_in_ram(schema);
+        let mut index_writer = index.writer_for_tests()?;
+        index_writer.add_document(doc!(num_field => 1u64))?;
+        index_writer.add_document(doc!(num_field => 2u64))?;
+        index_writer.commit()?;
+
+        let agg_req: Aggregations = serde_json::from_value(json!({
+            "top_hits_req": {
+                "top_hits": {
+                    "size": 5,
+                    "from": 10,
+                    "sort": [{ "num": "asc" }],
+                }
+            }
+        }))
+        .unwrap();
+        let collector = AggregationCollector::from_aggs(agg_req, Default::default());
+        let searcher = index.reader()?.searcher();
+        let agg_res: AggregationResults = searcher.search(&AllQuery, &collector)?;
+        let res = serde_json::to_value(agg_res).unwrap()["top_hits_req"].clone();
+        assert_eq!(res, json!({ "hits": [] }));
+        Ok(())
     }
 }
