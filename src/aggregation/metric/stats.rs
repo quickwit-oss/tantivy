@@ -231,11 +231,18 @@ fn create_collector<const TYPE_ID: u8>(
         .accessor
         .as_physical_column()
         .map(|column| (column.clone(), req.accessor.column_type()));
+    let missing_opt: Option<f64> = req.missing_u64.map(|missing_u64| {
+        if req.is_number_or_date_type {
+            convert_to_f64::<TYPE_ID>(missing_u64)
+        } else {
+            0.0
+        }
+    });
     Box::new(SegmentStatsCollector::<TYPE_ID> {
         name: req.name,
         collecting_for: req.collecting_for,
         is_number_or_date_type: req.is_number_or_date_type,
-        missing_u64: req.missing_u64,
+        missing_opt,
         column_opt,
         accessor: req.accessor,
         buckets: vec![IntermediateStats::default()],
@@ -261,7 +268,9 @@ pub(crate) fn build_segment_stats_collector(
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct SegmentStatsCollector<const COLUMN_TYPE_ID: u8> {
-    pub(crate) missing_u64: Option<u64>,
+    /// The value of the docs without a value. `0.0` if the column is not a number or a date: only
+    /// the presence of a value matters then.
+    pub(crate) missing_opt: Option<f64>,
     pub(crate) accessor: Box<dyn ValueSource>,
     /// The physical column backing `accessor`, if any, resolved once at construction.
     ///
@@ -333,7 +342,7 @@ impl<const COLUMN_TYPE_ID: u8> SegmentAggregationCollector
         // below, which is semantically identical.
         // TODO: remove once we fetch all values for all bucket ids in one go
         let loaded: LoadedValues = if let Some(column_source) = &mut self.column_opt {
-            if docs.len() == 1 && self.missing_u64.is_none() {
+            if docs.len() == 1 && self.missing_opt.is_none() {
                 collect_stats::<COLUMN_TYPE_ID>(
                     &mut self.buckets[parent_bucket_id as usize],
                     column_source.0.values_for_doc(docs[0]),
@@ -348,13 +357,7 @@ impl<const COLUMN_TYPE_ID: u8> SegmentAggregationCollector
         };
         let stats: &mut IntermediateStats = &mut self.buckets[parent_bucket_id as usize];
         collect_stats_slice::<COLUMN_TYPE_ID>(stats, loaded.values, self.is_number_or_date_type);
-        if let Some(missing_u64) = self.missing_u64 {
-            // For the other types, we ignore the value and only record that we got something.
-            let missing: f64 = if self.is_number_or_date_type {
-                convert_to_f64::<COLUMN_TYPE_ID>(missing_u64)
-            } else {
-                0.0
-            };
+        if let Some(missing) = self.missing_opt {
             stats.collect_repeated(missing, loaded.num_docs_without_value as u64);
         }
 

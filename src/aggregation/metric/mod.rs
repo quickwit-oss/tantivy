@@ -57,8 +57,6 @@ pub(crate) struct MetricAggReqData {
     pub(crate) accessor: Box<dyn ValueSource>,
     /// Used when converting to intermediate result
     pub(crate) collecting_for: StatsType,
-    /// The missing value
-    pub(crate) missing: Option<f64>,
     /// The name of the aggregation.
     pub(crate) name: String,
 }

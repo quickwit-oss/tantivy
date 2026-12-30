@@ -294,7 +294,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         for (doc, val) in block.iter() {
             let bucket_pos = get_bucket_pos(val, buckets);
             if multivalued {
-                // The fetcher makes equal range hits consecutive within each document.
+                // `DocValues` makes equal range hits consecutive within each document.
                 if previous == Some((doc, bucket_pos)) {
                     continue;
                 }

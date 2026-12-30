@@ -431,7 +431,6 @@ fn missing_value_for_doc(
 /// `field_block` must hold the values of the field for `alive_docs`.
 /// On return, `doc_ids_per_partial_combination` is aligned with `keys_buf`, even if no doc is
 /// repeated. The caller must then call [`update_alive_docs_after_expansion`].
-#[allow(clippy::too_many_arguments)]
 fn expand_partial_combinations_for_field<Packing: MultiTermsPacking>(
     packing: &Packing,
     field_idx: usize,

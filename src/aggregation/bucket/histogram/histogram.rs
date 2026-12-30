@@ -593,7 +593,7 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
                 if bounds.contains(val) {
                     let bucket_pos = get_bucket_pos(val);
                     if multivalued {
-                        // The fetcher makes equal bucket hits consecutive within each document.
+                        // `DocValues` makes equal bucket hits consecutive within each document.
                         if previous == Some((doc, bucket_pos)) {
                             continue;
                         }
@@ -720,25 +720,17 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool>
         let multivalued = SOURCE_CONTAINS_MULTIVALUES && block.is_multivalued();
         let mut previous = None;
         let mut mem_delta_total: u64 = 0;
-        // Index in `docs` of the current doc.
-        let mut doc_idx = 0usize;
         let mut pairs = block.iter().peekable();
-        while let Some(&(first_doc, _)) = pairs.peek() {
-            while docs[doc_idx] < first_doc {
-                doc_idx += 1;
-            }
-            let parent_bucket_id = bucket_ids[doc_idx];
-            let store = &mut self.parent_buckets[parent_bucket_id as usize];
+        let mut run_end = 0usize;
+        // Docs are strictly increasing, so the last doc of a run of docs of the same bucket is
+        // enough to delimit its values.
+        for bucket_run in bucket_ids.chunk_by(|left, right| left == right) {
+            run_end += bucket_run.len();
+            let last_doc: DocId = docs[run_end - 1];
+            let store = &mut self.parent_buckets[bucket_run[0] as usize];
             let mem_pre = store.memory_consumption();
             store.maybe_densify(dense_range);
-            while let Some(&(doc, val)) = pairs.peek() {
-                while docs[doc_idx] < doc {
-                    doc_idx += 1;
-                }
-                if bucket_ids[doc_idx] != parent_bucket_id {
-                    break;
-                }
-                pairs.next();
+            while let Some((doc, val)) = pairs.next_if(|(doc, _)| *doc <= last_doc) {
                 let val = f64_from_fastfield_u64(val, self.column_type);
                 if !bounds.contains(val) {
                     continue;

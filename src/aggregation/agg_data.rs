@@ -461,7 +461,6 @@ fn build_nodes(
                 accessor,
                 name: agg_name.to_string(),
                 collecting_for,
-                missing: *missing,
                 missing_u64: (*missing).and_then(|m| f64_to_fastfield_u64(m, &field_type)),
                 is_number_or_date_type: matches!(
                     field_type,
@@ -489,7 +488,6 @@ fn build_nodes(
                 accessor,
                 name: agg_name.to_string(),
                 collecting_for: StatsType::Percentiles,
-                missing: percentiles_req.missing,
                 missing_u64: percentiles_req
                     .missing
                     .and_then(|m| f64_to_fastfield_u64(m, &field_type)),

@@ -78,23 +78,22 @@ impl<'a> DocValueBlock<'a> {
     pub(crate) fn into_distinct_values(mut self, missing_opt: Option<u64>) -> &'a [u64] {
         self.debug_check();
         self.dedup();
-        match missing_opt {
-            Some(missing) => self.into_values_with_missing(missing),
-            None => self.into_doc_ids_and_values().1,
-        }
+        let Some(missing) = missing_opt else {
+            return self.into_values();
+        };
+        let num_missing: usize = self.num_docs_without_value();
+        let values: &'a mut Vec<u64> = self.into_values();
+        // The order is unspecified, so the missing values can all go at the end.
+        values.resize(values.len() + num_missing, missing);
+        values
     }
 
     /// All of the values, duplicates included, without their docs.
     pub(crate) fn into_loaded_values(self) -> LoadedValues<'a> {
         self.debug_check();
         let num_docs_without_value: usize = self.num_docs_without_value();
-        let values: &'a mut [u64] = match self {
-            DocValueBlock::Full { values, .. }
-            | DocValueBlock::Optional { values, .. }
-            | DocValueBlock::Multivalued { values, .. } => values,
-        };
         LoadedValues {
-            values,
+            values: self.into_values(),
             num_docs_without_value,
         }
     }
@@ -179,17 +178,13 @@ impl<'a> DocValueBlock<'a> {
         }
     }
 
-    /// All of the values, plus one `missing` per requested doc without a value. The order is
-    /// unspecified: use [`Self::fill_missing`] if the doc of each value matters.
+    /// The values. Returned as a `Vec`, so that the caller can append the missing values.
     #[inline]
-    fn into_values_with_missing(self, missing: u64) -> &'a [u64] {
-        let num_missing: usize = self.num_docs_without_value();
+    fn into_values(self) -> &'a mut Vec<u64> {
         match self {
-            DocValueBlock::Full { values, .. } => values,
-            DocValueBlock::Optional { values, .. } | DocValueBlock::Multivalued { values, .. } => {
-                values.resize(values.len() + num_missing, missing);
-                values
-            }
+            DocValueBlock::Full { values, .. }
+            | DocValueBlock::Optional { values, .. }
+            | DocValueBlock::Multivalued { values, .. } => values,
         }
     }
 
@@ -678,7 +673,7 @@ mod tests {
             docs: &mut docs,
             values: &mut values,
         };
-        assert_eq!(block.into_values_with_missing(99), [31, 32, 99, 99]);
+        assert_eq!(block.into_distinct_values(Some(99)), [31, 32, 99, 99]);
     }
 
     #[test]

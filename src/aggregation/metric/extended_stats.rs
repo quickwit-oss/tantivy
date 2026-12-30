@@ -383,7 +383,7 @@ impl IntermediateExtendedStats {
 #[derive(Debug)]
 pub(crate) struct SegmentExtendedStatsCollector {
     name: String,
-    missing: Option<u64>,
+    missing_opt: Option<f64>,
     accessor: Box<dyn ValueSource>,
     buckets: Vec<IntermediateExtendedStats>,
     sigma: Option<f64>,
@@ -391,13 +391,14 @@ pub(crate) struct SegmentExtendedStatsCollector {
 
 impl SegmentExtendedStatsCollector {
     pub(crate) fn from_req(req: MetricAggReqData, sigma: Option<f64>) -> Self {
-        let missing = req
-            .missing
-            .and_then(|val| f64_to_fastfield_u64(val, &req.accessor.column_type()));
+        let field_type = req.accessor.column_type();
+        let missing_opt: Option<f64> = req
+            .missing_u64
+            .map(|missing_u64| f64_from_fastfield_u64(missing_u64, field_type));
         Self {
             name: req.name,
             accessor: req.accessor,
-            missing,
+            missing_opt,
             buckets: vec![IntermediateExtendedStats::with_sigma(sigma); 16],
             sigma,
         }
@@ -439,11 +440,8 @@ impl SegmentAggregationCollector for SegmentExtendedStatsCollector {
             .accessor
             .load_values(docs, &mut agg_data.value_source_buffers);
         extended_stats.collect_block(loaded.values, field_type);
-        if let Some(missing) = self.missing {
-            extended_stats.collect_repeated(
-                f64_from_fastfield_u64(missing, field_type),
-                loaded.num_docs_without_value as u64,
-            );
+        if let Some(missing) = self.missing_opt {
+            extended_stats.collect_repeated(missing, loaded.num_docs_without_value as u64);
         }
 
         // store back
