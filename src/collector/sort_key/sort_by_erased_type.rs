@@ -63,18 +63,114 @@ struct ScoreSegmentSortKeyComputer {
     segment_computer: SortBySimilarityScore,
 }
 
+const DENSE_UUID_DELTA_MASK: u64 = (1u64 << 48) - 1;
+
+enum DenseUuidSortKeyMode {
+    Packed {
+        start_rank: Vec<u16>,
+        ordered_starts: Vec<u16>,
+    },
+    Exact {
+        doc_to_rank: Vec<u32>,
+        rank_to_id: Vec<u128>,
+    },
+}
+
 struct DenseUuidSegmentSortKeyComputer {
-    ranges: std::sync::Arc<crate::dense_uuid::DenseUuidRanges>,
+    reader: std::sync::Arc<crate::dense_uuid::DenseUuidReader>,
+    cursor: crate::dense_uuid::DenseUuidCursor,
+    mode: DenseUuidSortKeyMode,
+}
+
+impl DenseUuidSegmentSortKeyComputer {
+    fn new(reader: std::sync::Arc<crate::dense_uuid::DenseUuidReader>) -> Self {
+        let id_starts = reader.id_starts();
+        let id_maxes = reader.id_maxes();
+        let k = id_starts.len();
+        let mut ordered_starts: Vec<u16> = (0..k as u16).collect();
+        ordered_starts.sort_unstable_by_key(|&idx| id_starts[usize::from(idx)]);
+
+        let mut can_pack = true;
+        for (pos, &idx) in ordered_starts.iter().enumerate() {
+            let lo = id_starts[usize::from(idx)];
+            let hi = id_maxes[usize::from(idx)];
+            if hi - lo > u128::from(DENSE_UUID_DELTA_MASK) {
+                can_pack = false;
+                break;
+            }
+            if pos > 0 {
+                let prev_hi = id_maxes[usize::from(ordered_starts[pos - 1])];
+                if prev_hi >= lo {
+                    can_pack = false;
+                    break;
+                }
+            }
+        }
+
+        let mode = if can_pack {
+            let mut start_rank = vec![0u16; k];
+            for (rank, &idx) in ordered_starts.iter().enumerate() {
+                start_rank[usize::from(idx)] = rank as u16;
+            }
+            DenseUuidSortKeyMode::Packed {
+                start_rank,
+                ordered_starts,
+            }
+        } else {
+            let num_docs = reader.max_doc();
+            let mut pairs: Vec<(u128, DocId)> = Vec::with_capacity(num_docs as usize);
+            let mut cur = reader.cursor();
+            for doc in 0..num_docs {
+                pairs.push((cur.get(doc), doc));
+            }
+            pairs.sort_unstable();
+            let mut doc_to_rank = vec![0u32; num_docs as usize];
+            let mut rank_to_id = Vec::with_capacity(pairs.len());
+            for (rank, (id, doc)) in pairs.into_iter().enumerate() {
+                doc_to_rank[doc as usize] = rank as u32;
+                rank_to_id.push(id);
+            }
+            DenseUuidSortKeyMode::Exact {
+                doc_to_rank,
+                rank_to_id,
+            }
+        };
+
+        let cursor = reader.cursor();
+        Self {
+            reader,
+            cursor,
+            mode,
+        }
+    }
 }
 
 impl ErasedSegmentSortKeyComputer for DenseUuidSegmentSortKeyComputer {
     fn segment_sort_key(&mut self, doc: DocId, _score: Score) -> Option<u64> {
-        Some(u64::from(self.ranges.doc_id_to_rank(doc)))
+        let key = match &self.mode {
+            DenseUuidSortKeyMode::Packed { start_rank, .. } => {
+                let (start_idx, delta, _) = self.cursor.get_entry(doc);
+                (u64::from(start_rank[usize::from(start_idx)]) << 48) | (delta as u64)
+            }
+            DenseUuidSortKeyMode::Exact { doc_to_rank, .. } => u64::from(doc_to_rank[doc as usize]),
+        };
+        Some(key)
     }
 
     fn convert_segment_sort_key(&self, sort_key: Option<u64>) -> OwnedValue {
         sort_key
-            .map(|rank| OwnedValue::DenseUuid(self.ranges.rank_to_id(rank as u32)))
+            .map(|key| {
+                let id = match &self.mode {
+                    DenseUuidSortKeyMode::Packed { ordered_starts, .. } => {
+                        let rank = (key >> 48) as usize;
+                        let delta = key & DENSE_UUID_DELTA_MASK;
+                        let start_idx = usize::from(ordered_starts[rank]);
+                        self.reader.id_starts()[start_idx] + u128::from(delta)
+                    }
+                    DenseUuidSortKeyMode::Exact { rank_to_id, .. } => rank_to_id[key as usize],
+                };
+                OwnedValue::DenseUuid(id)
+            })
             .unwrap_or(OwnedValue::Null)
     }
 }
@@ -111,14 +207,14 @@ impl SortKeyComputer for SortByErasedType {
                         segment_reader.schema().get_field_entry(field).field_type(),
                         FieldType::DenseUuid
                     ) {
-                        let ranges = segment_reader
-                            .dense_uuid_ranges(field)
+                        let reader = segment_reader
+                            .dense_uuid_reader(field)
                             .ok_or_else(|| FastFieldNotAvailableError {
                                 field_name: column_name.to_owned(),
                             })?
                             .clone();
                         return Ok(ErasedColumnSegmentSortKeyComputer {
-                            inner: Box::new(DenseUuidSegmentSortKeyComputer { ranges }),
+                            inner: Box::new(DenseUuidSegmentSortKeyComputer::new(reader)),
                         });
                     }
                 }
@@ -459,5 +555,60 @@ mod tests {
 
         assert_eq!(values.len(), 2);
         assert!(values[0] < values[1]);
+    }
+
+    #[test]
+    fn test_dense_uuid_sort_key_exact_fallback_on_overlapping_starts() {
+        use std::sync::Arc;
+
+        use super::{DenseUuidSegmentSortKeyComputer, ErasedSegmentSortKeyComputer};
+        use crate::dense_uuid::{DenseUuidReader, DenseUuidRun};
+
+        // Simulates [100, 105, 103] where start 0 bridges 101..=104 with a dead run and
+        // start 1 emits 103 (overlapping [100, 105] and [103, 103]).
+        let reader = Arc::new(
+            DenseUuidReader::from_runs(
+                vec![100, 103],
+                vec![
+                    DenseUuidRun {
+                        start_idx: 0,
+                        is_alive: true,
+                        len: 1,
+                    },
+                    DenseUuidRun {
+                        start_idx: 0,
+                        is_alive: false,
+                        len: 4,
+                    },
+                    DenseUuidRun {
+                        start_idx: 0,
+                        is_alive: true,
+                        len: 1,
+                    },
+                    DenseUuidRun {
+                        start_idx: 1,
+                        is_alive: true,
+                        len: 1,
+                    },
+                ],
+            )
+            .unwrap(),
+        );
+        let mut computer = DenseUuidSegmentSortKeyComputer::new(reader);
+        let mut keys: Vec<(Option<u64>, OwnedValue)> = (0..3)
+            .map(|d| {
+                let k = computer.segment_sort_key(d, 0.0);
+                (k, computer.convert_segment_sort_key(k))
+            })
+            .collect();
+        keys.sort_by_key(|(k, _)| *k);
+        assert_eq!(
+            keys.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+            vec![
+                OwnedValue::DenseUuid(100),
+                OwnedValue::DenseUuid(103),
+                OwnedValue::DenseUuid(105),
+            ]
+        );
     }
 }

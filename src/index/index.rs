@@ -327,11 +327,6 @@ impl IndexBuilder {
                 ));
             }
             if let Some(sort_by_field) = self.index_settings.sort_by_field.as_ref() {
-                if !crate::dense_uuid::dense_uuid_fields(schema).is_empty() {
-                    return Err(TantivyError::InvalidArgument(
-                        "DenseUuid fields cannot be combined with sort_by_field".to_string(),
-                    ));
-                }
                 let schema_field = schema.get_field(&sort_by_field.field).map_err(|_| {
                     TantivyError::InvalidArgument(format!(
                         "Field to sort index {} not found in schema",
@@ -339,9 +334,12 @@ impl IndexBuilder {
                     ))
                 })?;
                 let entry = schema.get_field_entry(schema_field);
-                if matches!(entry.field_type(), FieldType::TieBreaker) {
+                if matches!(
+                    entry.field_type(),
+                    FieldType::TieBreaker | FieldType::DenseUuid
+                ) {
                     return Err(TantivyError::InvalidArgument(format!(
-                        "Field {} is a tie-breaker field and cannot be used to sort an index",
+                        "Field {} is a generated field and cannot be used to sort an index",
                         sort_by_field.field
                     )));
                 }

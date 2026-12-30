@@ -49,10 +49,10 @@ pub enum OwnedValue {
     Object(Vec<(String, Self)>),
     /// IpV6 Address. Internally there is no IpV4, it needs to be converted to `Ipv6Addr`.
     IpAddr(Ipv6Addr),
-    /// Generated dense 128-bit UUID.
-    DenseUuid(u128),
     /// Opaque payload of a plugin-defined custom field.
     Custom(Vec<u8>),
+    /// Generated dense 128-bit UUID.
+    DenseUuid(u128),
 }
 
 impl AsRef<OwnedValue> for OwnedValue {

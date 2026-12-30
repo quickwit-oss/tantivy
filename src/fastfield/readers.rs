@@ -3,14 +3,13 @@ use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use columnar::{
-    BytesColumn, Column, ColumnType, ColumnValues, ColumnarReader, DictionaryEncodedBytesColumn,
-    DictionaryEncodedStrColumn, DynamicColumn, DynamicColumnHandle, HasAssociatedColumnType,
-    StrColumn, StrColumnCodec,
+    BytesColumn, Column, ColumnIndex, ColumnType, ColumnValues, ColumnarReader,
+    DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn, DynamicColumn, DynamicColumnHandle,
+    HasAssociatedColumnType, StrColumn, StrColumnCodec,
 };
 use common::ByteCount;
 
 use crate::core::json_utils::{encode_column_name, json_path_sep_to_dot};
-use crate::dense_uuid::DenseUuidRanges;
 use crate::directory::FileSlice;
 use crate::schema::{Field, FieldEntry, FieldType, Schema};
 use crate::space_usage::{FieldUsage, PerFieldSpaceUsage};
@@ -26,13 +25,14 @@ pub(crate) fn plain_codec_not_supported(field_name: &str) -> TantivyError {
 }
 
 /// Provides access to all of the BitpackedFastFieldReader.
-///
+pub(crate) type U128FieldColumns = Arc<[(Field, Arc<dyn ColumnValues<u128>>)]>;
+
 /// Internally, `FastFieldReaders` have preloaded fast field readers,
 /// and just wraps several `HashMap`.
 #[derive(Clone)]
 pub struct FastFieldReaders {
     columnar: Arc<ColumnarReader>,
-    dense_uuids: Arc<[(Field, Arc<DenseUuidRanges>)]>,
+    dense_uuids: U128FieldColumns,
     schema: Schema,
 }
 
@@ -44,7 +44,7 @@ impl FastFieldReaders {
     pub(crate) fn open_with_dense_uuids(
         fast_field_file: FileSlice,
         schema: Schema,
-        dense_uuids: Arc<[(Field, Arc<DenseUuidRanges>)]>,
+        dense_uuids: U128FieldColumns,
     ) -> io::Result<FastFieldReaders> {
         let columnar = Arc::new(ColumnarReader::open(fast_field_file)?);
         Ok(FastFieldReaders {
@@ -54,7 +54,7 @@ impl FastFieldReaders {
         })
     }
 
-    fn find_dense_uuid(&self, field_name: &str) -> Option<&Arc<DenseUuidRanges>> {
+    fn find_dense_uuid(&self, field_name: &str) -> Option<&Arc<dyn ColumnValues<u128>>> {
         if self.dense_uuids.is_empty() {
             return None;
         }
@@ -62,7 +62,7 @@ impl FastFieldReaders {
         self.dense_uuids
             .iter()
             .find(|(f, _)| *f == field)
-            .map(|(_, ranges)| ranges)
+            .map(|(_, values)| values)
     }
 
     fn resolve_field(&self, column_name: &str) -> crate::Result<Option<String>> {
@@ -243,7 +243,10 @@ impl FastFieldReaders {
         };
         Ok(self
             .find_dense_uuid(&resolved_field_name)
-            .map(DenseUuidRanges::to_column))
+            .map(|values| Column {
+                index: ColumnIndex::Full,
+                values: Arc::clone(values),
+            }))
     }
 
     /// Returns the handle of a dictionary-encoded `str` or `bytes` column.

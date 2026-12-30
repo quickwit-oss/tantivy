@@ -68,8 +68,8 @@ impl Weight for TermWeight {
     fn count(&self, reader: &SegmentReader) -> crate::Result<u32> {
         if let Some(id) = self.term.value().as_dense_uuid() {
             let Some(doc_id) = reader
-                .dense_uuid_ranges(self.term.field())
-                .and_then(|ranges| ranges.find_doc_id(id))
+                .dense_uuid_reader(self.term.field())
+                .and_then(|du| du.find_doc_id(id))
             else {
                 return Ok(0);
             };
@@ -221,8 +221,8 @@ impl TermWeight {
         let field = self.term.field();
         if let Some(id) = self.term.value().as_dense_uuid() {
             let Some(doc_id) = reader
-                .dense_uuid_ranges(field)
-                .and_then(|ranges| ranges.find_doc_id(id))
+                .dense_uuid_reader(field)
+                .and_then(|du| du.find_doc_id(id))
             else {
                 return Ok(TermOrEmptyOrAllScorer::Empty);
             };

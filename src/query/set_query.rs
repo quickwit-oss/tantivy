@@ -132,13 +132,13 @@ struct DenseUuidSetWeight {
 
 impl Weight for DenseUuidSetWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
-        let Some(ranges) = reader.dense_uuid_ranges(self.field) else {
+        let Some(du) = reader.dense_uuid_reader(self.field) else {
             return Ok(Box::new(EmptyScorer));
         };
         let mut docs: Vec<DocId> = self
             .ids
             .iter()
-            .filter_map(|&id| ranges.find_doc_id(id))
+            .filter_map(|&id| du.find_doc_id(id))
             .collect();
         if docs.is_empty() {
             return Ok(Box::new(EmptyScorer));

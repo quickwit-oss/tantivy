@@ -133,8 +133,8 @@ impl Searcher {
             .segment_readers
             .iter()
             .filter(|r| {
-                r.dense_uuid_ranges(term.field())
-                    .and_then(|ranges| ranges.find_doc_id(id))
+                r.dense_uuid_reader(term.field())
+                    .and_then(|du| du.find_doc_id(id))
                     .is_some()
             })
             .count() as u64

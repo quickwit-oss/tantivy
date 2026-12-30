@@ -6,16 +6,16 @@ use std::ops::{AddAssign, Range};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use columnar::ColumnValues;
 use common::{BinarySerializable, OwnedBytes};
 use lru::LruCache;
 
 use super::footer::DocStoreFooter;
 use super::index::SkipIndex;
 use super::Decompressor;
-use crate::dense_uuid::DenseUuidRanges;
 use crate::directory::FileSlice;
 use crate::error::DataCorruption;
-use crate::fastfield::AliveBitSet;
+use crate::fastfield::{AliveBitSet, U128FieldColumns};
 use crate::schema::document::{
     BinaryDocumentDeserializer, BinaryValueDeserializer, DeserializeError, DocumentDeserialize,
     DocumentDeserializer, ValueDeserialize, ValueType,
@@ -72,7 +72,7 @@ pub struct StoreReader {
     skip_index: Arc<SkipIndex>,
     space_usage: StoreSpaceUsage,
     cache: BlockCache,
-    dense_uuids: Arc<[(Field, Arc<DenseUuidRanges>)]>,
+    dense_uuids: U128FieldColumns,
 }
 
 /// The cache for decompressed blocks.
@@ -167,7 +167,7 @@ impl StoreReader {
     pub(crate) fn open_with_dense_uuids(
         store_file: FileSlice,
         cache_num_blocks: usize,
-        dense_uuids: Arc<[(Field, Arc<DenseUuidRanges>)]>,
+        dense_uuids: U128FieldColumns,
     ) -> io::Result<StoreReader> {
         let (footer, data_and_offset) = DocStoreFooter::extract_footer(store_file)?;
 
@@ -478,7 +478,7 @@ impl StoreReader {
 
 struct DenseUuidDocumentDeserializer<'a, D> {
     inner: D,
-    dense_uuids: &'a [(Field, Arc<DenseUuidRanges>)],
+    dense_uuids: &'a [(Field, Arc<dyn ColumnValues<u128>>)],
     doc_id: DocId,
     doc_store_version: DocStoreVersion,
     next_idx: usize,
@@ -495,13 +495,13 @@ impl<'de, 'a, D: DocumentDeserializer<'de>> DocumentDeserializer<'de>
         if let Some(entry) = self.inner.next_field()? {
             return Ok(Some(entry));
         }
-        let Some((field, ranges)) = self.dense_uuids.get(self.next_idx) else {
+        let Some((field, values)) = self.dense_uuids.get(self.next_idx) else {
             return Ok(None);
         };
         self.next_idx += 1;
         let mut buf = [0u8; 16];
-        ranges
-            .get(self.doc_id)
+        values
+            .get_val(self.doc_id)
             .serialize(&mut buf.as_mut_slice())
             .expect("serializing u128 into 16-byte buffer cannot fail");
         let mut slice: &[u8] = &buf;

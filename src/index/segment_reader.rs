@@ -3,15 +3,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::{fmt, io};
 
+use columnar::ColumnValues;
 use common::{ByteCount, HasLen};
 use fnv::FnvHashMap;
 use itertools::Itertools;
 
-use crate::dense_uuid::{deserialize_dense_uuids, DenseUuidRanges};
+use crate::dense_uuid::{deserialize_dense_uuids, DenseUuidReader};
 use crate::directory::error::OpenReadError;
 use crate::directory::{CompositeFile, Directory, FileSlice};
 use crate::error::DataCorruption;
-use crate::fastfield::{intersect_alive_bitsets, AliveBitSet, FacetReader, FastFieldReaders};
+use crate::fastfield::{
+    intersect_alive_bitsets, AliveBitSet, FacetReader, FastFieldReaders, U128FieldColumns,
+};
 use crate::fieldnorm::{FieldNormReader, FieldNormReaders};
 use crate::index::{Index, InvertedIndexReader, Segment, SegmentComponent, SegmentId};
 use crate::json_utils::json_path_sep_to_dot;
@@ -49,7 +52,8 @@ pub struct SegmentReader {
     fieldnorm_readers: FieldNormReaders,
 
     store_file: FileSlice,
-    dense_uuids: Arc<[(Field, Arc<DenseUuidRanges>)]>,
+    dense_uuids: Arc<[(Field, Arc<DenseUuidReader>)]>,
+    dense_uuid_columns: U128FieldColumns,
     alive_bitset_opt: Option<AliveBitSet>,
     schema: Schema,
 }
@@ -149,16 +153,16 @@ impl SegmentReader {
         StoreReader::open_with_dense_uuids(
             self.store_file.clone(),
             cache_num_blocks,
-            Arc::clone(&self.dense_uuids),
+            Arc::clone(&self.dense_uuid_columns),
         )
     }
 
-    /// Returns the `DenseUuidRanges` for `field`, if present in this segment.
-    pub fn dense_uuid_ranges(&self, field: Field) -> Option<&Arc<DenseUuidRanges>> {
+    /// Returns the [`DenseUuidReader`] for `field`, if present in this segment.
+    pub fn dense_uuid_reader(&self, field: Field) -> Option<&Arc<DenseUuidReader>> {
         self.dense_uuids
             .iter()
             .find(|(f, _)| *f == field)
-            .map(|(_, ranges)| ranges)
+            .map(|(_, reader)| reader)
     }
 
     /// Open a new segment for reading.
@@ -189,7 +193,7 @@ impl SegmentReader {
 
         let schema = segment.schema();
 
-        let dense_uuids: Arc<[(Field, Arc<DenseUuidRanges>)]> =
+        let dense_uuids: Arc<[(Field, Arc<DenseUuidReader>)]> =
             match segment.open_read(SegmentComponent::DenseUuid) {
                 Ok(file) => {
                     let bytes = file.read_bytes()?;
@@ -198,12 +202,16 @@ impl SegmentReader {
                 Err(OpenReadError::FileDoesNotExist(_)) => Arc::from([]),
                 Err(open_read_error) => return Err(open_read_error.into()),
             };
+        let dense_uuid_columns: U128FieldColumns = dense_uuids
+            .iter()
+            .map(|(field, reader)| (*field, Arc::clone(reader) as Arc<dyn ColumnValues<u128>>))
+            .collect();
 
         let fast_fields_data = segment.open_read(SegmentComponent::FastFields)?;
         let fast_fields_readers = FastFieldReaders::open_with_dense_uuids(
             fast_fields_data,
             schema.clone(),
-            Arc::clone(&dense_uuids),
+            Arc::clone(&dense_uuid_columns),
         )?;
         let fieldnorm_data = segment.open_read(SegmentComponent::FieldNorms)?;
         let fieldnorm_readers = FieldNormReaders::open(fieldnorm_data)?;
@@ -237,6 +245,7 @@ impl SegmentReader {
             delete_opstamp: segment.meta().delete_opstamp(),
             store_file,
             dense_uuids,
+            dense_uuid_columns,
             alive_bitset_opt,
             positions_composite,
             schema,
