@@ -43,6 +43,7 @@ pub struct Dictionary<TSSTable: SSTable = VoidSSTable> {
     pub sstable_index: SSTableIndex,
     num_bytes: ByteCount,
     num_terms: u64,
+    version: u32,
     phantom_data: PhantomData<TSSTable>,
 }
 
@@ -89,12 +90,16 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         Ok(TSSTable::writer(wrt))
     }
 
+    pub fn sstable_version(&self) -> u32 {
+        self.version
+    }
+
     pub(crate) fn sstable_reader_block(
         &self,
         block_addr: BlockAddr,
     ) -> io::Result<Reader<TSSTable::ValueReader>> {
         let data = self.sstable_slice.read_bytes_slice(block_addr.byte_range)?;
-        Ok(TSSTable::reader(data))
+        Ok(TSSTable::reader_with_version(data, self.version))
     }
 
     pub(crate) async fn sstable_delta_reader_for_key_range_async(
@@ -108,7 +113,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         if match_all {
             let slice = self.file_slice_for_range(key_range, limit);
             let data = slice.read_bytes_async().await?;
-            Ok(TSSTable::delta_reader(data))
+            Ok(TSSTable::delta_reader_with_version(data, self.version))
         } else {
             let blocks = stream::iter(self.get_block_iterator_for_range_and_automaton(
                 key_range,
@@ -129,7 +134,10 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
                 .buffered(5)
                 .try_collect::<Vec<_>>()
                 .await?;
-            Ok(DeltaReader::from_multiple_blocks(data))
+            Ok(DeltaReader::from_multiple_blocks_with_version(
+                data,
+                self.version,
+            ))
         }
     }
 
@@ -143,7 +151,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         if match_all {
             let slice = self.file_slice_for_range(key_range, limit);
             let data = slice.read_bytes()?;
-            Ok(TSSTable::delta_reader(data))
+            Ok(TSSTable::delta_reader_with_version(data, self.version))
         } else {
             // if operations are sync, we assume latency is almost null, and there is no point in
             // merging across holes
@@ -156,7 +164,10 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
                         .map(|bytes| (bytes, first_ordinal))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(DeltaReader::from_multiple_blocks(data))
+            Ok(DeltaReader::from_multiple_blocks_with_version(
+                data,
+                self.version,
+            ))
         }
     }
 
@@ -165,7 +176,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         block_addr: BlockAddr,
     ) -> io::Result<DeltaReader<TSSTable::ValueReader>> {
         let data = self.sstable_slice.read_bytes_slice(block_addr.byte_range)?;
-        Ok(TSSTable::delta_reader(data))
+        Ok(TSSTable::delta_reader_with_version(data, self.version))
     }
 
     pub(crate) async fn sstable_delta_reader_block_async(
@@ -176,7 +187,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
             .sstable_slice
             .read_bytes_slice_async(block_addr.byte_range)
             .await?;
-        Ok(TSSTable::delta_reader(data))
+        Ok(TSSTable::delta_reader_with_version(data, self.version))
     }
 
     /// This function returns a file slice covering a set of sstable blocks
@@ -304,6 +315,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
             sstable_index,
             num_bytes,
             num_terms,
+            version,
             phantom_data: PhantomData,
         })
     }
@@ -622,10 +634,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
 
     /// Returns a search builder, to stream all of the terms
     /// within the Automaton
-    pub fn search<'a, A: Automaton + 'a>(
-        &'a self,
-        automaton: A,
-    ) -> StreamerBuilder<'a, TSSTable, A>
+    pub fn search<'a, A: Automaton + 'a>(&'a self, automaton: A) -> StreamerBuilder<'a, TSSTable, A>
     where
         A::State: Clone,
     {

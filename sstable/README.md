@@ -54,7 +54,23 @@ Overview of the SSTable format. Unless noted otherwise, numbers are little-endia
 - Values: an application defined format storing a sequence of value, capable of determining it own length
 - Delta
 
-### Delta
+### Delta (v4)
+
+Each key block starts with a common prefix shared by every key in the block:
+
+```
++-----------+--------+---------+--------+-----+
+| PrefixLen | Prefix | KeepAdd | Suffix | ... |
++-----------+--------+---------+--------+-----+
+```
+
+- PrefixLen(VInt): length of the longest common prefix of the first and last key in the block
+- Prefix: that many bytes, stored once
+- KeepAdd / Suffix: same as v3, but `keep` is relative to the block prefix rather than the full previous key. The first entry of a block has `keep = 0` and a suffix of `key[prefix_len..]`.
+
+This keeps `keep` under 16 for JSON paths and other high-cardinality prefixes, so the 1-byte KeepAdd encoding is used instead of a 3-byte vint header.
+
+### Delta (v2/v3)
 ```
 +---------+--------+
 | KeepAdd | Suffix |
@@ -98,7 +114,7 @@ Note: as the SSTable does not support redundant keys, there is no ambiguity betw
 - StoreOffset(u64): Offset to start of the BlockAddrStore. If zero, see the SingleBlockSStable section
 - IndexOffset(u64): Offset to the start of the SSTFooter
 - NumTerm(u64): number of terms in the sstable
-- Version(u32): Currently equal to 3
+- Version(u32): Currently equal to 4. Versions 2 and 3 remain readable.
 
 ### Fst
 

@@ -4,6 +4,7 @@ Tantivy Upcoming Release
 ## Breaking change
 - MSRV is now 1.91, required by the `onpair` crate [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
 - `DynamicColumn` has new `PlainStr` and `PlainBytes` variants; exhaustive matches on `DynamicColumn` need new arms [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
+- SSTable format version 4 stores a per-block key prefix and columnar `TermInfo` values. Existing v2/v3 sstables remain readable. [#3309](https://github.com/quickwit-oss/tantivy/issues/3309)
 
 
 Tantivy 0.27.0

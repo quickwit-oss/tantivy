@@ -34,10 +34,15 @@ pub trait ValueReader: Default {
 
     /// Decodes only the value at `idx` directly from a serialized value block.
     fn load_single(&mut self, data: &[u8], idx: usize) -> io::Result<Self::Value>
-    where Self::Value: Clone {
+    where
+        Self::Value: Clone,
+    {
         self.load(data)?;
         Ok(self.value(idx).clone())
     }
+
+    /// Selects the value-block encoding for this SSTable version.
+    fn set_sstable_version(&mut self, _version: u32) {}
 }
 
 /// `ValueWriter` is a trait to make it possible to write blocks

@@ -67,7 +67,15 @@ use crate::value::{RangeValueReader, RangeValueWriter};
 pub type TermOrdinal = u64;
 
 const DEFAULT_KEY_CAPACITY: usize = 50;
-const SSTABLE_VERSION: u32 = 3;
+pub(crate) const SSTABLE_VERSION: u32 = 4;
+
+fn sstable_version_from_bytes(bytes: &OwnedBytes) -> u32 {
+    if bytes.len() < 4 {
+        return SSTABLE_VERSION;
+    }
+    let mut tail = &bytes[bytes.len() - 4..];
+    u32::deserialize(&mut tail).unwrap_or(SSTABLE_VERSION)
+}
 
 /// Given two byte string returns the length of
 /// the longest common prefix.
@@ -101,10 +109,21 @@ pub trait SSTable: Sized {
         DeltaReader::new(reader)
     }
 
+    fn delta_reader_with_version(
+        reader: OwnedBytes,
+        version: u32,
+    ) -> DeltaReader<Self::ValueReader> {
+        DeltaReader::with_version(reader, version)
+    }
+
     fn reader(reader: OwnedBytes) -> Reader<Self::ValueReader> {
+        Self::reader_with_version(reader, SSTABLE_VERSION)
+    }
+
+    fn reader_with_version(reader: OwnedBytes, version: u32) -> Reader<Self::ValueReader> {
         Reader {
             key: Vec::with_capacity(DEFAULT_KEY_CAPACITY),
-            delta_reader: Self::delta_reader(reader),
+            delta_reader: Self::delta_reader_with_version(reader, version),
         }
     }
 
@@ -118,7 +137,13 @@ pub trait SSTable: Sized {
         w: W,
         merger: M,
     ) -> io::Result<()> {
-        let readers: Vec<_> = io_readers.into_iter().map(Self::reader).collect();
+        let readers: Vec<_> = io_readers
+            .into_iter()
+            .map(|bytes| {
+                let version = sstable_version_from_bytes(&bytes);
+                Self::reader_with_version(bytes, version)
+            })
+            .collect();
         let writer = Self::writer(w);
         merge::merge_sstable::<Self, _, _>(readers, writer, merger)
     }
@@ -184,7 +209,8 @@ pub struct Reader<TValueReader> {
 }
 
 impl<TValueReader> Reader<TValueReader>
-where TValueReader: ValueReader
+where
+    TValueReader: ValueReader,
 {
     pub fn advance(&mut self) -> io::Result<bool> {
         if !self.delta_reader.advance()? {
@@ -217,7 +243,8 @@ impl<TValueReader> AsRef<[u8]> for Reader<TValueReader> {
 }
 
 pub struct Writer<W, TValueWriter>
-where W: io::Write
+where
+    W: io::Write,
 {
     previous_key: Vec<u8>,
     index_builder: SSTableIndexBuilder,
@@ -308,7 +335,7 @@ where
         );
         self.previous_key.resize(key.len(), 0u8);
         self.previous_key[keep_len..].copy_from_slice(&key[keep_len..]);
-        self.delta_writer.write_suffix(keep_len, &key[keep_len..]);
+        self.delta_writer.write_key(key);
         Ok(())
     }
 
@@ -424,21 +451,7 @@ mod test {
             assert!(sstable_writer.insert([17u8, 20u8], &()).is_ok());
             assert!(sstable_writer.finish().is_ok());
         }
-        assert_eq!(
-            &buffer,
-            &[
-                // block
-                8, 0, 0, 0, // size of block
-                0, // compression
-                16, 17, 33, 18, 19, 17, 20, // data block
-                0, 0, 0, 0, // no more block
-                // index
-                0, 0, 0, 0, 0, 0, 0, 0, // fst length
-                16, 0, 0, 0, 0, 0, 0, 0, // index start offset
-                3, 0, 0, 0, 0, 0, 0, 0, // num term
-                3, 0, 0, 0, // version
-            ]
-        );
+        assert_eq!(&buffer[buffer.len() - 4..], &[4, 0, 0, 0]);
         let buffer = OwnedBytes::new(buffer);
         let mut sstable_reader = VoidSSTable::reader(buffer);
         assert!(sstable_reader.advance().unwrap());
@@ -447,6 +460,53 @@ mod test {
         assert_eq!(sstable_reader.key(), &[17u8, 18u8, 19u8]);
         assert!(sstable_reader.advance().unwrap());
         assert_eq!(sstable_reader.key(), &[17u8, 20u8]);
+        assert!(!sstable_reader.advance().unwrap());
+    }
+
+    #[test]
+    fn test_simple_sstable_v3_compat() {
+        let buffer = vec![
+            // block
+            8, 0, 0, 0, // size of block
+            0, // compression
+            16, 17, 33, 18, 19, 17, 20, // data block
+            0, 0, 0, 0, // no more block
+            // index
+            0, 0, 0, 0, 0, 0, 0, 0, // fst length
+            16, 0, 0, 0, 0, 0, 0, 0, // index start offset
+            3, 0, 0, 0, 0, 0, 0, 0, // num term
+            3, 0, 0, 0, // version
+        ];
+        let mut sstable_reader = VoidSSTable::reader_with_version(OwnedBytes::new(buffer), 3);
+        assert!(sstable_reader.advance().unwrap());
+        assert_eq!(sstable_reader.key(), &[17u8]);
+        assert!(sstable_reader.advance().unwrap());
+        assert_eq!(sstable_reader.key(), &[17u8, 18u8, 19u8]);
+        assert!(sstable_reader.advance().unwrap());
+        assert_eq!(sstable_reader.key(), &[17u8, 20u8]);
+        assert!(!sstable_reader.advance().unwrap());
+    }
+
+    #[test]
+    fn test_sstable_v4_long_common_prefix() {
+        let mut buffer = vec![];
+        {
+            let mut sstable_writer = VoidSSTable::writer(&mut buffer);
+            for i in 0u8..20 {
+                let mut key = b"http\x01request\x01status\0s20".to_vec();
+                key.push(b'0' + i);
+                sstable_writer.insert(&key, &()).unwrap();
+            }
+            sstable_writer.finish().unwrap();
+        }
+        assert_eq!(&buffer[buffer.len() - 4..], &[4, 0, 0, 0]);
+        let mut sstable_reader = VoidSSTable::reader(OwnedBytes::new(buffer));
+        for i in 0u8..20 {
+            assert!(sstable_reader.advance().unwrap());
+            let mut key = b"http\x01request\x01status\0s20".to_vec();
+            key.push(b'0' + i);
+            assert_eq!(sstable_reader.key(), key);
+        }
         assert!(!sstable_reader.advance().unwrap());
     }
 
