@@ -12,6 +12,9 @@ Tantivy Upcoming Release
 - **Aggregation**
     - Fix composite aggregation counting a document several times when it yields the same key several times, because of a repeated value or of several values in the same histogram interval. `doc_count` is now the number of documents, like in Elasticsearch, so it can be lower than before on multivalued fields. Sub-aggregations also received these documents several times, and could read the values of documents outside of the bucket [#3394](https://github.com/quickwit-oss/tantivy/pull/3394)(@fulmicoton)
 
+## Features/Improvements
+- `TermDictionary::term_info_from_ord` returns the `TermInfo` of a term ordinal without a key lookup [#3219](https://github.com/quickwit-oss/tantivy/pull/3219)(@Arturus)
+
 
 Tantivy 0.27.0
 ================================
