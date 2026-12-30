@@ -36,8 +36,8 @@ pub type TermOrdinal = u64;
 
 use std::io;
 
-use common::file_slice::FileSlice;
 use common::BinarySerializable;
+use common::file_slice::FileSlice;
 pub use common::{KeyTracking, WithoutKeys};
 use tantivy_fst::Automaton;
 
@@ -153,7 +153,9 @@ impl TermDictionary {
     /// Returns a search builder, to stream all of the terms
     /// within the Automaton
     pub fn search<'a, A: Automaton + 'a>(&'a self, automaton: A) -> TermStreamerBuilder<'a, A>
-    where A::State: Clone {
+    where
+        A::State: Clone,
+    {
         self.0.search(automaton)
     }
 
@@ -178,7 +180,7 @@ impl TermDictionary {
         byte_ranges: Vec<std::ops::Range<usize>>,
         first_ordinals: Vec<TermOrdinal>,
     ) -> futures_util::stream::BoxStream<'_, io::Result<(common::OwnedBytes, TermOrdinal)>> {
-        use futures_util::{stream, StreamExt, TryStreamExt};
+        use futures_util::{StreamExt, TryStreamExt, stream};
 
         use crate::directory::FileHandle;
 
@@ -216,6 +218,11 @@ impl TermDictionary {
     #[doc(hidden)]
     pub async fn warm_up_dictionary(&self) -> io::Result<()> {
         self.0.warm_up_dictionary().await
+    }
+
+    #[cfg(feature = "quickwit")]
+    pub(crate) fn sstable_version(&self) -> u32 {
+        self.0.sstable_version()
     }
 
     #[cfg(feature = "quickwit")]

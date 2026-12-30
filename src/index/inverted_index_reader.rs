@@ -600,7 +600,12 @@ impl InvertedIndexReader {
                 .termdict
                 .search(automaton)
                 .without_keys()
-                .into_stream_from_delta_reader(sstable::DeltaReader::from_multiple_blocks(batch))?;
+                .into_stream_from_delta_reader(
+                    sstable::DeltaReader::from_multiple_blocks_with_version(
+                        batch,
+                        self.termdict.sstable_version(),
+                    ),
+                )?;
             executor
                 .spawn_blocking(move || {
                     while let Some(info) = terms.next_without_key() {

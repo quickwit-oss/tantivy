@@ -8,10 +8,29 @@ use zstd::bulk::Compressor;
 
 use super::value::ValueWriter;
 use super::{BlockReader, value, vint};
+use crate::common_prefix_len;
 
 const FOUR_BIT_LIMITS: usize = 1 << 4;
 const VINT_MODE: u8 = 1u8;
 const BLOCK_LEN: usize = 4_000;
+
+/// SSTable v4 keys store a per-block common prefix so `(keep, add)` usually
+/// fits in one nibble-packed byte instead of a 3-byte vint header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyFormat {
+    Legacy,
+    BlockPrefix,
+}
+
+impl KeyFormat {
+    pub(crate) fn from_sstable_version(version: u32) -> Self {
+        if version >= 4 {
+            KeyFormat::BlockPrefix
+        } else {
+            KeyFormat::Legacy
+        }
+    }
+}
 
 /// Incrementally compares delta-encoded keys with a fixed target key.
 pub(crate) struct DeltaKeyComparator {
@@ -87,7 +106,8 @@ impl DeltaKeyComparator {
 }
 
 pub struct DeltaWriter<W, TValueWriter>
-where W: io::Write
+where
+    W: io::Write,
 {
     block: Vec<u8>,
     write: CountingWriter<BufWriter<W>>,
@@ -95,6 +115,9 @@ where W: io::Write
     // Only here to avoid allocations.
     stateless_buffer: Vec<u8>,
     block_len: usize,
+    pending_keys: Vec<u8>,
+    pending_key_ends: Vec<usize>,
+    pending_encoded_len: usize,
 }
 
 impl<W, TValueWriter> DeltaWriter<W, TValueWriter>
@@ -109,6 +132,9 @@ where
             value_writer: TValueWriter::default(),
             stateless_buffer: Vec::new(),
             block_len: BLOCK_LEN,
+            pending_keys: Vec::new(),
+            pending_key_ends: Vec::new(),
+            pending_encoded_len: 0,
         }
     }
 
@@ -117,6 +143,7 @@ where
     }
 
     pub fn flush_block(&mut self) -> io::Result<Option<Range<usize>>> {
+        self.encode_pending_keys();
         if self.block.is_empty() {
             return Ok(None);
         }
@@ -177,11 +204,52 @@ where
         }
     }
 
-    pub(crate) fn write_suffix(&mut self, common_prefix_len: usize, suffix: &[u8]) {
-        let keep_len = common_prefix_len;
-        let add_len = suffix.len();
-        self.encode_keep_add(keep_len, add_len);
-        self.block.extend_from_slice(suffix);
+    pub(crate) fn write_key(&mut self, key: &[u8]) {
+        let extra = if self.pending_key_ends.is_empty() {
+            key.len() + 2
+        } else {
+            let last_end = *self.pending_key_ends.last().unwrap();
+            let last_start = if self.pending_key_ends.len() == 1 {
+                0
+            } else {
+                self.pending_key_ends[self.pending_key_ends.len() - 2]
+            };
+            let keep = common_prefix_len(&self.pending_keys[last_start..last_end], key);
+            1 + key.len() - keep
+        };
+        self.pending_encoded_len += extra;
+        self.pending_keys.extend_from_slice(key);
+        self.pending_key_ends.push(self.pending_keys.len());
+    }
+
+    fn encode_pending_keys(&mut self) {
+        if self.pending_key_ends.is_empty() {
+            return;
+        }
+        self.pending_encoded_len = 0;
+        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(self.pending_key_ends.len());
+        let mut start = 0;
+        for &end in &self.pending_key_ends {
+            keys.push(self.pending_keys[start..end].to_vec());
+            start = end;
+        }
+        self.pending_keys.clear();
+        self.pending_key_ends.clear();
+
+        let prefix_len = common_prefix_len(&keys[0], keys.last().unwrap());
+        vint::serialize_into_vec(prefix_len as u64, &mut self.block);
+        self.block.extend_from_slice(&keys[0][..prefix_len]);
+        let first_add = &keys[0][prefix_len..];
+        self.encode_keep_add(0, first_add.len());
+        self.block.extend_from_slice(first_add);
+        for i in 1..keys.len() {
+            let keep_full = common_prefix_len(&keys[i - 1], &keys[i]);
+            debug_assert!(keep_full >= prefix_len);
+            let keep = keep_full - prefix_len;
+            let add = &keys[i][keep_full..];
+            self.encode_keep_add(keep, add.len());
+            self.block.extend_from_slice(add);
+        }
     }
 
     pub(crate) fn write_value(&mut self, value: &TValueWriter::Value) {
@@ -189,7 +257,7 @@ where
     }
 
     pub fn flush_block_if_required(&mut self) -> io::Result<Option<Range<usize>>> {
-        if self.block.len() > self.block_len {
+        if self.pending_encoded_len > self.block_len {
             return self.flush_block();
         }
         Ok(None)
@@ -208,34 +276,59 @@ pub struct DeltaReader<TValueReader> {
     idx: usize,
     values_loaded: bool,
     values_num_bytes: usize,
+    key_format: KeyFormat,
+    block_prefix: Vec<u8>,
+    current_suffix: Vec<u8>,
+    first_in_block: bool,
 }
 
 impl<TValueReader> DeltaReader<TValueReader>
-where TValueReader: value::ValueReader
+where
+    TValueReader: value::ValueReader,
 {
     pub fn new(reader: OwnedBytes) -> Self {
+        Self::with_version(reader, crate::SSTABLE_VERSION)
+    }
+
+    pub fn with_version(reader: OwnedBytes, version: u32) -> Self {
+        let mut value_reader = TValueReader::default();
+        value_reader.set_sstable_version(version);
         DeltaReader {
             idx: 0,
             common_prefix_len: 0,
             suffix_range: 0..0,
-            value_reader: TValueReader::default(),
+            value_reader,
             block_reader: BlockReader::new(reader),
             values_loaded: true,
             values_num_bytes: 0,
+            key_format: KeyFormat::from_sstable_version(version),
+            block_prefix: Vec::new(),
+            current_suffix: Vec::new(),
+            first_in_block: false,
         }
     }
 
     /// Build a reader over slices that may not be contiguous, each labelled with the term
     /// ordinal of its first term. See [`DeltaReader::take_first_ordinal`].
     pub fn from_multiple_blocks(reader: Vec<(OwnedBytes, u64)>) -> Self {
+        Self::from_multiple_blocks_with_version(reader, crate::SSTABLE_VERSION)
+    }
+
+    pub fn from_multiple_blocks_with_version(reader: Vec<(OwnedBytes, u64)>, version: u32) -> Self {
+        let mut value_reader = TValueReader::default();
+        value_reader.set_sstable_version(version);
         DeltaReader {
             idx: 0,
             common_prefix_len: 0,
             suffix_range: 0..0,
-            value_reader: TValueReader::default(),
+            value_reader,
             block_reader: BlockReader::from_multiple_blocks(reader),
             values_loaded: true,
             values_num_bytes: 0,
+            key_format: KeyFormat::from_sstable_version(version),
+            block_prefix: Vec::new(),
+            current_suffix: Vec::new(),
+            first_in_block: false,
         }
     }
 
@@ -279,15 +372,46 @@ where TValueReader: value::ValueReader
         }
     }
 
+    fn read_block_prefix(&mut self) -> io::Result<()> {
+        self.first_in_block = true;
+        self.block_prefix.clear();
+        if self.key_format != KeyFormat::BlockPrefix {
+            return Ok(());
+        }
+        if self.block_reader.buffer().is_empty() {
+            return Ok(());
+        }
+        let prefix_len = self.deserialize_vint() as usize;
+        let start = self.block_reader.offset();
+        self.block_reader.advance(prefix_len);
+        self.block_prefix
+            .extend_from_slice(self.block_reader.buffer_from_to(start..start + prefix_len));
+        Ok(())
+    }
+
     #[inline]
     fn read_delta_key(&mut self) -> bool {
         let Some((keep, add)) = self.read_keep_add() else {
             return false;
         };
-        self.common_prefix_len = keep;
         let suffix_start = self.block_reader.offset();
         self.suffix_range = suffix_start..(suffix_start + add);
         self.block_reader.advance(add);
+        if self.key_format == KeyFormat::BlockPrefix {
+            let add_bytes = self.block_reader.buffer_from_to(self.suffix_range.clone());
+            self.current_suffix.clear();
+            if self.first_in_block {
+                self.common_prefix_len = 0;
+                self.current_suffix.extend_from_slice(&self.block_prefix);
+                self.current_suffix.extend_from_slice(add_bytes);
+                self.first_in_block = false;
+            } else {
+                self.common_prefix_len = self.block_prefix.len() + keep;
+                self.current_suffix.extend_from_slice(add_bytes);
+            }
+        } else {
+            self.common_prefix_len = keep;
+        }
         true
     }
 
@@ -311,6 +435,7 @@ where TValueReader: value::ValueReader
             }
             self.block_reader.advance(self.values_num_bytes);
             self.idx = 0;
+            self.read_block_prefix()?;
         } else {
             self.idx += 1;
         }
@@ -328,7 +453,9 @@ where TValueReader: value::ValueReader
     }
 
     pub(crate) fn into_value(mut self) -> io::Result<TValueReader::Value>
-    where TValueReader::Value: Clone {
+    where
+        TValueReader::Value: Clone,
+    {
         if !self.values_loaded {
             let slice = self.block_reader.buffer_from_to(0..self.values_num_bytes);
             return self.value_reader.load_single(slice, self.idx);
@@ -343,12 +470,20 @@ where TValueReader: value::ValueReader
 
     #[inline(always)]
     pub fn suffix_len(&self) -> usize {
-        self.suffix_range.len()
+        if self.key_format == KeyFormat::BlockPrefix {
+            self.current_suffix.len()
+        } else {
+            self.suffix_range.len()
+        }
     }
 
     #[inline(always)]
     pub fn suffix(&self) -> &[u8] {
-        self.block_reader.buffer_from_to(self.suffix_range.clone())
+        if self.key_format == KeyFormat::BlockPrefix {
+            &self.current_suffix
+        } else {
+            self.block_reader.buffer_from_to(self.suffix_range.clone())
+        }
     }
 
     /// Returns the value at the current position.
