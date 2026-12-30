@@ -131,7 +131,16 @@ impl StoreWriter {
     }
 
     fn store_empty_document(&mut self) -> io::Result<()> {
-        self.send_current_block_to_compressor()?;
+        // A payload block that already has documents should keep packing:
+        // flushing on every empty document would split mixed stored/unstored
+        // streams into one-document compressed blocks.
+        if self.num_docs_in_current_block > 0 {
+            self.doc_pos.push(self.current_block.len() as u32);
+            self.current_block
+                .extend_from_slice(super::EMPTY_SERIALIZED_DOCUMENT);
+            self.num_docs_in_current_block += 1;
+            return self.check_flush_block();
+        }
         self.empty_run_len += 1;
         Ok(())
     }

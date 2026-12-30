@@ -96,6 +96,7 @@ struct BlockCompressorImpl {
     intermediary_buffer: Vec<u8>,
     writer: CountingWriter<WritePtr>,
     wrote_empty_checkpoint: bool,
+    open_empty_checkpoint: Option<Checkpoint>,
 }
 
 impl BlockCompressorImpl {
@@ -107,6 +108,7 @@ impl BlockCompressorImpl {
             intermediary_buffer: Vec::new(),
             writer: CountingWriter::wrap(writer),
             wrote_empty_checkpoint: false,
+            open_empty_checkpoint: None,
         }
     }
 
@@ -137,7 +139,28 @@ impl BlockCompressorImpl {
         Ok(())
     }
 
+    fn flush_open_empty_checkpoint(&mut self) {
+        if let Some(checkpoint) = self.open_empty_checkpoint.take() {
+            self.offset_index_writer.insert(checkpoint);
+        }
+    }
+
     fn register_checkpoint(&mut self, checkpoint: Checkpoint) {
+        if checkpoint.byte_range.is_empty() {
+            self.wrote_empty_checkpoint = true;
+            if let Some(open) = &mut self.open_empty_checkpoint {
+                if open.doc_range.end == checkpoint.doc_range.start {
+                    open.doc_range.end = checkpoint.doc_range.end;
+                    self.first_doc_in_block = checkpoint.doc_range.end;
+                    return;
+                }
+            }
+            self.flush_open_empty_checkpoint();
+            self.first_doc_in_block = checkpoint.doc_range.end;
+            self.open_empty_checkpoint = Some(checkpoint);
+            return;
+        }
+        self.flush_open_empty_checkpoint();
         self.offset_index_writer.insert(checkpoint.clone());
         self.first_doc_in_block = checkpoint.doc_range.end;
     }
@@ -170,6 +193,7 @@ impl BlockCompressorImpl {
     }
 
     fn close(mut self) -> io::Result<()> {
+        self.flush_open_empty_checkpoint();
         let header_offset: u64 = self.writer.written_bytes();
         let doc_store_version = if self.wrote_empty_checkpoint {
             DocStoreVersion::V3

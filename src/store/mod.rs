@@ -433,6 +433,11 @@ pub(crate) mod tests {
         assert_eq!(searcher.segment_readers().len(), 1);
         let store = searcher.segment_reader(0).get_store_reader(1)?;
         assert!(store.has_only_empty_checkpoints());
+        assert_eq!(
+            store.block_checkpoints().count(),
+            1,
+            "stacked empty segments should coalesce into one checkpoint"
+        );
         assert!(
             store.space_usage().total().get_bytes() < 500,
             "merged empty docstore should stay tiny, got {}",
@@ -467,6 +472,12 @@ pub(crate) mod tests {
         assert_eq!(empty2.len(), 0);
         assert_eq!(stored1.get_first(body).unwrap().as_str().unwrap(), "hello");
         assert_eq!(stored3.get_first(body).unwrap().as_str().unwrap(), "world");
+        let store = searcher.segment_reader(0).get_store_reader(1)?;
+        let n_checkpoints = store.block_checkpoints().count();
+        assert!(
+            n_checkpoints <= 2,
+            "mixed empty/stored docs should keep payload packing, got {n_checkpoints} checkpoints"
+        );
         Ok(())
     }
 }
