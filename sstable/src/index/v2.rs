@@ -12,7 +12,9 @@ pub struct SSTableIndex {
 impl SSTableIndex {
     /// Load an index from its binary representation
     pub fn load(data: OwnedBytes) -> Result<SSTableIndex, SSTableDataCorruption> {
-        let mut reader = IndexSSTable::reader(data);
+        // v2 index keys use the pre-v4 KeepAdd encoding. `reader()` would decode
+        // them as v4 block prefixes and panic on a valid v2 dictionary.
+        let mut reader = IndexSSTable::reader_with_version(data, 2);
         let mut blocks = Vec::new();
 
         while reader.advance().map_err(|_| SSTableDataCorruption)? {
