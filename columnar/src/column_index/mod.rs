@@ -10,6 +10,7 @@ mod serialize;
 
 use std::ops::Range;
 
+use common::StrictlySortedU32Slice;
 pub use merge::merge_column_index;
 pub use multivalued_index::MultiValueIndex;
 pub(crate) use multivalued_index::SerializableMultivalueIndex;
@@ -109,15 +110,15 @@ impl ColumnIndex {
     #[inline]
     pub fn docids_to_rowids(
         &self,
-        doc_ids: &[DocId],
+        doc_ids: StrictlySortedU32Slice<'_>,
         doc_ids_out: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
     ) {
         match self {
             ColumnIndex::Empty { .. } => {}
             ColumnIndex::Full => {
-                doc_ids_out.extend_from_slice(doc_ids);
-                row_ids.extend_from_slice(doc_ids);
+                doc_ids_out.extend_from_slice(&doc_ids);
+                row_ids.extend_from_slice(&doc_ids);
             }
             ColumnIndex::Optional(optional_index) => {
                 optional_index.rank_if_exists_batch(doc_ids, doc_ids_out, row_ids);

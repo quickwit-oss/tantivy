@@ -2,6 +2,7 @@ use std::fmt::Debug;
 use std::ops::Range;
 
 use columnar::ColumnType;
+use common::StrictlySortedU32Slice;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -276,7 +277,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let accessor = &mut agg_data.column_block_accessor;
@@ -292,7 +293,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         // Known single-valued sources compile out deduplication; otherwise check the loaded batch.
         let multivalued = SOURCE_CONTAINS_MULTIVALUES && accessor.is_batch_multivalued();
         let mut previous = None;
-        for (doc, val) in accessor.iter_docid_vals(docs) {
+        for (doc, val) in accessor.iter_docid_vals(&docs) {
             let bucket_pos = get_bucket_pos(val, buckets);
             if multivalued {
                 // The fetcher makes equal range hits consecutive within each document.
@@ -731,8 +732,8 @@ mod tests {
         let mut ctx = AggregationsSegmentCtx::new(context);
         let mut collector = build_segment_agg_collectors(&mut ctx, agg_tree)?;
         collector.prepare_max_bucket(0, &ctx)?;
-        collector.collect(0, &[0], &mut ctx)?;
-        collector.collect(0, &[1], &mut ctx)?;
+        collector.collect(0, StrictlySortedU32Slice::assume_sorted(&[0]), &mut ctx)?;
+        collector.collect(0, StrictlySortedU32Slice::assume_sorted(&[1]), &mut ctx)?;
         collector.flush(&mut ctx)?;
         let mut result = IntermediateAggregationResults::default();
         collector.add_intermediate_aggregation_result(&ctx, &mut result, 0)?;

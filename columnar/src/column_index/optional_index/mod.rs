@@ -4,7 +4,7 @@ use std::sync::Arc;
 mod set;
 mod set_block;
 
-use common::{BinarySerializable, OwnedBytes, VInt};
+use common::{BinarySerializable, OwnedBytes, StrictlySortedU32Slice, VInt};
 pub use set::{SelectCursor, Set, SetCodec};
 use set_block::{
     DENSE_BLOCK_NUM_BYTES, DenseBlock, DenseBlockCodec, SparseBlock, SparseBlockCodec,
@@ -321,12 +321,11 @@ impl OptionalIndex {
 
     /// Appends the queried doc ids that exist in this index and their corresponding ranks.
     ///
-    /// Sorted input is processed one encoded block at a time. Unsorted input is supported too,
-    /// but falls back to independent lookups in order to preserve its input order.
+    /// Doc ids are processed one encoded block at a time.
     #[inline]
     pub fn rank_if_exists_batch(
         &self,
-        doc_ids: &[DocId],
+        doc_ids: StrictlySortedU32Slice<'_>,
         doc_ids_out: &mut Vec<DocId>,
         row_ids_out: &mut Vec<RowId>,
     ) {
@@ -334,16 +333,6 @@ impl OptionalIndex {
         // in the middle of the batch.
         doc_ids_out.reserve(doc_ids.len());
         row_ids_out.reserve(doc_ids.len());
-        // TODO: change the API to require sorted input, and remove the fallback.
-        if !doc_ids.is_sorted() {
-            for &doc_id in doc_ids {
-                if let Some(row_id) = self.rank_if_exists(doc_id) {
-                    doc_ids_out.push(doc_id);
-                    row_ids_out.push(row_id);
-                }
-            }
-            return;
-        }
 
         let mut block_doc_start = 0usize;
         while block_doc_start < doc_ids.len() {

@@ -1,5 +1,7 @@
 use std::cmp::Ordering;
 
+use common::StrictlySortedU32Slice;
+
 use super::occur_weights::OccurWeights;
 use crate::docset::{SeekDangerResult, COLLECT_BLOCK_BUFFER_LEN};
 use crate::index::SegmentReader;
@@ -632,7 +634,7 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
     fn for_each_no_score(
         &self,
         reader: &SegmentReader,
-        callback: &mut dyn FnMut(&[DocId]),
+        callback: &mut dyn FnMut(StrictlySortedU32Slice<'_>),
     ) -> crate::Result<()> {
         let scorer = self.complex_scorer(reader, 1.0, || DoNothingCombiner)?;
         let num_docs = reader.num_docs();
