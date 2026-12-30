@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use columnar::{Cardinality, ColumnValues, RowId};
+use common::StrictlySortedU32Slice;
 
 use crate::aggregation::value_source::ValueSource;
 use crate::DocId;
@@ -47,7 +48,11 @@ impl ColumnBlockAccessor {
     /// [`Self::fetch_block_with_missing_unique_per_doc`] instead, so duplicate values do not
     /// inflate document counts.
     #[inline]
-    fn fetch_block<S: ValueSource + ?Sized>(&mut self, docs: &[DocId], source: &mut S) {
+    fn fetch_block<S: ValueSource + ?Sized>(
+        &mut self,
+        docs: StrictlySortedU32Slice<'_>,
+        source: &mut S,
+    ) {
         self.cardinality = source.load_block(
             docs,
             &mut self.val_cache,
@@ -61,16 +66,18 @@ impl ColumnBlockAccessor {
             !self.cardinality.is_full() || self.val_cache.len() == docs.len(),
             "a Full source must return exactly one value per input doc"
         );
+        debug_assert!(
+            self.cardinality.is_full() || self.docid_cache.is_sorted(),
+            "a source must return its docids in the order of the input docs"
+        );
     }
 
     /// Fetches a block from a column known to be full (hence we pass the ColumnValue Object
     /// directly).
-    ///
-    /// docs needs to be strictly increasing.
     #[inline]
     pub(crate) fn fetch_full_column_block(
         &mut self,
-        docs: &[DocId],
+        docs: StrictlySortedU32Slice<'_>,
         column_values: &dyn ColumnValues<u64>,
     ) {
         super::load_full_column_values(docs, column_values, &mut self.val_cache);
@@ -82,7 +89,7 @@ impl ColumnBlockAccessor {
     #[inline]
     pub(crate) fn fetch_block_with_missing<S: ValueSource + ?Sized>(
         &mut self,
-        docs: &[DocId],
+        docs: StrictlySortedU32Slice<'_>,
         source: &mut S,
         missing_opt: Option<u64>,
     ) {
@@ -95,7 +102,7 @@ impl ColumnBlockAccessor {
     #[inline]
     pub(crate) fn fetch_block_with_missing_ordered<S: ValueSource + ?Sized>(
         &mut self,
-        docs: &[DocId],
+        docs: StrictlySortedU32Slice<'_>,
         source: &mut S,
         missing_opt: Option<u64>,
         ordered: bool,
@@ -132,7 +139,7 @@ impl ColumnBlockAccessor {
             }
             debug_assert_eq!(remaining_hits, 0);
             self.docid_cache.clear();
-            self.docid_cache.extend_from_slice(docs);
+            self.docid_cache.extend_from_slice(&docs);
             return;
         }
 
@@ -178,7 +185,7 @@ impl ColumnBlockAccessor {
     #[inline]
     pub(crate) fn fetch_block_with_missing_unique_per_doc(
         &mut self,
-        docs: &[DocId],
+        docs: StrictlySortedU32Slice<'_>,
         source: &mut dyn ValueSource,
         missing: Option<u64>,
         ordered: bool,
@@ -257,10 +264,12 @@ impl ColumnBlockAccessor {
     }
 
     /// Returns whether the last fetched block contains exactly one aligned value per input doc.
+    ///
+    /// Precondition: `docs` are the docs passed to the last `fetch_block*` call.
     #[inline]
-    pub(crate) fn has_one_value_per_doc(&self, docs: &[DocId]) -> bool {
+    pub(crate) fn has_one_value_per_doc(&self, docs: StrictlySortedU32Slice<'_>) -> bool {
         self.val_cache.len() == docs.len()
-            && (self.cardinality.is_full() || self.docid_cache == docs)
+            && (self.cardinality.is_full() || self.docid_cache == docs.as_slice())
     }
 
     /// Whether any document has multiple values in the loaded batch.
@@ -297,13 +306,14 @@ impl ColumnBlockAccessor {
     }
 }
 
-/// Given two sorted lists of docids `docs` and `hits`, hits is a subset of `docs`.
-/// Write in the output Vec all of the docs that are not in `hits`.
+/// Writes in the output Vec all of the docs of `docs` that are not in `hits`.
+///
+/// Precondition: `hits` only contains docs from `docs`, in the same order. A doc can be repeated.
 ///
 /// If output contains elements when called they will be cleared as a preliminary step.
 ///
 /// TODO optimize me. It could work with run length and branch-free.
-fn find_missing_docs(docs: &[u32], hits: &[u32], output: &mut Vec<u32>) {
+fn find_missing_docs(docs: StrictlySortedU32Slice<'_>, hits: &[u32], output: &mut Vec<u32>) {
     output.clear();
     let mut docs_iter = docs.iter().copied();
     let mut hits_iter = hits.iter().copied();
@@ -339,6 +349,10 @@ mod tests {
 
     use super::*;
 
+    fn sorted(docs: &[DocId]) -> StrictlySortedU32Slice<'_> {
+        StrictlySortedU32Slice::try_new(docs).unwrap()
+    }
+
     #[derive(Debug)]
     struct TestValueSource {
         cardinality: Cardinality,
@@ -352,7 +366,7 @@ mod tests {
 
         fn load_block(
             &mut self,
-            docs: &[DocId],
+            docs: StrictlySortedU32Slice<'_>,
             values: &mut Vec<u64>,
             docids: &mut Vec<DocId>,
             row_ids: &mut Vec<RowId>,
@@ -385,9 +399,9 @@ mod tests {
         let dyn_source: &mut dyn ValueSource = &mut source;
         let mut accessor = ColumnBlockAccessor::default();
 
-        accessor.fetch_block(&docs, dyn_source);
+        accessor.fetch_block(sorted(&docs), dyn_source);
 
-        assert!(accessor.has_one_value_per_doc(&docs));
+        assert!(accessor.has_one_value_per_doc(sorted(&docs)));
         assert_eq!(
             accessor.iter_docid_vals(&docs).collect::<Vec<_>>(),
             [(2, 20), (4, 40), (8, 80)]
@@ -421,9 +435,14 @@ mod tests {
                 cardinality: Cardinality::Multivalued,
                 entries,
             };
-            accessor.fetch_block(&docs, &mut source);
+            accessor.fetch_block(sorted(&docs), &mut source);
             assert_eq!(accessor.is_batch_multivalued(), expected);
-            accessor.fetch_block_with_missing_unique_per_doc(&docs, &mut source, Some(99), true);
+            accessor.fetch_block_with_missing_unique_per_doc(
+                sorted(&docs),
+                &mut source,
+                Some(99),
+                true,
+            );
             assert_eq!(accessor.is_batch_multivalued(), expected);
         }
 
@@ -431,12 +450,12 @@ mod tests {
             cardinality: Cardinality::Multivalued,
             entries: vec![(0, 12), (0, 12)],
         };
-        accessor.fetch_block(&docs, &mut source);
+        accessor.fetch_block(sorted(&docs), &mut source);
         assert!(accessor.is_batch_multivalued());
-        accessor.fetch_block_with_missing_unique_per_doc(&docs, &mut source, None, false);
+        accessor.fetch_block_with_missing_unique_per_doc(sorted(&docs), &mut source, None, false);
         assert!(!accessor.is_batch_multivalued());
 
-        accessor.fetch_block(&docs, &mut source);
+        accessor.fetch_block(sorted(&docs), &mut source);
         assert!(accessor.is_batch_multivalued());
     }
 
@@ -447,11 +466,11 @@ mod tests {
             cardinality: Cardinality::Multivalued,
             entries: vec![(0, 12), (0, 15)],
         };
-        accessor.fetch_block_with_missing_unique_per_doc(&[0], &mut source, None, false);
+        accessor.fetch_block_with_missing_unique_per_doc(sorted(&[0]), &mut source, None, false);
         assert!(accessor.is_batch_multivalued());
 
         let column = full_column(&[25]);
-        accessor.fetch_full_column_block(&[0], &*column.values);
+        accessor.fetch_full_column_block(sorted(&[0]), &*column.values);
         assert_eq!(accessor.docids(), &[0, 0]);
         assert!(!accessor.is_batch_multivalued());
     }
@@ -482,14 +501,14 @@ mod tests {
         });
         let mut accessor = ColumnBlockAccessor::default();
 
-        accessor.fetch_block(&docs, &mut *computed);
-        assert!(!accessor.has_one_value_per_doc(&docs));
+        accessor.fetch_block(sorted(&docs), &mut *computed);
+        assert!(!accessor.has_one_value_per_doc(sorted(&docs)));
         assert_eq!(
             accessor.iter_docid_vals(&docs).collect::<Vec<_>>(),
             [(1, 11), (3, 33)]
         );
 
-        accessor.fetch_block_with_missing(&docs, &mut *computed, Some(99));
+        accessor.fetch_block_with_missing(sorted(&docs), &mut *computed, Some(99));
         let mut pairs = accessor.iter_docid_vals(&docs).collect::<Vec<_>>();
         pairs.sort_unstable();
         assert_eq!(pairs, [(0, 99), (1, 11), (2, 99), (3, 33)]);
@@ -501,7 +520,7 @@ mod tests {
         let hits: Vec<u32> = vec![2, 4, 6, 8, 10];
 
         let mut missing_docs: Vec<u32> = Vec::new();
-        find_missing_docs(&docs, &hits, &mut missing_docs);
+        find_missing_docs(sorted(&docs), &hits, &mut missing_docs);
         assert_eq!(missing_docs, [1, 3, 5, 7, 9]);
     }
 
@@ -510,7 +529,7 @@ mod tests {
         let docs: Vec<u32> = Vec::new();
         let hits: Vec<u32> = vec![2, 4, 6, 8, 10];
         let mut missing_docs: Vec<u32> = Vec::new();
-        find_missing_docs(&docs, &hits, &mut missing_docs);
+        find_missing_docs(sorted(&docs), &hits, &mut missing_docs);
         assert_eq!(missing_docs, [0u32; 0]);
     }
 
@@ -519,7 +538,7 @@ mod tests {
         let docs: &[u32] = &[1, 2, 3, 4, 5];
         let hits: &[u32] = &[];
         let mut missing_docs: Vec<u32> = vec![10];
-        find_missing_docs(docs, hits, &mut missing_docs);
+        find_missing_docs(sorted(docs), hits, &mut missing_docs);
         assert_eq!(&missing_docs, &[1u32, 2, 3, 4, 5]);
     }
 
@@ -531,8 +550,8 @@ mod tests {
             entries: vec![(2, 20), (4, 40), (8, 80)],
         };
         let mut accessor = ColumnBlockAccessor::default();
-        accessor.fetch_block(&docs, &mut source);
-        assert!(accessor.has_one_value_per_doc(&docs));
+        accessor.fetch_block(sorted(&docs), &mut source);
+        assert!(accessor.has_one_value_per_doc(sorted(&docs)));
         assert_eq!(
             accessor.iter_docid_vals(&docs).collect::<Vec<_>>(),
             [(2, 20), (4, 40), (8, 80)]
@@ -548,9 +567,9 @@ mod tests {
         };
         let mut accessor = ColumnBlockAccessor::default();
 
-        accessor.fetch_block_with_missing_ordered(&docs, &mut source, Some(99), true);
+        accessor.fetch_block_with_missing_ordered(sorted(&docs), &mut source, Some(99), true);
 
-        assert!(accessor.has_one_value_per_doc(&docs));
+        assert!(accessor.has_one_value_per_doc(sorted(&docs)));
         assert_eq!(
             accessor.iter_docid_vals(&docs).collect::<Vec<_>>(),
             [(0, 99), (1, 10), (2, 99), (4, 40)]
@@ -566,9 +585,9 @@ mod tests {
         };
         let mut accessor = ColumnBlockAccessor::default();
 
-        accessor.fetch_block_with_missing_unique_per_doc(&docs, &mut source, None, false);
+        accessor.fetch_block_with_missing_unique_per_doc(sorted(&docs), &mut source, None, false);
 
-        assert!(!accessor.has_one_value_per_doc(&docs));
+        assert!(!accessor.has_one_value_per_doc(sorted(&docs)));
         assert_eq!(
             accessor.iter_docid_vals(&docs).collect::<Vec<_>>(),
             [(0, 1), (0, 3), (1, 5)]
@@ -593,7 +612,7 @@ mod tests {
         let mut accessor = ColumnBlockAccessor::default();
 
         accessor.fetch_block_with_missing_ordered(
-            &docs,
+            sorted(&docs),
             &mut (&column, ColumnType::U64),
             Some(99),
             true,
@@ -631,7 +650,7 @@ mod tests {
                 cardinality: Cardinality::Multivalued,
                 entries,
             };
-            accessor.fetch_block_with_missing_ordered(&docs, &mut source, Some(99), true);
+            accessor.fetch_block_with_missing_ordered(sorted(&docs), &mut source, Some(99), true);
             assert_eq!(
                 accessor.iter_docid_vals(&docs).collect::<Vec<_>>(),
                 expected
@@ -642,7 +661,7 @@ mod tests {
             cardinality: Cardinality::Multivalued,
             entries: Vec::new(),
         };
-        accessor.fetch_block_with_missing_ordered(&[], &mut source, Some(99), true);
+        accessor.fetch_block_with_missing_ordered(sorted(&[]), &mut source, Some(99), true);
         assert!(accessor.values().is_empty());
         assert!(accessor.docids().is_empty());
     }
@@ -735,7 +754,7 @@ mod tests {
         };
 
         let check = |accessor: &mut ColumnBlockAccessor, docs: &[u32]| {
-            accessor.fetch_block(docs, &mut (&column, ColumnType::U64));
+            accessor.fetch_block(sorted(docs), &mut (&column, ColumnType::U64));
             let got: Vec<(u32, u64)> = accessor.iter_docid_vals(docs).collect();
             let expected: Vec<(u32, u64)> = docs.iter().map(|&d| (d, vals[d as usize])).collect();
             assert_eq!(got, expected);

@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use columnar::ColumnType;
+use common::StrictlySortedU32Slice;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tantivy_bitpacker::minmax;
@@ -15,7 +16,7 @@ use crate::aggregation::intermediate_agg_result::{
 };
 use crate::aggregation::segment_agg_result::{BucketIdProvider, SegmentAggregationCollector};
 use crate::aggregation::*;
-use crate::TantivyError;
+use crate::{DocId, TantivyError};
 
 /// Contains all information required by the SegmentHistogramCollector to perform the
 /// histogram or date_histogram aggregation on a segment.
@@ -505,6 +506,39 @@ pub struct SegmentHistogramCollector<B, const SOURCE_CONTAINS_MULTIVALUES: bool>
     /// Theoretical bucket range derived from the column min/max, if dense `Vec` storage is
     /// viable. `None` keeps every parent bucket in the sparse hash map.
     dense_range: Option<DenseRange>,
+    /// Scratch buffer for [`find_sorted_run_ends`].
+    run_ends: Vec<u32>,
+}
+
+/// Splits `docs` into maximal strictly increasing runs, and writes the end offset of each run in
+/// `run_ends`.
+///
+/// Most of the time there is a single run. There are several of them if a doc is in several buckets
+/// (multivalued parent), or if the parent itself received its docs bucket by bucket (nested
+/// aggregations). The runs can then be very short, so both steps avoid unpredictable branches.
+fn find_sorted_run_ends(docs: &[DocId], run_ends: &mut Vec<u32>) {
+    run_ends.clear();
+    let Some(next_docs) = docs.get(1..) else {
+        return;
+    };
+    // No early exit, so that the compiler can vectorize this loop.
+    let mut is_sorted = true;
+    for (left, right) in docs.iter().zip(next_docs) {
+        is_sorted &= left < right;
+    }
+    if is_sorted {
+        run_ends.push(docs.len() as u32);
+        return;
+    }
+    // Always write the offset, but only move forward if a run ends there.
+    run_ends.resize(docs.len(), 0u32);
+    let mut num_runs: usize = 0;
+    for (i, (left, right)) in docs.iter().zip(next_docs).enumerate() {
+        run_ends[num_runs] = i as u32 + 1;
+        num_runs += usize::from(left >= right);
+    }
+    run_ends[num_runs] = docs.len() as u32;
+    run_ends.truncate(num_runs + 1);
 }
 
 impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregationCollector
@@ -530,7 +564,7 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let mem_pre = self.get_memory_consumption(parent_bucket_id);
@@ -556,7 +590,7 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         // Document IDs are needed for child collection and multivalued deduplication.
         if self.sub_agg.is_some() || multivalued {
             let mut previous = None;
-            for (doc, val) in accessor.iter_docid_vals(docs) {
+            for (doc, val) in accessor.iter_docid_vals(&docs) {
                 let val = f64_from_fastfield_u64(val, self.column_type);
                 if bounds.contains(val) {
                     let bucket_pos = get_bucket_pos(val);
@@ -606,6 +640,33 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         Ok(())
     }
 
+    /// Buckets often have a single doc in a call, and `collect` has a fixed cost. So we load the
+    /// values of many buckets at once.
+    fn collect_multiple(
+        &mut self,
+        bucket_ids: &[BucketId],
+        docs: &[DocId],
+        agg_data: &mut AggregationsSegmentCtx,
+    ) -> crate::Result<()> {
+        debug_assert_eq!(bucket_ids.len(), docs.len());
+        // Loading values requires strictly increasing docs, but `docs` is only sorted within each
+        // bucket.
+        let mut run_ends: Vec<u32> = std::mem::take(&mut self.run_ends);
+        find_sorted_run_ends(docs, &mut run_ends);
+        let mut start: usize = 0;
+        for &run_end in &run_ends {
+            let end = run_end as usize;
+            self.collect_multiple_sorted(
+                &bucket_ids[start..end],
+                StrictlySortedU32Slice::assume_sorted(&docs[start..end]),
+                agg_data,
+            )?;
+            start = end;
+        }
+        self.run_ends = run_ends;
+        Ok(())
+    }
+
     fn flush(&mut self, agg_data: &mut AggregationsSegmentCtx) -> crate::Result<()> {
         if let Some(sub_aggregation) = &mut self.sub_agg {
             sub_aggregation.flush(agg_data)?;
@@ -639,6 +700,84 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
 impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool>
     SegmentHistogramCollector<B, SOURCE_CONTAINS_MULTIVALUES>
 {
+    /// Same as `collect_multiple`, for docs that are strictly increasing across all of the buckets.
+    ///
+    /// Loads the values of all of the docs at once.
+    fn collect_multiple_sorted(
+        &mut self,
+        bucket_ids: &[BucketId],
+        docs: StrictlySortedU32Slice<'_>,
+        agg_data: &mut AggregationsSegmentCtx,
+    ) -> crate::Result<()> {
+        debug_assert_eq!(bucket_ids.len(), docs.len());
+        let bounds = self.req_data.bounds;
+        let interval = self.req_data.req.interval;
+        let offset = self.req_data.offset;
+        let dense_range = self.dense_range;
+        let accessor = &mut agg_data.column_block_accessor;
+        accessor.fetch_block_with_missing_unique_per_doc(
+            docs,
+            &mut *self.req_data.accessor,
+            None,
+            false,
+        );
+        let multivalued = SOURCE_CONTAINS_MULTIVALUES && accessor.is_batch_multivalued();
+        let mut previous = None;
+        let mut mem_delta_total: u64 = 0;
+        // Index in `docs` of the current doc.
+        let mut doc_idx = 0usize;
+        let mut pairs = accessor.iter_docid_vals(&docs).peekable();
+        while let Some(&(first_doc, _)) = pairs.peek() {
+            while docs[doc_idx] < first_doc {
+                doc_idx += 1;
+            }
+            let parent_bucket_id = bucket_ids[doc_idx];
+            let store = &mut self.parent_buckets[parent_bucket_id as usize];
+            let mem_pre = store.memory_consumption();
+            store.maybe_densify(dense_range);
+            while let Some(&(doc, val)) = pairs.peek() {
+                while docs[doc_idx] < doc {
+                    doc_idx += 1;
+                }
+                if bucket_ids[doc_idx] != parent_bucket_id {
+                    break;
+                }
+                pairs.next();
+                let val = f64_from_fastfield_u64(val, self.column_type);
+                if !bounds.contains(val) {
+                    continue;
+                }
+                let bucket_pos = get_bucket_pos_f64(val, interval, offset) as i64;
+                if multivalued {
+                    if previous == Some((doc, bucket_pos)) {
+                        continue;
+                    }
+                    previous = Some((doc, bucket_pos));
+                }
+                let bucket = store.get_or_create(bucket_pos, &mut self.bucket_id_provider, |pos| {
+                    get_bucket_key_from_pos(pos as f64, interval, offset)
+                });
+                bucket.doc_count += 1;
+                if let Some(sub_agg) = &mut self.sub_agg {
+                    sub_agg.push(bucket.bucket_id.to_bucket_id(), doc);
+                }
+            }
+            mem_delta_total += store.memory_consumption().saturating_sub(mem_pre);
+        }
+        // Releases the borrow of the buffers.
+        drop(pairs);
+        if mem_delta_total > 0 {
+            agg_data
+                .context
+                .limits
+                .add_memory_consumed(mem_delta_total)?;
+        }
+        if let Some(sub_agg) = &mut self.sub_agg {
+            sub_agg.check_flush_local(agg_data)?;
+        }
+        Ok(())
+    }
+
     fn get_memory_consumption(&self, parent_bucket_id: BucketId) -> u64 {
         self.parent_buckets[parent_bucket_id as usize].memory_consumption()
     }
@@ -685,6 +824,7 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool>
             column_type,
             bucket_id_provider: BucketIdProvider::default(),
             dense_range,
+            run_ends: Vec::new(),
         }
     }
 }
@@ -703,6 +843,7 @@ impl SegmentHistogramCollector<(), false> {
             column_type,
             bucket_id_provider: BucketIdProvider::default(),
             dense_range: None,
+            run_ends: Vec::new(),
         }
     }
 
@@ -993,9 +1134,13 @@ pub(crate) fn generate_buckets_with_opt_minmax(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
 
     use pretty_assertions::assert_eq;
-    use serde_json::Value;
+    use proptest::prelude::*;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    use serde_json::{json, Value};
 
     use super::*;
     use crate::aggregation::agg_result::AggregationResults;
@@ -1125,8 +1270,8 @@ mod tests {
         let mut ctx = AggregationsSegmentCtx::new(context);
         let mut collector = build_segment_agg_collectors(&mut ctx, agg_tree)?;
         collector.prepare_max_bucket(0, &ctx)?;
-        collector.collect(0, &[0], &mut ctx)?;
-        collector.collect(0, &[1], &mut ctx)?;
+        collector.collect(0, StrictlySortedU32Slice::assume_sorted(&[0]), &mut ctx)?;
+        collector.collect(0, StrictlySortedU32Slice::assume_sorted(&[1]), &mut ctx)?;
         collector.flush(&mut ctx)?;
         let mut result = IntermediateAggregationResults::default();
         collector.add_intermediate_aggregation_result(&ctx, &mut result, 0)?;
@@ -2020,5 +2165,144 @@ mod tests {
         assert_eq!(res["myhisto"]["buckets"].as_array().unwrap().len(), 0);
 
         Ok(())
+    }
+
+    fn check_run_ends(docs: &[DocId]) {
+        let mut expected: Vec<u32> = Vec::new();
+        for run in docs.chunk_by(|left, right| left < right) {
+            expected.push(expected.last().unwrap_or(&0) + run.len() as u32);
+        }
+        // The content of an earlier call must be ignored.
+        let mut run_ends: Vec<u32> = vec![42; 3];
+        find_sorted_run_ends(docs, &mut run_ends);
+        assert_eq!(run_ends, expected, "docs: {docs:?}");
+    }
+
+    #[test]
+    fn test_find_sorted_run_ends() {
+        check_run_ends(&[]);
+        check_run_ends(&[5]);
+        check_run_ends(&[1, 2, 7]);
+        check_run_ends(&[1, 1]);
+        check_run_ends(&[3, 2, 1]);
+        check_run_ends(&[1, 4, 4, 5, 2, 3]);
+    }
+
+    proptest! {
+        #[test]
+        fn test_proptest_find_sorted_run_ends(docs in prop::collection::vec(0u32..40, 0..100)) {
+            check_run_ends(&docs);
+        }
+    }
+
+    /// Counts of `terms(outer) > terms(inner) > histogram(score)`, by (outer, inner, bucket).
+    /// `inner` is `None` for `terms(outer) > histogram(score)`.
+    type HistogramCounts = std::collections::BTreeMap<(u64, Option<u64>, i64), u64>;
+
+    fn read_histogram_counts(
+        parent: &Value,
+        outer: u64,
+        inner: Option<u64>,
+        counts: &mut HistogramCounts,
+    ) {
+        for bucket in parent["histo"]["buckets"].as_array().unwrap() {
+            let doc_count: u64 = bucket["doc_count"].as_u64().unwrap();
+            if doc_count > 0 {
+                let key = bucket["key"].as_f64().unwrap() as i64;
+                counts.insert((outer, inner, key), doc_count);
+            }
+        }
+    }
+
+    /// A histogram below one or two terms aggregations gets batches of docs of many buckets.
+    /// With two levels or multivalued terms, the docs of a batch are not sorted.
+    #[test]
+    fn test_histogram_under_terms_matches_naive_counts() {
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        const INTERVAL: u64 = 10;
+        for max_terms_per_doc in [1u64, 3] {
+            for max_scores_per_doc in [1u64, 3] {
+                let mut schema_builder = Schema::builder();
+                let outer_field = schema_builder.add_u64_field("outer", FAST);
+                let inner_field = schema_builder.add_u64_field("inner", FAST);
+                let score_field = schema_builder.add_f64_field("score", FAST);
+                let index = Index::create_in_ram(schema_builder.build());
+                let mut index_writer = index.writer_for_tests().unwrap();
+                let mut rng = StdRng::seed_from_u64(max_terms_per_doc * 10 + max_scores_per_doc);
+                let mut expected_one_level = HistogramCounts::new();
+                let mut expected_two_levels = HistogramCounts::new();
+                for _ in 0..6_000 {
+                    // All of the fields have docs without a value.
+                    let mut random_values = |max_num_values: u64, max_value: u64| -> Vec<u64> {
+                        let num_values = rng.random_range(0..=max_num_values);
+                        (0..num_values)
+                            .map(|_| rng.random_range(0..max_value))
+                            .collect()
+                    };
+                    let outer_vals: Vec<u64> = random_values(max_terms_per_doc, 100);
+                    let inner_vals: Vec<u64> = random_values(max_terms_per_doc, 40);
+                    let scores: Vec<u64> = random_values(max_scores_per_doc, 60);
+                    let mut doc = crate::TantivyDocument::default();
+                    outer_vals
+                        .iter()
+                        .for_each(|val| doc.add_u64(outer_field, *val));
+                    inner_vals
+                        .iter()
+                        .for_each(|val| doc.add_u64(inner_field, *val));
+                    scores
+                        .iter()
+                        .for_each(|val| doc.add_f64(score_field, *val as f64));
+                    index_writer.add_document(doc).unwrap();
+
+                    // A doc is counted once per bucket.
+                    let outer_vals: BTreeSet<u64> = outer_vals.into_iter().collect();
+                    let inner_vals: BTreeSet<u64> = inner_vals.into_iter().collect();
+                    let bucket_keys: BTreeSet<i64> = scores
+                        .iter()
+                        .map(|score| (score / INTERVAL * INTERVAL) as i64)
+                        .collect();
+                    for &outer in &outer_vals {
+                        for &key in &bucket_keys {
+                            *expected_one_level.entry((outer, None, key)).or_default() += 1;
+                            for &inner in &inner_vals {
+                                let count = expected_two_levels.entry((outer, Some(inner), key));
+                                *count.or_default() += 1;
+                            }
+                        }
+                    }
+                }
+                index_writer.commit().unwrap();
+
+                let histo = json!({"histogram": {"field": "score", "interval": INTERVAL}});
+                let request = json!({
+                    "outer": {
+                        "terms": {"field": "outer", "size": 1000},
+                        "aggs": {
+                            "histo": histo,
+                            "inner": {
+                                "terms": {"field": "inner", "size": 1000},
+                                "aggs": {"histo": histo}
+                            }
+                        }
+                    }
+                });
+                let request: Aggregations = serde_json::from_value(request).unwrap();
+                let result: Value = exec_request(request, &index).unwrap();
+                let mut one_level = HistogramCounts::new();
+                let mut two_levels = HistogramCounts::new();
+                for outer_bucket in result["outer"]["buckets"].as_array().unwrap() {
+                    let outer: u64 = outer_bucket["key"].as_f64().unwrap() as u64;
+                    read_histogram_counts(outer_bucket, outer, None, &mut one_level);
+                    for inner_bucket in outer_bucket["inner"]["buckets"].as_array().unwrap() {
+                        let inner: u64 = inner_bucket["key"].as_f64().unwrap() as u64;
+                        read_histogram_counts(inner_bucket, outer, Some(inner), &mut two_levels);
+                    }
+                }
+                assert_eq!(one_level, expected_one_level);
+                assert_eq!(two_levels, expected_two_levels);
+            }
+        }
     }
 }

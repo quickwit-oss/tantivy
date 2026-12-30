@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use common::BitSet;
+use common::{BitSet, StrictlySortedU32Slice};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::aggregation::agg_data::{build_sub_agg_collectors, AggNode, AggregationsSegmentCtx};
@@ -600,7 +600,7 @@ impl<B: SubAggBuffer> SegmentAggregationCollector for SegmentFilterCollector<B> 
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         if docs.is_empty() {
@@ -613,7 +613,7 @@ impl<B: SubAggBuffer> SegmentAggregationCollector for SegmentFilterCollector<B> 
         self.matching_docs_buffer.clear();
         self.req_data
             .evaluator
-            .filter_batch(docs, &mut self.matching_docs_buffer);
+            .filter_batch(docs.as_slice(), &mut self.matching_docs_buffer);
 
         bucket.doc_count += self.matching_docs_buffer.len() as u64;
 

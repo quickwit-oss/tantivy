@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
+use common::StrictlySortedU32Slice;
 use itertools::Itertools;
 
 use crate::{
-    CURRENT_VERSION, Cardinality, Column, ColumnarReader, DynamicColumn, StackMergeOrder,
+    CURRENT_VERSION, Cardinality, Column, ColumnarReader, DocId, DynamicColumn, StackMergeOrder,
     merge_columnar,
 };
 
@@ -135,7 +136,12 @@ fn check_column<F: Fn(u32) -> Vec<RowIdAndValue>>(column: &Column<u64>, expected
         let values = column.values_for_doc(doc).collect_vec();
         assert_eq!(values, expected(doc).iter().map(|x| x.value).collect_vec());
         let mut row_ids = Vec::new();
-        column.row_ids_for_docs(&[doc], &mut vec![], &mut row_ids);
+        let single_doc: [DocId; 1] = [doc];
+        column.row_ids_for_docs(
+            StrictlySortedU32Slice::try_new(&single_doc).unwrap(),
+            &mut vec![],
+            &mut row_ids,
+        );
         assert_eq!(
             row_ids,
             expected(doc).iter().map(|x| x.row_id).collect_vec()
@@ -146,13 +152,18 @@ fn check_column<F: Fn(u32) -> Vec<RowIdAndValue>>(column: &Column<u64>, expected
         // Docid rowid conversion
         let mut row_ids = Vec::new();
         let safe_next_doc = |doc: u32| (doc + 1).min(num_docs - 1);
-        column
-            .index
-            .docids_to_rowids(&[doc, safe_next_doc(doc)], &mut vec![], &mut row_ids);
-        let expected_rowids = expected(doc)
+        // The last doc has no next doc.
+        let mut docs: Vec<DocId> = vec![doc, safe_next_doc(doc)];
+        docs.dedup();
+        column.index.docids_to_rowids(
+            StrictlySortedU32Slice::try_new(&docs).unwrap(),
+            &mut vec![],
+            &mut row_ids,
+        );
+        let expected_rowids = docs
             .iter()
+            .flat_map(|&doc| expected(doc))
             .map(|x| x.row_id)
-            .chain(expected(safe_next_doc(doc)).iter().map(|x| x.row_id))
             .collect_vec();
         assert_eq!(row_ids, expected_rowids);
         let rowid_range = column

@@ -9,7 +9,7 @@ use std::io::Write;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
-use common::BinarySerializable;
+use common::{BinarySerializable, StrictlySortedU32Slice};
 pub use dictionary_encoded::{DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn};
 #[cfg(feature = "plain_codec")]
 pub(crate) use plain::PlainColumnSerializer;
@@ -128,7 +128,7 @@ impl<T: PartialOrd + Copy + Debug + Send + Sync + 'static> Column<T> {
     #[inline]
     pub fn row_ids_for_docs(
         &self,
-        doc_ids: &[DocId],
+        doc_ids: StrictlySortedU32Slice<'_>,
         doc_ids_out: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
     ) {

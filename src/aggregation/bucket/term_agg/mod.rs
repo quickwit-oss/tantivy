@@ -7,7 +7,7 @@ use columnar::{
     ColumnType, DictionaryEncodedStrColumn, MonotonicallyMappableToU128,
     MonotonicallyMappableToU64, NumericalValue,
 };
-use common::{BitSet, TinySet};
+use common::{BitSet, StrictlySortedU32Slice, TinySet};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -1053,7 +1053,7 @@ impl<TermMap: TermAggregationMap, B: SubAggBuffer> SegmentAggregationCollector
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let mem_pre = self.get_memory_consumption(parent_bucket_id);
@@ -1071,7 +1071,7 @@ impl<TermMap: TermAggregationMap, B: SubAggBuffer> SegmentAggregationCollector
 
         if let Some(sub_agg) = &mut self.sub_agg {
             let term_buckets = &mut self.parent_buckets[parent_bucket_id as usize];
-            let it = agg_data.column_block_accessor.iter_docid_vals(docs);
+            let it = agg_data.column_block_accessor.iter_docid_vals(&docs);
             if let Some(allowed_bs) = req_data.allowed_term_ids.as_ref() {
                 let it = it.filter(move |&(_doc, term_id)| allowed_bs.contains(term_id as u32));
                 Self::collect_terms_with_docs(

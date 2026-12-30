@@ -2,6 +2,7 @@ use std::fmt::Debug;
 use std::ops::Range;
 
 use columnar::ColumnType;
+use common::StrictlySortedU32Slice;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -298,7 +299,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let accessor = &mut agg_data.column_block_accessor;
@@ -322,7 +323,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         if self.prefix_max_ends.is_empty() {
             // Disjoint ranges need only one lookup per value.
             let mut previous = None;
-            for (doc, val) in accessor.iter_docid_vals(docs) {
+            for (doc, val) in accessor.iter_docid_vals(&docs) {
                 let pos = get_bucket_pos(val, buckets);
                 if multivalued {
                     if previous == Some((doc, pos)) {
@@ -334,7 +335,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
             }
         } else {
             let mut previous = None;
-            for (doc, val) in accessor.iter_docid_vals(docs) {
+            for (doc, val) in accessor.iter_docid_vals(&docs) {
                 // Skip the prefix that has already ended, and stop at the first
                 // range that has not started yet. Nested ranges can end in any order.
                 let first = self
@@ -1077,8 +1078,8 @@ mod tests {
         let mut ctx = AggregationsSegmentCtx::new(context);
         let mut collector = build_segment_agg_collectors(&mut ctx, agg_tree)?;
         collector.prepare_max_bucket(0, &ctx)?;
-        collector.collect(0, &[0], &mut ctx)?;
-        collector.collect(0, &[1], &mut ctx)?;
+        collector.collect(0, StrictlySortedU32Slice::assume_sorted(&[0]), &mut ctx)?;
+        collector.collect(0, StrictlySortedU32Slice::assume_sorted(&[1]), &mut ctx)?;
         collector.flush(&mut ctx)?;
         let mut result = IntermediateAggregationResults::default();
         collector.add_intermediate_aggregation_result(&ctx, &mut result, 0)?;

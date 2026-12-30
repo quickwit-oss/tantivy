@@ -8,6 +8,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use columnar::{Cardinality, ColumnType, ColumnValues};
+use common::StrictlySortedU32Slice;
 
 use super::{
     SegmentTermCollector, TermBucketWithLanes, TermsAggReqData, VecTermBuckets,
@@ -44,7 +45,7 @@ const NUM_LARGE_LINEAR_BUCKETS: usize = 8;
 trait BucketResolver: 'static {
     /// Fetches the histogram values needed for this block. Resolvers that do not inspect the
     /// histogram column (notably [`FlattenedSingleBucketResolver`]) leave this as a no-op.
-    fn prepare_block(&mut self, docs: &[crate::DocId]);
+    fn prepare_block(&mut self, docs: StrictlySortedU32Slice<'_>);
 
     /// Number of logical histogram buckets produced by this resolver.
     fn num_buckets(&self) -> usize;
@@ -90,7 +91,7 @@ struct SingleBucketResolver {
 
 impl BucketResolver for SingleBucketResolver {
     #[inline]
-    fn prepare_block(&mut self, _docs: &[crate::DocId]) {}
+    fn prepare_block(&mut self, _docs: StrictlySortedU32Slice<'_>) {}
 
     #[inline]
     fn num_buckets(&self) -> usize {
@@ -156,7 +157,7 @@ impl ComputedBucketResolver {
 
 impl BucketResolver for ComputedBucketResolver {
     #[inline]
-    fn prepare_block(&mut self, docs: &[crate::DocId]) {
+    fn prepare_block(&mut self, docs: StrictlySortedU32Slice<'_>) {
         self.hist_block
             .fetch_full_column_block(docs, &*self.column_values);
     }
@@ -270,7 +271,7 @@ impl<const NUM_BUCKETS: usize> LinearBucketResolver<NUM_BUCKETS> {
 
 impl<const NUM_BUCKETS: usize> BucketResolver for LinearBucketResolver<NUM_BUCKETS> {
     #[inline]
-    fn prepare_block(&mut self, docs: &[crate::DocId]) {
+    fn prepare_block(&mut self, docs: StrictlySortedU32Slice<'_>) {
         self.hist_block
             .fetch_full_column_block(docs, &*self.column_values);
     }
@@ -444,7 +445,7 @@ impl<R: BucketResolver, const LANES: usize> SegmentAggregationCollector
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: StrictlySortedU32Slice<'_>,
         _agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         debug_assert_eq!(

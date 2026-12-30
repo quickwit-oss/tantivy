@@ -23,6 +23,9 @@ pub const BLOCK_NUM_TINYBITSETS: usize = 16;
 pub const BLOCK_WINDOW: u32 = BLOCK_NUM_TINYBITSETS as u32 * 64;
 
 /// Represents an iterable set of sorted doc ids.
+///
+/// Contract: doc ids are strictly increasing, so a doc is never returned twice. Collectors rely on
+/// it (see [`SegmentCollector::collect_block`](crate::collector::SegmentCollector::collect_block)).
 pub trait DocSet: Send {
     /// Goes to the next element.
     ///
@@ -32,6 +35,8 @@ pub trait DocSet: Send {
     /// let doc = docset.advance();
     /// assert_eq!(doc, docset.doc());
     /// ```
+    ///
+    /// Unless it is [`TERMINATED`], the returned doc is strictly greater than the previous one.
     ///
     /// If we reached the end of the `DocSet`, [`TERMINATED`] should be returned.
     ///
@@ -119,6 +124,8 @@ pub trait DocSet: Send {
     /// If we reach the end of the `DocSet` before filling
     /// it entirely, then the buffer is filled up to this point, and
     /// return value is the number of elements that were filled.
+    ///
+    /// The filled part of the buffer must be strictly increasing, and so must successive buffers.
     ///
     /// # Warning
     ///
