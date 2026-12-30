@@ -8,6 +8,7 @@ use hashbrown::hash_table::Entry;
 use hashbrown::HashTable;
 use rustc_hash::FxBuildHasher;
 
+use crate::aggregation::agg_limits::MemoryConsumption;
 use crate::aggregation::value_source::ValueSourceDictionary;
 
 /// An append-only dictionary that interns terms and assigns them term ords.
@@ -106,6 +107,15 @@ impl DynamicTermDictionary {
     }
 }
 
+impl MemoryConsumption for DynamicTermDictionary {
+    /// Heap bytes of the term cache and the buckets of the hash table (one control byte per bucket,
+    /// like the `HashMap` estimate).
+    fn memory_consumption(&self) -> usize {
+        self.terms.heap_size()
+            + self.term_ords.capacity() * (std::mem::size_of::<TermOrdItem>() + 1)
+    }
+}
+
 impl ValueSourceDictionary for DynamicTermDictionary {
     fn num_terms(&self) -> u64 {
         DynamicTermDictionary::num_terms(self)
@@ -179,6 +189,17 @@ mod tests {
             assert_eq!(dictionary.term(i), Some(i.to_string().as_bytes()));
         }
         assert_eq!(dictionary.num_terms(), 10_000);
+    }
+
+    #[test]
+    fn test_memory_consumption_includes_term_cache() {
+        let mut dictionary = DynamicTermDictionary::default();
+        dictionary.intern(b"abcde");
+        assert_eq!(
+            dictionary.memory_consumption(),
+            dictionary.terms.heap_size()
+                + dictionary.term_ords.capacity() * (std::mem::size_of::<TermOrdItem>() + 1)
+        );
     }
 
     #[test]
