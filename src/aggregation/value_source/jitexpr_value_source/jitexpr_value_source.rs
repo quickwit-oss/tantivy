@@ -1,7 +1,7 @@
 //! The value sources of a jitexpr expression on a segment.
 
 use columnar::{Cardinality, ColumnIndex, ColumnType, MonotonicallyMappableToU64, RowId};
-use common::{SortedSetU32Ref, VersatileBuffer};
+use common::{StrictlySortedU32Slice, VersatileBuffer};
 use jitexpr::compile::CompiledFnCtx;
 use jitexpr::types::{VarType, VariableValue};
 
@@ -273,7 +273,7 @@ impl ValueSource for JitExprValueSource {
 
     fn load_block(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         values: &mut Vec<u64>,
         docids: &mut Vec<DocId>,
         _row_ids: &mut Vec<RowId>,
@@ -412,7 +412,7 @@ impl ValueSource for ConstantValueSource {
 
     fn load_block(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         values: &mut Vec<u64>,
         _docids: &mut Vec<DocId>,
         _row_ids: &mut Vec<RowId>,
@@ -515,7 +515,7 @@ mod tests {
         let mut docids = Vec::new();
         let mut row_ids = Vec::new();
         let cardinality = source.load_block(
-            SortedSetU32Ref::try_new(docs).unwrap(),
+            StrictlySortedU32Slice::try_new(docs).unwrap(),
             &mut values,
             &mut docids,
             &mut row_ids,

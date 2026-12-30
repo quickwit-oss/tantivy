@@ -4,7 +4,7 @@ use std::sync::Arc;
 mod set;
 mod set_block;
 
-use common::{BinarySerializable, OwnedBytes, SortedSetU32Ref, VInt};
+use common::{BinarySerializable, OwnedBytes, StrictlySortedU32Slice, VInt};
 pub use set::{SelectCursor, Set, SetCodec};
 use set_block::{
     DENSE_BLOCK_NUM_BYTES, DenseBlock, DenseBlockCodec, SparseBlock, SparseBlockCodec,
@@ -325,7 +325,7 @@ impl OptionalIndex {
     #[inline]
     pub fn rank_if_exists_batch(
         &self,
-        doc_ids: SortedSetU32Ref<'_>,
+        doc_ids: StrictlySortedU32Slice<'_>,
         doc_ids_out: &mut Vec<DocId>,
         row_ids_out: &mut Vec<RowId>,
     ) {

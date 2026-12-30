@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use common::SortedSetU32Ref;
+use common::StrictlySortedU32Slice;
 use itertools::Itertools;
 
 use crate::{
@@ -138,7 +138,7 @@ fn check_column<F: Fn(u32) -> Vec<RowIdAndValue>>(column: &Column<u64>, expected
         let mut row_ids = Vec::new();
         let single_doc: [DocId; 1] = [doc];
         column.row_ids_for_docs(
-            SortedSetU32Ref::try_new(&single_doc).unwrap(),
+            StrictlySortedU32Slice::try_new(&single_doc).unwrap(),
             &mut vec![],
             &mut row_ids,
         );
@@ -156,7 +156,7 @@ fn check_column<F: Fn(u32) -> Vec<RowIdAndValue>>(column: &Column<u64>, expected
         let mut docs: Vec<DocId> = vec![doc, safe_next_doc(doc)];
         docs.dedup();
         column.index.docids_to_rowids(
-            SortedSetU32Ref::try_new(&docs).unwrap(),
+            StrictlySortedU32Slice::try_new(&docs).unwrap(),
             &mut vec![],
             &mut row_ids,
         );

@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use columnar::{Cardinality, ColumnValues, RowId};
-use common::SortedSetU32Ref;
+use common::StrictlySortedU32Slice;
 
 use crate::aggregation::value_source::ValueSource;
 use crate::DocId;
@@ -48,7 +48,11 @@ impl ColumnBlockAccessor {
     /// [`Self::fetch_block_with_missing_unique_per_doc`] instead, so duplicate values do not
     /// inflate document counts.
     #[inline]
-    fn fetch_block<S: ValueSource + ?Sized>(&mut self, docs: SortedSetU32Ref<'_>, source: &mut S) {
+    fn fetch_block<S: ValueSource + ?Sized>(
+        &mut self,
+        docs: StrictlySortedU32Slice<'_>,
+        source: &mut S,
+    ) {
         self.cardinality = source.load_block(
             docs,
             &mut self.val_cache,
@@ -73,7 +77,7 @@ impl ColumnBlockAccessor {
     #[inline]
     pub(crate) fn fetch_full_column_block(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         column_values: &dyn ColumnValues<u64>,
     ) {
         super::load_full_column_values(docs, column_values, &mut self.val_cache);
@@ -85,7 +89,7 @@ impl ColumnBlockAccessor {
     #[inline]
     pub(crate) fn fetch_block_with_missing<S: ValueSource + ?Sized>(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         source: &mut S,
         missing_opt: Option<u64>,
     ) {
@@ -98,7 +102,7 @@ impl ColumnBlockAccessor {
     #[inline]
     pub(crate) fn fetch_block_with_missing_ordered<S: ValueSource + ?Sized>(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         source: &mut S,
         missing_opt: Option<u64>,
         ordered: bool,
@@ -181,7 +185,7 @@ impl ColumnBlockAccessor {
     #[inline]
     pub(crate) fn fetch_block_with_missing_unique_per_doc(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         source: &mut dyn ValueSource,
         missing: Option<u64>,
         ordered: bool,
@@ -263,7 +267,7 @@ impl ColumnBlockAccessor {
     ///
     /// Precondition: `docs` are the docs passed to the last `fetch_block*` call.
     #[inline]
-    pub(crate) fn has_one_value_per_doc(&self, docs: SortedSetU32Ref<'_>) -> bool {
+    pub(crate) fn has_one_value_per_doc(&self, docs: StrictlySortedU32Slice<'_>) -> bool {
         self.val_cache.len() == docs.len()
             && (self.cardinality.is_full() || self.docid_cache == docs.as_slice())
     }
@@ -309,7 +313,7 @@ impl ColumnBlockAccessor {
 /// If output contains elements when called they will be cleared as a preliminary step.
 ///
 /// TODO optimize me. It could work with run length and branch-free.
-fn find_missing_docs(docs: SortedSetU32Ref<'_>, hits: &[u32], output: &mut Vec<u32>) {
+fn find_missing_docs(docs: StrictlySortedU32Slice<'_>, hits: &[u32], output: &mut Vec<u32>) {
     output.clear();
     let mut docs_iter = docs.iter().copied();
     let mut hits_iter = hits.iter().copied();
@@ -345,8 +349,8 @@ mod tests {
 
     use super::*;
 
-    fn sorted(docs: &[DocId]) -> SortedSetU32Ref<'_> {
-        SortedSetU32Ref::try_new(docs).unwrap()
+    fn sorted(docs: &[DocId]) -> StrictlySortedU32Slice<'_> {
+        StrictlySortedU32Slice::try_new(docs).unwrap()
     }
 
     #[derive(Debug)]
@@ -362,7 +366,7 @@ mod tests {
 
         fn load_block(
             &mut self,
-            docs: SortedSetU32Ref<'_>,
+            docs: StrictlySortedU32Slice<'_>,
             values: &mut Vec<u64>,
             docids: &mut Vec<DocId>,
             row_ids: &mut Vec<RowId>,

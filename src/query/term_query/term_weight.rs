@@ -1,4 +1,4 @@
-use common::SortedSetU32Ref;
+use common::StrictlySortedU32Slice;
 
 use super::term_scorer::TermScorer;
 use crate::docset::{DocSet, COLLECT_BLOCK_BUFFER_LEN};
@@ -90,7 +90,7 @@ impl Weight for TermWeight {
     fn for_each_no_score(
         &self,
         reader: &SegmentReader,
-        callback: &mut dyn FnMut(SortedSetU32Ref<'_>),
+        callback: &mut dyn FnMut(StrictlySortedU32Slice<'_>),
     ) -> crate::Result<()> {
         match self.specialized_scorer(reader, 1.0)? {
             TermOrEmptyOrAllScorer::TermScorer(mut term_scorer) => {

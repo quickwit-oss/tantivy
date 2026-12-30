@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use columnar::column_values::CompactSpaceU64Accessor;
 use columnar::ColumnType;
-use common::SortedSetU32Ref;
+use common::StrictlySortedU32Slice;
 
 use super::{CardinalityAggReqData, CardinalityCollector};
 use crate::aggregation::agg_data::AggregationsSegmentCtx;
@@ -132,7 +132,7 @@ impl SegmentAggregationCollector for SegmentNumericCardinalityCollector {
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         agg_data.column_block_accessor.fetch_block_with_missing(

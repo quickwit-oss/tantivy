@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use std::marker::PhantomData;
 
 use columnar::{Column, DictionaryEncodedBytesColumn, DynamicColumn, HasAssociatedColumnType};
-use common::{BitSet, SortedSetU32, SortedSetU32Ref};
+use common::{BitSet, StrictlySortedU32Slice, StrictlySortedU32Vec};
 
 use crate::collector::{Collector, SegmentCollector};
 use crate::schema::Schema;
@@ -127,7 +127,7 @@ where
             segment_collector,
             predicate: self.predicate.clone(),
             t_predicate_value: PhantomData,
-            filtered_docs: SortedSetU32::with_capacity(crate::COLLECT_BLOCK_BUFFER_LEN),
+            filtered_docs: StrictlySortedU32Vec::with_capacity(crate::COLLECT_BLOCK_BUFFER_LEN),
         })
     }
 
@@ -148,7 +148,7 @@ pub struct FilterSegmentCollector<TSegmentCollector, TPredicate, TPredicateValue
     segment_collector: TSegmentCollector,
     predicate: TPredicate,
     t_predicate_value: PhantomData<TPredicateValue>,
-    filtered_docs: SortedSetU32,
+    filtered_docs: StrictlySortedU32Vec,
 }
 
 impl<TSegmentCollector, TPredicate, TPredicateValue>
@@ -185,7 +185,7 @@ where
         }
     }
 
-    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
+    fn collect_block(&mut self, docs: StrictlySortedU32Slice<'_>) {
         self.filtered_docs.clear();
         for &doc in docs {
             // TODO: `accept_document` could be further optimized to do batch lookups of column
@@ -301,7 +301,7 @@ where
             column_opt,
             segment_collector,
             predicate: self.predicate.clone(),
-            filtered_docs: SortedSetU32::with_capacity(crate::COLLECT_BLOCK_BUFFER_LEN),
+            filtered_docs: StrictlySortedU32Vec::with_capacity(crate::COLLECT_BLOCK_BUFFER_LEN),
         })
     }
 
@@ -387,7 +387,7 @@ where TPredicate: 'static
     /// Only read for plain columns: dictionary columns use `matching_term_ords`.
     #[cfg_attr(not(feature = "plain_codec"), allow(dead_code))]
     predicate: TPredicate,
-    filtered_docs: SortedSetU32,
+    filtered_docs: StrictlySortedU32Vec,
 }
 
 impl<TSegmentCollector, TPredicate> BytesFilterSegmentCollector<TSegmentCollector, TPredicate>
@@ -449,7 +449,7 @@ where
         }
     }
 
-    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
+    fn collect_block(&mut self, docs: StrictlySortedU32Slice<'_>) {
         self.filtered_docs.clear();
         for &doc in docs {
             // TODO: `accept_document` could be further optimized to do batch lookups of column

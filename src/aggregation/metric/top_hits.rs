@@ -3,7 +3,7 @@ use std::net::Ipv6Addr;
 
 use columnar::{Column, ColumnType, ColumnarReader, DynamicColumn};
 use common::json_path_writer::JSON_PATH_SEGMENT_SEP_STR;
-use common::{DateTime, SortedSetU32Ref};
+use common::{DateTime, StrictlySortedU32Slice};
 use regex::Regex;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -581,7 +581,7 @@ impl SegmentAggregationCollector for TopHitsSegmentCollector {
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         _agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let top_n = &mut self.buckets[parent_bucket_id as usize];

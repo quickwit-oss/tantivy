@@ -10,7 +10,7 @@ mod serialize;
 
 use std::ops::Range;
 
-use common::SortedSetU32Ref;
+use common::StrictlySortedU32Slice;
 pub use merge::merge_column_index;
 pub use multivalued_index::MultiValueIndex;
 pub(crate) use multivalued_index::SerializableMultivalueIndex;
@@ -110,7 +110,7 @@ impl ColumnIndex {
     #[inline]
     pub fn docids_to_rowids(
         &self,
-        doc_ids: SortedSetU32Ref<'_>,
+        doc_ids: StrictlySortedU32Slice<'_>,
         doc_ids_out: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
     ) {

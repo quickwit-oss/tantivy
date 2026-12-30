@@ -168,7 +168,7 @@ fn test_optional_index_translate() {
 }
 
 fn assert_rank_if_exists_batch_matches_scalar(optional_index: &OptionalIndex, doc_ids: &[DocId]) {
-    let doc_ids: SortedSetU32Ref = SortedSetU32Ref::try_new(doc_ids).unwrap();
+    let doc_ids: StrictlySortedU32Slice = StrictlySortedU32Slice::try_new(doc_ids).unwrap();
     let mut expected_doc_ids = vec![u32::MAX];
     let mut expected_row_ids = vec![u32::MAX];
     for &doc_id in doc_ids {

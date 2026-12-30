@@ -1,7 +1,7 @@
 use std::fmt::Debug;
 
 use columnar::{Column, ColumnType};
-use common::SortedSetU32Ref;
+use common::StrictlySortedU32Slice;
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -304,7 +304,7 @@ impl<const COLUMN_TYPE_ID: u8> SegmentAggregationCollector
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         // Fast path: the caller hands us a single doc, which is the dominant case when a metric

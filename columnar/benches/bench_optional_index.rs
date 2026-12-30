@@ -1,7 +1,7 @@
 use binggan::{InputGroup, black_box};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use tantivy_columnar::SortedSetU32Ref;
+use tantivy_columnar::StrictlySortedU32Slice;
 use tantivy_columnar::column_index::{OptionalIndex, Set};
 
 const TOTAL_NUM_VALUES: u32 = 1_000_000;
@@ -74,7 +74,7 @@ fn rank_if_exists_batch_over_chunks(input: &BatchInput) -> usize {
         doc_ids_out.clear();
         row_ids_out.clear();
         input.optional_index.rank_if_exists_batch(
-            SortedSetU32Ref::assume_sorted(doc_ids),
+            StrictlySortedU32Slice::assume_sorted(doc_ids),
             &mut doc_ids_out,
             &mut row_ids_out,
         );

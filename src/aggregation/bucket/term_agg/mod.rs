@@ -7,7 +7,7 @@ use columnar::{
     ColumnType, DictionaryEncodedStrColumn, MonotonicallyMappableToU128,
     MonotonicallyMappableToU64, NumericalValue,
 };
-use common::{BitSet, SortedSetU32Ref, TinySet};
+use common::{BitSet, StrictlySortedU32Slice, TinySet};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -1053,7 +1053,7 @@ impl<TermMap: TermAggregationMap, B: SubAggBuffer> SegmentAggregationCollector
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let mem_pre = self.get_memory_consumption(parent_bucket_id);

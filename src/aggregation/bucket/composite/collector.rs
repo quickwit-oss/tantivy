@@ -7,7 +7,7 @@ use columnar::{
     Column, ColumnType, Dictionary, DictionaryEncodedStrColumn, MonotonicallyMappableToU128,
     MonotonicallyMappableToU64, NumericalValue,
 };
-use common::SortedSetU32Ref;
+use common::StrictlySortedU32Slice;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -148,7 +148,7 @@ impl SegmentAggregationCollector for SegmentCompositeCollector {
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let mem_pre = self.get_memory_consumption(parent_bucket_id);

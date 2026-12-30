@@ -81,7 +81,7 @@
 //!
 //! See the `custom_collector` example.
 
-use common::SortedSetU32Ref;
+use common::StrictlySortedU32Slice;
 use downcast_rs::impl_downcast;
 
 use crate::schema::Schema;
@@ -230,7 +230,7 @@ impl<TSegmentCollector: SegmentCollector> SegmentCollector for Option<TSegmentCo
         }
     }
 
-    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
+    fn collect_block(&mut self, docs: StrictlySortedU32Slice<'_>) {
         if let Some(segment_collector) = self {
             segment_collector.collect_block(docs);
         }
@@ -309,7 +309,7 @@ pub trait SegmentCollector: 'static {
     /// buffer size passed to the collector.
     ///
     /// Within a segment, successive blocks are also strictly increasing.
-    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
+    fn collect_block(&mut self, docs: StrictlySortedU32Slice<'_>) {
         for doc in docs {
             self.collect(*doc, 0.0);
         }
@@ -379,7 +379,7 @@ where
         self.1.collect(doc, score);
     }
 
-    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
+    fn collect_block(&mut self, docs: StrictlySortedU32Slice<'_>) {
         self.0.collect_block(docs);
         self.1.collect_block(docs);
     }
@@ -456,7 +456,7 @@ where
         self.2.collect(doc, score);
     }
 
-    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
+    fn collect_block(&mut self, docs: StrictlySortedU32Slice<'_>) {
         self.0.collect_block(docs);
         self.1.collect_block(docs);
         self.2.collect_block(docs);
@@ -545,7 +545,7 @@ where
         self.3.collect(doc, score);
     }
 
-    fn collect_block(&mut self, docs: SortedSetU32Ref<'_>) {
+    fn collect_block(&mut self, docs: StrictlySortedU32Slice<'_>) {
         self.0.collect_block(docs);
         self.1.collect_block(docs);
         self.2.collect_block(docs);

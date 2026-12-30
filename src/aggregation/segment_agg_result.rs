@@ -5,7 +5,7 @@
 
 use std::fmt::Debug;
 
-use common::SortedSetU32Ref;
+use common::StrictlySortedU32Slice;
 
 pub(crate) use super::agg_limits::AggregationLimitsGuard;
 use super::intermediate_agg_result::IntermediateAggregationResults;
@@ -55,7 +55,7 @@ pub trait SegmentAggregationCollector: Debug {
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()>;
 
@@ -88,7 +88,7 @@ pub trait SegmentAggregationCollector: Debug {
             // All of these docs were submitted to the same bucket, so they are strictly increasing.
             self.collect(
                 bucket_id,
-                SortedSetU32Ref::assume_sorted(&docs[start..end]),
+                StrictlySortedU32Slice::assume_sorted(&docs[start..end]),
                 agg_data,
             )?;
             start = end;
@@ -169,7 +169,7 @@ impl SegmentAggregationCollector for GenericSegmentAggregationResultsCollector {
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         for collector in &mut self.aggs {

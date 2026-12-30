@@ -14,7 +14,7 @@ use columnar::{
     Cardinality, Column, ColumnType, ColumnValues, Dictionary, DictionaryEncodedStrColumn,
     MonotonicallyMappableToU64, RowId,
 };
-use common::SortedSetU32Ref;
+use common::StrictlySortedU32Slice;
 #[cfg(feature = "jitexpr")]
 pub use jitexpr_value_source::JitExprValueSourceProvider;
 pub use value_source_registry::{ValueSourceProvider, ValueSourceRegistry};
@@ -49,7 +49,7 @@ pub trait ValueSource: std::fmt::Debug {
     /// buffers) across blocks. Each source is owned by a single collector.
     fn load_block(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         values: &mut Vec<u64>,
         docids: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
@@ -147,7 +147,7 @@ impl<ColumnRef: Borrow<Column<u64>> + std::fmt::Debug> ValueSource for (ColumnRe
     #[inline]
     fn load_block(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         values: &mut Vec<u64>,
         docids: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
@@ -189,7 +189,7 @@ impl ValueSource for DictionaryEncodedStrColumn {
     #[inline]
     fn load_block(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         values: &mut Vec<u64>,
         docids: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
@@ -249,7 +249,7 @@ impl ValueSource for F64CoercedValueSource {
 
     fn load_block(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         values: &mut Vec<u64>,
         docids: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
@@ -269,7 +269,7 @@ impl ValueSource for F64CoercedValueSource {
 
 #[inline]
 fn load_full_column_values(
-    docs: SortedSetU32Ref<'_>,
+    docs: StrictlySortedU32Slice<'_>,
     column_values: &dyn ColumnValues<u64>,
     values: &mut Vec<u64>,
 ) {
@@ -288,7 +288,7 @@ fn load_full_column_values(
 
 /// Returns true if `docs` is a contiguous ascending run `[d, d + 1, ..., d + n - 1]`.
 #[inline]
-fn is_contiguous(docs: SortedSetU32Ref<'_>) -> bool {
+fn is_contiguous(docs: StrictlySortedU32Slice<'_>) -> bool {
     let (Some(&first), Some(&last)) = (docs.first(), docs.last()) else {
         return false;
     };

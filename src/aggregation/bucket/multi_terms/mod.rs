@@ -8,7 +8,7 @@ use columnar::{
     Column, ColumnType, Dictionary, DictionaryEncodedStrColumn, MonotonicallyMappableToU128,
     MonotonicallyMappableToU64, NumericalValue,
 };
-use common::{SortedSetU32, SortedSetU32Ref};
+use common::{StrictlySortedU32Slice, StrictlySortedU32Vec};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -222,7 +222,7 @@ fn block_missing_value(missing: Option<&MultiTermsMissingAccessor>) -> Option<u6
 /// Returns whether decoding produced exactly one aligned value per document.
 #[inline]
 fn fetch_field_block(
-    docs: SortedSetU32Ref<'_>,
+    docs: StrictlySortedU32Slice<'_>,
     field: &MultiTermsFieldAccessor,
     missing: Option<&MultiTermsMissingAccessor>,
     block_accessor: &mut ColumnBlockAccessor,
@@ -366,7 +366,7 @@ where
     keys_buf: Vec<Packing::PackingType>,
     /// Documents still able to form a key from the field accessors processed so far. A document
     /// is removed when a field accessor has no value and no `missing` fallback.
-    alive_docs: SortedSetU32,
+    alive_docs: StrictlySortedU32Vec,
     /// One document ID per partial Cartesian-product combination in `keys_buf`. Empty while
     /// combinations and unique documents are one-to-one.
     doc_ids_per_partial_combination: Vec<DocId>,
@@ -436,7 +436,7 @@ fn expand_partial_combinations_for_field<Packing: MultiTermsPacking>(
     missing: Option<&MultiTermsMissingAccessor>,
     block_accessor: &ColumnBlockAccessor,
     keys_buf: &mut Vec<Packing::PackingType>,
-    alive_docs: &mut SortedSetU32,
+    alive_docs: &mut StrictlySortedU32Vec,
     doc_ids_per_partial_combination: &mut Vec<DocId>,
 ) {
     // Keep the current partial combinations as a prefix while appending their expansion.
@@ -548,7 +548,7 @@ where
 
     fn build_keys_from_full_fields(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         block_accessor: &mut ColumnBlockAccessor,
     ) {
         for (field_idx, field) in self.req_data.fields.iter().enumerate() {
@@ -568,7 +568,7 @@ where
 
     fn build_keys_from_non_full_fields(
         &mut self,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         block_accessor: &mut ColumnBlockAccessor,
     ) {
         self.alive_docs.clear();
@@ -637,7 +637,9 @@ where
                     // block is not multivalued, so they are distinct.
                     self.alive_docs.clear();
                     self.alive_docs
-                        .extend(SortedSetU32Ref::assume_sorted(block_accessor.docids()));
+                        .extend(StrictlySortedU32Slice::assume_sorted(
+                            block_accessor.docids(),
+                        ));
                 }
                 self.keys_buf.truncate(target_idx);
                 continue;
@@ -803,7 +805,7 @@ where
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: SortedSetU32Ref<'_>,
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let mem_pre = self.get_memory_consumption(parent_bucket_id);
@@ -1075,7 +1077,7 @@ where
         map_init_value,
         all_fields_full,
         keys_buf: Vec::new(),
-        alive_docs: SortedSetU32::default(),
+        alive_docs: StrictlySortedU32Vec::default(),
         doc_ids_per_partial_combination: Vec::new(),
     }))
 }

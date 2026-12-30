@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use common::SortedSetU32;
+use common::StrictlySortedU32Vec;
 
 use super::segment_agg_result::SegmentAggregationCollector;
 use crate::aggregation::agg_data::AggregationsSegmentCtx;
@@ -184,7 +184,7 @@ pub(crate) struct LowCardSubAggBuffer {
     /// Buffer doc ids per bucket for sub-aggregations.
     ///
     /// The outer Vec is indexed by BucketId.
-    per_bucket_docs: Vec<SortedSetU32>,
+    per_bucket_docs: Vec<StrictlySortedU32Vec>,
 }
 
 impl LowCardSubAggBuffer {
@@ -208,7 +208,7 @@ impl SubAggBuffer for LowCardSubAggBuffer {
         let idx = bucket_id as usize;
         if self.per_bucket_docs.len() <= idx {
             self.per_bucket_docs
-                .resize_with(idx + 1, SortedSetU32::default);
+                .resize_with(idx + 1, StrictlySortedU32Vec::default);
         }
         self.per_bucket_docs[idx].push(doc_id);
     }
