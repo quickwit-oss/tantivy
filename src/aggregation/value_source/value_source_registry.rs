@@ -127,7 +127,9 @@ mod tests {
         let mut buffers = ValueSourceBuffers::default();
         let docs = common::StrictlySortedU32Slice::try_new(&[1u32]).unwrap();
         let block = value_source.load_block(docs, &mut buffers);
-        assert!(matches!(block, DocValueBlock::Full { .. }));
-        assert_eq!(&buffers.values, &[2u64]);
+        let DocValueBlock::Full { values, .. } = block else {
+            panic!("expected a full block");
+        };
+        assert_eq!(values, &[2u64]);
     }
 }

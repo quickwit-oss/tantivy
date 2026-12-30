@@ -391,14 +391,10 @@ pub(crate) struct SegmentExtendedStatsCollector {
 
 impl SegmentExtendedStatsCollector {
     pub(crate) fn from_req(req: MetricAggReqData, sigma: Option<f64>) -> Self {
-        let field_type = req.accessor.column_type();
-        let missing_opt: Option<f64> = req
-            .missing_u64
-            .map(|missing_u64| f64_from_fastfield_u64(missing_u64, field_type));
         Self {
             name: req.name,
             accessor: req.accessor,
-            missing_opt,
+            missing_opt: req.missing_opt,
             buckets: vec![IntermediateExtendedStats::with_sigma(sigma); 16],
             sigma,
         }

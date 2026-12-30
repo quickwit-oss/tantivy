@@ -152,8 +152,8 @@ pub(crate) use value_source::DocValues;
 #[cfg(feature = "jitexpr")]
 pub use value_source::JitExprValueSourceProvider;
 pub use value_source::{
-    DocValueBlock, LoadedValues, ValueSource, ValueSourceBuffers, ValueSourceDictionary,
-    ValueSourceProvider, ValueSourceRegistry,
+    ClearOnBorrow, DocValueBlock, LoadedValues, ValueSource, ValueSourceBuffers,
+    ValueSourceDictionary, ValueSourceProvider, ValueSourceRegistry,
 };
 
 #[cfg(test)]

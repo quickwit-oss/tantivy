@@ -29,8 +29,7 @@ use crate::aggregation::segment_agg_result::{
     GenericSegmentAggregationResultsCollector, SegmentAggregationCollector,
 };
 use crate::aggregation::{
-    f64_to_fastfield_u64, AggContextParams, Key, ValueSource, ValueSourceBuffers,
-    ValueSourceRegistry,
+    AggContextParams, Key, ValueSource, ValueSourceBuffers, ValueSourceRegistry,
 };
 use crate::{SegmentOrdinal, SegmentReader};
 
@@ -448,24 +447,12 @@ fn build_nodes(
                     ))
                 }
             };
-            let mut accessor =
-                get_value_source(reader, value_sources, field, allowed_column_types)?;
-            if missing.is_some() {
-                // The collectors encode `missing` with the column type of the source: a `U64`
-                // source would turn `-1` into `0`, an `I64` source `2.5` into `2`. They collect
-                // `f64` values anyway, so coercing the source to `F64` loses no precision.
-                accessor = accessor.to_f64();
-            }
-            let field_type = accessor.column_type();
+            let accessor = get_value_source(reader, value_sources, field, allowed_column_types)?;
             let node_data = AggNodeData::Metric(MetricAggReqData {
+                missing_opt: *missing,
                 accessor,
-                name: agg_name.to_string(),
                 collecting_for,
-                missing_u64: (*missing).and_then(|m| f64_to_fastfield_u64(m, &field_type)),
-                is_number_or_date_type: matches!(
-                    field_type,
-                    ColumnType::I64 | ColumnType::U64 | ColumnType::F64 | ColumnType::DateTime
-                ),
+                name: agg_name.to_string(),
             });
             let children = build_children(&req.sub_aggregation, reader, segment_ordinal, context)?;
             Ok(vec![AggNode::new(node_data, children)])
@@ -473,28 +460,17 @@ fn build_nodes(
         // Percentiles handled as Metric as well
         AggregationVariants::Percentiles(percentiles_req) => {
             percentiles_req.validate()?;
-            let mut accessor = get_value_source(
+            let accessor = get_value_source(
                 reader,
                 value_sources,
                 percentiles_req.field_name(),
                 Some(get_numeric_or_date_column_types()),
             )?;
-            if percentiles_req.missing.is_some() {
-                // See the metric aggregations above.
-                accessor = accessor.to_f64();
-            }
-            let field_type = accessor.column_type();
             let node_data = AggNodeData::Metric(MetricAggReqData {
+                missing_opt: percentiles_req.missing,
                 accessor,
-                name: agg_name.to_string(),
                 collecting_for: StatsType::Percentiles,
-                missing_u64: percentiles_req
-                    .missing
-                    .and_then(|m| f64_to_fastfield_u64(m, &field_type)),
-                is_number_or_date_type: matches!(
-                    field_type,
-                    ColumnType::I64 | ColumnType::U64 | ColumnType::F64 | ColumnType::DateTime
-                ),
+                name: agg_name.to_string(),
             });
             let children = build_children(&req.sub_aggregation, reader, segment_ordinal, context)?;
             Ok(vec![AggNode::new(node_data, children)])
@@ -1011,6 +987,13 @@ fn build_terms_or_cardinality_nodes(
                         missing.is_some(),
                     )?;
                 };
+                // `include` and `exclude` also apply to the missing term.
+                let missing_value_for_accessor: Option<u64> =
+                    missing_value_for_accessor.filter(|&missing_term_id| {
+                        allowed_term_ids
+                            .as_ref()
+                            .is_none_or(|allowed_bs| allowed_bs.contains(missing_term_id as u32))
+                    });
                 // Some terms aggregation options are not supported on computed value sources. We
                 // return an explicit error for them.
                 let req_internal = TermsAggregationInternal::from_req(req);

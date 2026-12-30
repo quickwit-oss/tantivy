@@ -43,16 +43,6 @@ pub enum DocValueBlock<'a> {
 }
 
 impl<'a> DocValueBlock<'a> {
-    /// The values, to transform them in place.
-    #[inline]
-    pub fn values_mut(&mut self) -> &mut [u64] {
-        match self {
-            DocValueBlock::Full { values, .. }
-            | DocValueBlock::Optional { values, .. }
-            | DocValueBlock::Multivalued { values, .. } => values,
-        }
-    }
-
     /// The distinct (doc, value) pairs, in doc order. If `missing_opt` is set, it is the value of
     /// the docs without a value.
     #[inline]
@@ -72,20 +62,21 @@ impl<'a> DocValueBlock<'a> {
         }
     }
 
-    /// The values, in an unspecified order. A value repeated within one doc is returned once. If
-    /// `missing_opt` is set, it is the value of the docs without a value. For doc counts.
+    /// The values, without their docs. A value repeated within one doc is returned once. If
+    /// `count_missing` is false, `num_docs_without_value` is 0.
     #[inline]
-    pub(crate) fn into_distinct_values(mut self, missing_opt: Option<u64>) -> &'a [u64] {
+    pub(crate) fn into_distinct_values(mut self, count_missing: bool) -> LoadedValues<'a> {
         self.debug_check();
-        self.dedup();
-        let Some(missing) = missing_opt else {
-            return self.into_values();
+        let num_docs_without_value: usize = if count_missing {
+            self.num_docs_without_value()
+        } else {
+            0
         };
-        let num_missing: usize = self.num_docs_without_value();
-        let values: &'a mut Vec<u64> = self.into_values();
-        // The order is unspecified, so the missing values can all go at the end.
-        values.resize(values.len() + num_missing, missing);
-        values
+        self.dedup();
+        LoadedValues {
+            values: self.into_values(),
+            num_docs_without_value,
+        }
     }
 
     /// All of the values, duplicates included, without their docs.
@@ -178,9 +169,8 @@ impl<'a> DocValueBlock<'a> {
         }
     }
 
-    /// The values. Returned as a `Vec`, so that the caller can append the missing values.
     #[inline]
-    fn into_values(self) -> &'a mut Vec<u64> {
+    fn into_values(self) -> &'a [u64] {
         match self {
             DocValueBlock::Full { values, .. }
             | DocValueBlock::Optional { values, .. }
@@ -357,13 +347,9 @@ fn fill_missing_multivalued(
 /// need sorting for deduplication, so only larger groups are sorted.
 fn sort_values_per_doc_for_dedup(docids: &[DocId], values: &mut [u64]) {
     let mut start = 0;
-    while start < docids.len() {
-        let doc = docids[start];
-        let mut end = start + 1;
-        while end < docids.len() && docids[end] == doc {
-            end += 1;
-        }
-        if end - start > 2 {
+    for doc_run in docids.chunk_by(|left, right| left == right) {
+        let end = start + doc_run.len();
+        if doc_run.len() > 2 {
             values[start..end].sort_unstable();
         }
         start = end;
@@ -426,14 +412,13 @@ mod tests {
         entries: &[(DocId, u64)],
         buffers: &'a mut ValueSourceBuffers,
     ) -> DocValueBlock<'a> {
-        buffers.clear();
+        let docs: &'a mut Vec<DocId> = buffers.doc_ids.borrow_cleared();
+        let values: &'a mut Vec<u64> = buffers.values.borrow_cleared();
         for &(doc, value) in entries {
-            buffers.doc_ids.push(doc);
-            buffers.values.push(value);
+            docs.push(doc);
+            values.push(value);
         }
         let requested_docs: StrictlySortedU32Slice = sorted(requested_docs);
-        let docs: &'a mut Vec<DocId> = &mut buffers.doc_ids;
-        let values: &'a mut Vec<u64> = &mut buffers.values;
         match cardinality {
             Cardinality::Full => DocValueBlock::Full {
                 docs: requested_docs,
@@ -474,26 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn test_full_block_ignores_stale_doc_ids() {
-        let mut buffers = ValueSourceBuffers {
-            values: vec![20, 40, 80],
-            doc_ids: vec![0, 0],
-            row_ids: Vec::new(),
-        };
-        let docs = [2, 4, 8];
-        let block = DocValueBlock::Full {
-            docs: sorted(&docs),
-            values: &mut buffers.values,
-        };
-        let doc_values = block.into_distinct_doc_values(None);
-        assert_eq!(
-            doc_values.iter().collect::<Vec<_>>(),
-            [(2, 20), (4, 40), (8, 80)]
-        );
-        assert!(!doc_values.is_multivalued());
-    }
-
-    #[test]
     fn test_optional_block_missing() {
         let docs = [0, 1, 2, 4];
         let entries = [(1, 10), (4, 40)];
@@ -512,7 +477,9 @@ mod tests {
         assert_eq!(doc_values.values(), [99, 10, 99, 40]);
 
         let block = new_block(Cardinality::Optional, &docs, &entries, &mut buffers);
-        assert_eq!(block.into_distinct_values(Some(99)), [10, 40, 99, 99]);
+        let loaded: LoadedValues = block.into_distinct_values(true);
+        assert_eq!(loaded.values, [10, 40]);
+        assert_eq!(loaded.num_docs_without_value, 2);
     }
 
     #[test]
@@ -529,7 +496,7 @@ mod tests {
         );
 
         let block = new_block(Cardinality::Multivalued, &docs, &entries, &mut buffers);
-        assert_eq!(block.into_distinct_values(None), [1, 3, 5]);
+        assert_eq!(block.into_distinct_values(false).values, [1, 3, 5]);
 
         // Duplicates are kept.
         let block = new_block(Cardinality::Multivalued, &docs, &entries, &mut buffers);
@@ -619,7 +586,7 @@ mod tests {
     fn test_block_with_unrequested_doc_panics() {
         let mut buffers = ValueSourceBuffers::default();
         new_block(Cardinality::Optional, &[1, 3], &[(2, 20)], &mut buffers)
-            .into_distinct_values(None);
+            .into_distinct_values(false);
     }
 
     #[test]
@@ -665,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn test_into_values_with_missing() {
+    fn test_into_distinct_values_with_missing() {
         let mut docs = vec![3, 3];
         let mut values = vec![31, 32];
         let block = DocValueBlock::Multivalued {
@@ -673,7 +640,9 @@ mod tests {
             docs: &mut docs,
             values: &mut values,
         };
-        assert_eq!(block.into_distinct_values(Some(99)), [31, 32, 99, 99]);
+        let loaded: LoadedValues = block.into_distinct_values(true);
+        assert_eq!(loaded.values, [31, 32]);
+        assert_eq!(loaded.num_docs_without_value, 2);
     }
 
     #[test]

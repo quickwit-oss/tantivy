@@ -24,7 +24,7 @@ use crate::aggregation::intermediate_agg_result::{
     IntermediateAggregationResult, IntermediateAggregationResults,
 };
 use crate::aggregation::segment_agg_result::{BucketIdProvider, SegmentAggregationCollector};
-use crate::aggregation::value_source::load_full_column_values;
+use crate::aggregation::value_source::{load_full_column_values, ClearOnBorrow};
 use crate::aggregation::{convert_to_f64, f64_from_fastfield_u64, BucketId, ValueSource};
 
 /// Maximum number of physical counters in the flattened flat grid. Above this the grid would be too
@@ -123,7 +123,7 @@ impl BucketResolver for SingleBucketResolver {
 /// calculation for histograms that do not use a specialized resolver.
 struct ComputedBucketResolver {
     /// Buffer for the histogram values of a block.
-    hist_values: Vec<u64>,
+    hist_values: ClearOnBorrow<u64>,
     next_count_lane: usize,
     column_values: Arc<dyn ColumnValues>,
     field_type: ColumnType,
@@ -142,7 +142,7 @@ impl ComputedBucketResolver {
         num_buckets: usize,
     ) -> Self {
         Self {
-            hist_values: Vec::new(),
+            hist_values: ClearOnBorrow::default(),
             next_count_lane: 0,
             column_values: hist_values,
             field_type: hist_req_data.accessor.column_type(),
@@ -235,8 +235,9 @@ impl ComputedBucketResolver {
         let base_pos = self.base_pos;
         let num_buckets = self.num_buckets;
         let mut next_count_lane = self.next_count_lane;
-        load_full_column_values(docs, &*self.column_values, &mut self.hist_values);
-        for (&term_id, &hist_raw) in term_ids.iter().zip(&self.hist_values) {
+        let hist_values: &[u64] =
+            load_full_column_values(docs, &*self.column_values, &mut self.hist_values);
+        for (&term_id, &hist_raw) in term_ids.iter().zip(hist_values) {
             let val = convert_to_f64::<COLUMN_TYPE_ID>(hist_raw);
             let bucket = (get_bucket_pos_f64(val, interval, offset) as i64 - base_pos) as usize;
             increment_grid_count(counts, term_id, bucket, num_buckets, next_count_lane);
@@ -259,8 +260,9 @@ impl ComputedBucketResolver {
         let num_buckets = self.num_buckets;
         let bounds = self.bounds;
         let mut next_count_lane = self.next_count_lane;
-        load_full_column_values(docs, &*self.column_values, &mut self.hist_values);
-        for (&term_id, &hist_raw) in term_ids.iter().zip(&self.hist_values) {
+        let hist_values: &[u64] =
+            load_full_column_values(docs, &*self.column_values, &mut self.hist_values);
+        for (&term_id, &hist_raw) in term_ids.iter().zip(hist_values) {
             let val = convert_to_f64::<COLUMN_TYPE_ID>(hist_raw);
             if bounds.contains(val) {
                 let bucket = (get_bucket_pos_f64(val, interval, offset) as i64 - base_pos) as usize;
@@ -278,7 +280,7 @@ impl ComputedBucketResolver {
 /// `u64` space, then scanned linearly. `NUM_BUCKETS` is fixed so the optimizer can unroll the scan.
 struct LinearBucketResolver<const NUM_BUCKETS: usize> {
     /// Buffer for the histogram values of a block.
-    hist_values: Vec<u64>,
+    hist_values: ClearOnBorrow<u64>,
     next_count_lane: usize,
     column_values: Arc<dyn ColumnValues>,
     boundaries: [u64; NUM_BUCKETS],
@@ -312,7 +314,7 @@ impl<const NUM_BUCKETS: usize> LinearBucketResolver<NUM_BUCKETS> {
             boundaries[bucket - 1] = bucket_start;
         }
         Some(Self {
-            hist_values: Vec::new(),
+            hist_values: ClearOnBorrow::default(),
             next_count_lane: 0,
             column_values,
             boundaries,
@@ -345,8 +347,9 @@ impl<const NUM_BUCKETS: usize> BucketResolver for LinearBucketResolver<NUM_BUCKE
     ) {
         let num_buckets = self.num_buckets;
         let boundaries = &self.boundaries;
-        load_full_column_values(docs, &*self.column_values, &mut self.hist_values);
-        for (&term_id, &hist_raw) in term_ids.iter().zip(&self.hist_values) {
+        let hist_values: &[u64] =
+            load_full_column_values(docs, &*self.column_values, &mut self.hist_values);
+        for (&term_id, &hist_raw) in term_ids.iter().zip(hist_values) {
             let bucket = Self::resolve(boundaries, hist_raw);
             self.next_count_lane = (self.next_count_lane + 1) % LANES;
             increment_grid_count(counts, term_id, bucket, num_buckets, self.next_count_lane);
@@ -431,7 +434,7 @@ struct FlattenedTermHistogramCollector<R: BucketResolver, const LANES: usize> {
     intermediate_result_histogram_collector: SegmentHistogramCollector<(), false>,
     /// Buffer for the term ids of a block. The bucket resolver owns the buffer for the histogram
     /// values when it needs one; the single-bucket resolver deliberately does not.
-    term_ids: Vec<u64>,
+    term_ids: ClearOnBorrow<u64>,
     bucket_resolver: R,
     /// No hard bounds, so every doc is in-bounds.
     all_docs_in_bounds: bool,
@@ -513,8 +516,8 @@ impl<R: BucketResolver, const LANES: usize> SegmentAggregationCollector
 
         // The term column is always needed. The resolver fetches the histogram column only when
         // bucket selection depends on its values; `SingleBucketResolver` does not fetch it.
-        load_full_column_values(docs, &*self.terms_values, &mut self.term_ids);
-        let term_ids: &[u64] = &self.term_ids;
+        let term_ids: &[u64] =
+            load_full_column_values(docs, &*self.terms_values, &mut self.term_ids);
 
         // Keep separate bounded and unbounded entry points so the common path has no bounds branch,
         // while the computed resolver can retain a direct hard-bounds loop without materializing an
@@ -833,7 +836,7 @@ fn build_flattened_collector_with_resolver<R: BucketResolver, const LANES: usize
         intermediate_result_histogram_collector: SegmentHistogramCollector::from_dense_rows(
             hist_req_data,
         ),
-        term_ids: Vec::new(),
+        term_ids: ClearOnBorrow::default(),
         bucket_resolver,
         all_docs_in_bounds,
     }))

@@ -231,18 +231,10 @@ fn create_collector<const TYPE_ID: u8>(
         .accessor
         .as_physical_column()
         .map(|column| (column.clone(), req.accessor.column_type()));
-    let missing_opt: Option<f64> = req.missing_u64.map(|missing_u64| {
-        if req.is_number_or_date_type {
-            convert_to_f64::<TYPE_ID>(missing_u64)
-        } else {
-            0.0
-        }
-    });
     Box::new(SegmentStatsCollector::<TYPE_ID> {
         name: req.name,
         collecting_for: req.collecting_for,
-        is_number_or_date_type: req.is_number_or_date_type,
-        missing_opt,
+        missing_opt: req.missing_opt,
         column_opt,
         accessor: req.accessor,
         buckets: vec![IntermediateStats::default()],
@@ -268,8 +260,7 @@ pub(crate) fn build_segment_stats_collector(
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct SegmentStatsCollector<const COLUMN_TYPE_ID: u8> {
-    /// The value of the docs without a value. `0.0` if the column is not a number or a date: only
-    /// the presence of a value matters then.
+    /// The value of the docs without a value, if they have to be counted.
     pub(crate) missing_opt: Option<f64>,
     pub(crate) accessor: Box<dyn ValueSource>,
     /// The physical column backing `accessor`, if any, resolved once at construction.
@@ -278,7 +269,6 @@ pub(crate) struct SegmentStatsCollector<const COLUMN_TYPE_ID: u8> {
     /// high-cardinality terms agg), so a per-call virtual dispatch through `accessor` is
     /// measurable.
     pub(crate) column_opt: Option<(Column<u64>, ColumnType)>,
-    pub(crate) is_number_or_date_type: bool,
     pub(crate) buckets: Vec<IntermediateStats>,
     pub(crate) name: String,
     pub(crate) collecting_for: StatsType,
@@ -343,11 +333,10 @@ impl<const COLUMN_TYPE_ID: u8> SegmentAggregationCollector
         // TODO: remove once we fetch all values for all bucket ids in one go
         let loaded: LoadedValues = if let Some(column_source) = &mut self.column_opt {
             if docs.len() == 1 && self.missing_opt.is_none() {
-                collect_stats::<COLUMN_TYPE_ID>(
-                    &mut self.buckets[parent_bucket_id as usize],
-                    column_source.0.values_for_doc(docs[0]),
-                    self.is_number_or_date_type,
-                )?;
+                let stats: &mut IntermediateStats = &mut self.buckets[parent_bucket_id as usize];
+                for val in column_source.0.values_for_doc(docs[0]) {
+                    collect_stats_slice::<COLUMN_TYPE_ID>(stats, &[val]);
+                }
                 return Ok(());
             }
             column_source.load_values(docs, &mut agg_data.value_source_buffers)
@@ -356,7 +345,7 @@ impl<const COLUMN_TYPE_ID: u8> SegmentAggregationCollector
                 .load_values(docs, &mut agg_data.value_source_buffers)
         };
         let stats: &mut IntermediateStats = &mut self.buckets[parent_bucket_id as usize];
-        collect_stats_slice::<COLUMN_TYPE_ID>(stats, loaded.values, self.is_number_or_date_type);
+        collect_stats_slice::<COLUMN_TYPE_ID>(stats, loaded.values);
         if let Some(missing) = self.missing_opt {
             stats.collect_repeated(missing, loaded.num_docs_without_value as u64);
         }
@@ -422,21 +411,19 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
     (s, e)
 }
 
+/// Strings, IPs, etc. can only be counted: their value does not matter, and is collected as `0.0`.
+const fn is_count_only(column_type_id: u8) -> bool {
+    column_type_id == ColumnType::Str as u8
+        || column_type_id == ColumnType::Bytes as u8
+        || column_type_id == ColumnType::IpAddr as u8
+}
+
 /// Collects a block of values into `LANES` independent Kahan accumulators merged back into
 /// `stats`, breaking the serial dependency chain of [`IntermediateStats::collect`].
 #[inline]
-fn collect_stats_slice<const COLUMN_TYPE_ID: u8>(
-    stats: &mut IntermediateStats,
-    vals: &[u64],
-    is_number_or_date_type: bool,
-) {
-    if !is_number_or_date_type {
-        // Non-numeric: only the presence of a value matters, as if collecting `0.0` for each.
-        if !vals.is_empty() {
-            stats.count += vals.len() as u64;
-            stats.min = stats.min.min(0.0);
-            stats.max = stats.max.max(0.0);
-        }
+fn collect_stats_slice<const COLUMN_TYPE_ID: u8>(stats: &mut IntermediateStats, vals: &[u64]) {
+    if is_count_only(COLUMN_TYPE_ID) {
+        stats.collect_repeated(0.0, vals.len() as u64);
         return;
     }
     const LANES: usize = 4;
@@ -473,27 +460,6 @@ fn collect_stats_slice<const COLUMN_TYPE_ID: u8>(
         min: l0.min.min(l1.min).min(l2.min.min(l3.min)),
         max: l0.max.max(l1.max).max(l2.max.max(l3.max)),
     });
-}
-
-#[inline]
-fn collect_stats<const COLUMN_TYPE_ID: u8>(
-    stats: &mut IntermediateStats,
-    vals: impl Iterator<Item = u64>,
-    is_number_or_date_type: bool,
-) -> crate::Result<()> {
-    if is_number_or_date_type {
-        for val in vals {
-            let val1 = convert_to_f64::<COLUMN_TYPE_ID>(val);
-            stats.collect(val1);
-        }
-    } else {
-        for _val in vals {
-            // we ignore the value and simply record that we got something
-            stats.collect(0.0);
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -542,7 +508,7 @@ mod tests {
             .collect();
 
         let mut stats = super::IntermediateStats::default();
-        super::collect_stats_slice::<F64>(&mut stats, &vals, true);
+        super::collect_stats_slice::<F64>(&mut stats, &vals);
         let stats = stats.finalize();
 
         // Same correctly rounded sum as the value-by-value Kahan fold.
@@ -563,7 +529,7 @@ mod tests {
             .collect();
 
         let mut stats = super::IntermediateStats::default();
-        super::collect_stats_slice::<F64>(&mut stats, &vals, true);
+        super::collect_stats_slice::<F64>(&mut stats, &vals);
 
         assert_eq!(stats.finalize().sum, -17.7);
     }
@@ -581,7 +547,7 @@ mod tests {
             .collect();
 
         let mut stats = super::IntermediateStats::default();
-        super::collect_stats_slice::<F64>(&mut stats, &vals, true);
+        super::collect_stats_slice::<F64>(&mut stats, &vals);
 
         assert_eq!(stats.finalize().sum, f64::INFINITY);
     }

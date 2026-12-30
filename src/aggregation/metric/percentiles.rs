@@ -136,8 +136,8 @@ pub(crate) struct SegmentPercentilesCollector {
     pub(crate) buckets: Vec<PercentilesCollector>,
     /// The name of the aggregation.
     pub(crate) name: String,
-    /// The missing value normalized to the internal u64 representation of the field type.
-    pub missing_u64: Option<u64>,
+    /// The value of the docs without a value, if they have to be counted.
+    pub missing_opt: Option<f64>,
     /// The column accessor to access the fast field values.
     pub(crate) accessor: Box<dyn ValueSource>,
 }
@@ -258,7 +258,7 @@ impl SegmentPercentilesCollector {
         Self {
             buckets: Vec::with_capacity(64),
             name: req_data.name,
-            missing_u64: req_data.missing_u64,
+            missing_opt: req_data.missing_opt,
             accessor: req_data.accessor,
         }
     }
@@ -304,11 +304,8 @@ impl SegmentAggregationCollector for SegmentPercentilesCollector {
             let val1 = f64_from_fastfield_u64(val, field_type);
             percentiles.collect(val1);
         }
-        if let Some(missing_u64) = self.missing_u64 {
-            percentiles.collect_repeated(
-                f64_from_fastfield_u64(missing_u64, field_type),
-                loaded.num_docs_without_value as u64,
-            );
+        if let Some(missing) = self.missing_opt {
+            percentiles.collect_repeated(missing, loaded.num_docs_without_value as u64);
         }
 
         Ok(())
