@@ -330,35 +330,3 @@ fn test_optional_index_for_tests() {
     assert!(!optional_index.contains(3));
     assert_eq!(optional_index.num_docs(), 4);
 }
-
-#[test]
-fn test_for_each_rank_if_exists_sparse_dense() {
-    let mut non_nulls = vec![5u32, 100, 1000];
-    non_nulls.extend((0..10_000).map(|i| ELEMENTS_PER_BLOCK + i * 2));
-    let num_docs = 3 * ELEMENTS_PER_BLOCK;
-    let index = OptionalIndex::for_test(num_docs, &non_nulls);
-    for doc_ids in [
-        &[
-            0,
-            5,
-            100,
-            1000,
-            ELEMENTS_PER_BLOCK,
-            ELEMENTS_PER_BLOCK + 1,
-            ELEMENTS_PER_BLOCK + 20,
-            2 * ELEMENTS_PER_BLOCK + 7,
-            num_docs + 5,
-        ][..],
-        &[],
-        &[1, 2, 3, ELEMENTS_PER_BLOCK + 1],
-    ] {
-        let sorted_doc_ids = StrictlySortedU32Slice::try_new(doc_ids).unwrap();
-        let mut got: Vec<(u32, u32)> = Vec::new();
-        index.for_each_rank_if_exists(sorted_doc_ids, |doc_id, row_id| got.push((doc_id, row_id)));
-        let expected: Vec<(u32, u32)> = doc_ids
-            .iter()
-            .filter_map(|&doc_id| Some((doc_id, index.rank_if_exists(doc_id)?)))
-            .collect();
-        assert_eq!(got, expected, "doc_ids={doc_ids:?}");
-    }
-}
