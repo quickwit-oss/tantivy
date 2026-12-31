@@ -43,20 +43,18 @@ fn bench_group(mut runner: InputGroup<Column>) {
         }
         black_box(sum);
     });
-    runner.register("access_first_vals", |column| {
+    // Built once, outside of the measured closure.
+    let all_docs: Vec<u32> = (0..NUM_DOCS).collect();
+    runner.register("access_first_vals", move |column| {
         let mut sum = 0;
         const BLOCK_SIZE: usize = 32;
-        let mut docs = vec![0; BLOCK_SIZE];
-        let mut buffer = vec![None; BLOCK_SIZE];
-        for i in (0..NUM_DOCS).step_by(BLOCK_SIZE) {
-            // fill docs
-            #[allow(clippy::needless_range_loop)]
-            for idx in 0..BLOCK_SIZE {
-                docs[idx] = idx as u32 + i;
-            }
-
-            column.first_vals(StrictlySortedU32Slice::try_new(&docs).unwrap(), &mut buffer);
-            for val in buffer.iter() {
+        let mut buffer: [Option<u64>; BLOCK_SIZE] = [None; BLOCK_SIZE];
+        for docs in all_docs.chunks(BLOCK_SIZE) {
+            // `all_docs` is strictly increasing, and so is each chunk.
+            let docs = StrictlySortedU32Slice::assume_sorted(docs);
+            let output = &mut buffer[..docs.len()];
+            column.first_vals(docs, output);
+            for val in output.iter() {
                 let Some(val) = val else { continue };
                 sum += *val;
             }
