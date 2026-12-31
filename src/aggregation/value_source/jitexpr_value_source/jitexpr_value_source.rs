@@ -48,7 +48,8 @@ pub(crate) struct JitExprValueSource {
     /// each block.
     args: VersatileBuffer<VariableValue<'static>>,
     evaluation: Evaluation,
-    /// Sparse required input positions in `inputs` (`<= 50%` populated), ordered sparsest-first.
+    /// Positions in `inputs` of the required inputs to pre-filter on (at most
+    /// `PRESENCE_FILTER_MAX_FILL_PERCENT` filled), ordered sparsest-first.
     filter_inputs: Box<[usize]>,
     /// Two scratch buffers for the filtered doc ids of the current block: each filter step reads
     /// one and writes the other.
@@ -177,27 +178,28 @@ fn select_evaluation(inputs: &[InputColumn], max_num_terms: usize) -> Evaluation
     }
 }
 
-/// Maximum fill ratio (`1 / PRESENCE_FILTER_MAX_FILL_DENOM`, i.e. 50%) for pre-filtering a
-/// required input in `load_block`.
+/// Maximum fill, in percent, of a required input for pre-filtering it in `load_block`.
 ///
-/// Above 50%, `Column::first_vals` already batches optional lookups in one pass. Pre-filtering
-/// would scan the index twice for little gain.
-const PRESENCE_FILTER_MAX_FILL_DENOM: u64 = 2;
+/// Pre-filtering costs one more index lookup per doc. It saves the loading of the inputs and the
+/// call to the compiled function for each doc without a value. Measured on 2M docs with `u64`
+/// inputs: pre-filtering is faster up to 80% fill, even at 85%, and slower from 90% fill.
+const PRESENCE_FILTER_MAX_FILL_PERCENT: u64 = 80;
 
 /// Segment-level presence-filter plan produced by [`plan_presence_filter`].
 ///
 /// Presence filtering runs in three phases:
 /// 1. Query setup (`JitExprValueSourceProvider::new`): computes `required_presence` once.
 /// 2. Segment open (`open_segment` -> [`plan_presence_filter`]): collapses segments with an empty
-///    required input to `AlwaysNull`, or selects sparse required inputs to pre-filter.
+///    required input to `AlwaysNull`, or selects the required inputs to pre-filter.
 /// 3. Block load (`JitExprValueSource::load_block` -> [`filter_present_docs`]): narrows each block
 ///    before reading input columns or calling the compiled function.
 pub(super) enum SegmentPresenceFilter {
     /// A required input is empty on this segment, or the condition is `Never`. The segment
     /// collapses to `AlwaysNull`.
     AlwaysNull,
-    /// Sparse required input positions (`inputs[pos]`), ordered sparsest-first. Empty when no
-    /// input needs pre-filtering.
+    /// Positions (`inputs[pos]`) of the required inputs filled at most
+    /// `PRESENCE_FILTER_MAX_FILL_PERCENT`, ordered sparsest-first. Empty when no input needs
+    /// pre-filtering.
     Filter(Box<[usize]>),
 }
 
@@ -223,7 +225,7 @@ pub(super) fn plan_presence_filter(
     if *required_presence == VariablePresenceCondition::Never {
         return SegmentPresenceFilter::AlwaysNull;
     }
-    let mut sparse: Vec<(usize, u32)> = Vec::new();
+    let mut filter_candidates: Vec<(usize, u32)> = Vec::new();
     for (pos, compiled_input) in compiled_inputs.iter().enumerate() {
         if !is_required_var(required_presence, &compiled_input.variable_name) {
             continue;
@@ -239,12 +241,12 @@ pub(super) fn plan_presence_filter(
         if num_vals == 0 {
             return SegmentPresenceFilter::AlwaysNull;
         }
-        if u64::from(num_vals) * PRESENCE_FILTER_MAX_FILL_DENOM <= u64::from(num_docs) {
-            sparse.push((pos, num_vals));
+        if u64::from(num_vals) * 100 <= u64::from(num_docs) * PRESENCE_FILTER_MAX_FILL_PERCENT {
+            filter_candidates.push((pos, num_vals));
         }
     }
-    sparse.sort_by_key(|&(_, num_vals)| num_vals);
-    SegmentPresenceFilter::Filter(sparse.into_iter().map(|(pos, _)| pos).collect())
+    filter_candidates.sort_by_key(|&(_, num_vals)| num_vals);
+    SegmentPresenceFilter::Filter(filter_candidates.into_iter().map(|(pos, _)| pos).collect())
 }
 
 /// Appends to `out` the docs of `docs` that have a value in `column_index`.
@@ -285,7 +287,7 @@ fn filter_present_docs<'a>(
     // Seed `current` from the sparsest required input.
     current.clear();
     push_docs_with_value(inputs[head_filter_input_id].column_index(), docs, current);
-    // Intersect with the remaining sparse required inputs: read `current`, write `next`, swap.
+    // Intersect with the remaining required inputs: read `current`, write `next`, swap.
     for &input_pos in tail_filter_input_ids {
         if current.is_empty() {
             break;
@@ -971,17 +973,26 @@ mod tests {
         assert_eq!(req_len(&sparse, "(IS_NULL a)"), 0);
         assert_eq!(req_len(&sparse, "(IF (IS_NULL a) b a)"), 0);
 
-        // Full `a` and >50%-dense Optional `a` are skipped; <=50% `b` is kept.
+        // Full `a` and >80%-filled Optional `a` are skipped; <=80% inputs are kept.
         let full_a = create_sparse_index(&[(Some(1), Some(10)), (Some(2), None)]);
         assert_eq!(req_len(&full_a, "(ADD a b)"), 1);
-        let dense_a = create_sparse_index(&[
+        let filled_75_a = create_sparse_index(&[
             (Some(1), Some(10)),
             (Some(2), None),
             (Some(3), None),
             (None, None),
         ]);
-        assert_eq!(req_len(&dense_a, "(ADD a 1u64)"), 0);
-        assert_eq!(req_len(&dense_a, "(ADD a b)"), 1);
+        assert_eq!(req_len(&filled_75_a, "(ADD a 1u64)"), 1);
+        let filled_83_a = create_sparse_index(&[
+            (Some(1), Some(10)),
+            (Some(2), None),
+            (Some(3), None),
+            (Some(4), None),
+            (Some(5), None),
+            (None, None),
+        ]);
+        assert_eq!(req_len(&filled_83_a, "(ADD a 1u64)"), 0);
+        assert_eq!(req_len(&filled_83_a, "(ADD a b)"), 1);
 
         // Filtered output matches unfiltered across full, partial, and empty blocks.
         for expr in [
