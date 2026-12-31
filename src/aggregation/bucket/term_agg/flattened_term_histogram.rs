@@ -122,11 +122,14 @@ impl BucketResolver for SingleBucketResolver {
 
 /// The general resolver. It preserves the existing field conversion and floating-point bucket
 /// calculation for histograms that do not use a specialized resolver.
-struct ComputedBucketResolver {
+///
+/// The column type is a const generic, so that the counting loops do not check it for every value.
+/// `COLUMN_TYPE_ID` must match the type of the histogram column. See
+/// [`build_flattened_collector`], which picks it.
+struct ComputedBucketResolver<const COLUMN_TYPE_ID: u8> {
     hist_block: ColumnBlockAccessor,
     next_count_lane: usize,
     column_values: Arc<dyn ColumnValues>,
-    field_type: ColumnType,
     interval: f64,
     offset: f64,
     base_pos: i64,
@@ -134,7 +137,7 @@ struct ComputedBucketResolver {
     bounds: crate::aggregation::bucket::HistogramBounds,
 }
 
-impl ComputedBucketResolver {
+impl<const COLUMN_TYPE_ID: u8> ComputedBucketResolver<COLUMN_TYPE_ID> {
     fn new(
         hist_req_data: &HistogramAggReqData,
         hist_values: Arc<dyn ColumnValues>,
@@ -145,7 +148,6 @@ impl ComputedBucketResolver {
             hist_block: ColumnBlockAccessor::default(),
             next_count_lane: 0,
             column_values: hist_values,
-            field_type: hist_req_data.accessor.column_type(),
             interval: hist_req_data.req.interval,
             offset: hist_req_data.offset,
             base_pos,
@@ -155,7 +157,7 @@ impl ComputedBucketResolver {
     }
 }
 
-impl BucketResolver for ComputedBucketResolver {
+impl<const COLUMN_TYPE_ID: u8> BucketResolver for ComputedBucketResolver<COLUMN_TYPE_ID> {
     #[inline]
     fn prepare_block(&mut self, docs: StrictlySortedU32Slice<'_>) {
         self.hist_block
@@ -173,79 +175,20 @@ impl BucketResolver for ComputedBucketResolver {
         term_ids: impl Iterator<Item = u64>,
         counts: &mut [[u32; LANES]],
     ) {
-        match self.field_type {
-            ColumnType::U64 | ColumnType::Bool => {
-                self.collect_block_typed::<LANES, { ColumnType::U64 as u8 }>(term_ids, counts)
-            }
-            ColumnType::I64 | ColumnType::DateTime => {
-                self.collect_block_typed::<LANES, { ColumnType::I64 as u8 }>(term_ids, counts)
-            }
-            ColumnType::F64 => {
-                self.collect_block_typed::<LANES, { ColumnType::F64 as u8 }>(term_ids, counts)
-            }
-            _ => panic!("unexpected type {:?}", self.field_type),
+        let interval = self.interval;
+        let offset = self.offset;
+        let base_pos = self.base_pos;
+        let num_buckets = self.num_buckets;
+        for (term_id, hist_raw) in term_ids.zip(self.hist_block.iter_vals()) {
+            let val = convert_to_f64::<COLUMN_TYPE_ID>(hist_raw);
+            let bucket = (get_bucket_pos_f64(val, interval, offset) as i64 - base_pos) as usize;
+            self.next_count_lane = (self.next_count_lane + 1) % LANES;
+            increment_grid_count(counts, term_id, bucket, num_buckets, self.next_count_lane);
         }
     }
 
     #[inline]
     fn collect_block_with_bounds<const LANES: usize>(
-        &mut self,
-        term_ids: impl Iterator<Item = u64>,
-        counts: &mut [[u32; LANES]],
-        term_counts: &mut [[u32; LANES]],
-    ) {
-        match self.field_type {
-            ColumnType::U64 | ColumnType::Bool => self
-                .collect_block_with_bounds_typed::<LANES, { ColumnType::U64 as u8 }>(
-                    term_ids,
-                    counts,
-                    term_counts,
-                ),
-            ColumnType::I64 | ColumnType::DateTime => self
-                .collect_block_with_bounds_typed::<LANES, { ColumnType::I64 as u8 }>(
-                    term_ids,
-                    counts,
-                    term_counts,
-                ),
-            ColumnType::F64 => self
-                .collect_block_with_bounds_typed::<LANES, { ColumnType::F64 as u8 }>(
-                    term_ids,
-                    counts,
-                    term_counts,
-                ),
-            _ => panic!("unexpected type {:?}", self.field_type),
-        }
-    }
-}
-
-/// The counting loops. They are generic over the column type, so that the type is checked once per
-/// block and not once per value.
-///
-/// `COLUMN_TYPE_ID` must match `self.field_type`. `Bool` shares the conversion of `U64`, and
-/// `DateTime` the one of `I64`.
-impl ComputedBucketResolver {
-    #[inline]
-    fn collect_block_typed<const LANES: usize, const COLUMN_TYPE_ID: u8>(
-        &mut self,
-        term_ids: impl Iterator<Item = u64>,
-        counts: &mut [[u32; LANES]],
-    ) {
-        let interval = self.interval;
-        let offset = self.offset;
-        let base_pos = self.base_pos;
-        let num_buckets = self.num_buckets;
-        let mut next_count_lane = self.next_count_lane;
-        for (term_id, hist_raw) in term_ids.zip(self.hist_block.iter_vals()) {
-            let val = convert_to_f64::<COLUMN_TYPE_ID>(hist_raw);
-            let bucket = (get_bucket_pos_f64(val, interval, offset) as i64 - base_pos) as usize;
-            increment_grid_count(counts, term_id, bucket, num_buckets, next_count_lane);
-            next_count_lane = (next_count_lane + 1) % LANES;
-        }
-        self.next_count_lane = next_count_lane;
-    }
-
-    #[inline]
-    fn collect_block_with_bounds_typed<const LANES: usize, const COLUMN_TYPE_ID: u8>(
         &mut self,
         term_ids: impl Iterator<Item = u64>,
         counts: &mut [[u32; LANES]],
@@ -778,11 +721,62 @@ fn build_flattened_collector<const LANES: usize>(
         }
     }
 
-    let resolver = ComputedBucketResolver::new(
+    // `Bool` shares the conversion of `U64`, and `DateTime` the one of `I64`.
+    match hist_req_data.accessor.column_type() {
+        ColumnType::U64 | ColumnType::Bool => {
+            build_computed_collector::<{ ColumnType::U64 as u8 }, LANES>(
+                agg_data,
+                terms_req_data,
+                hist_req_data,
+                terms_values,
+                hist_values,
+                num_terms,
+                range,
+            )
+        }
+        ColumnType::I64 | ColumnType::DateTime => {
+            build_computed_collector::<{ ColumnType::I64 as u8 }, LANES>(
+                agg_data,
+                terms_req_data,
+                hist_req_data,
+                terms_values,
+                hist_values,
+                num_terms,
+                range,
+            )
+        }
+        ColumnType::F64 => build_computed_collector::<{ ColumnType::F64 as u8 }, LANES>(
+            agg_data,
+            terms_req_data,
+            hist_req_data,
+            terms_values,
+            hist_values,
+            num_terms,
+            range,
+        ),
+        column_type => Err(crate::TantivyError::InternalError(format!(
+            "histogram on a column of unexpected type {column_type:?}"
+        ))),
+    }
+}
+
+/// Builds the collector for histograms that do not use a specialized resolver.
+///
+/// `COLUMN_TYPE_ID` must match the type of the histogram column.
+fn build_computed_collector<const COLUMN_TYPE_ID: u8, const LANES: usize>(
+    agg_data: &mut AggregationsSegmentCtx,
+    terms_req_data: TermsAggReqData,
+    hist_req_data: HistogramAggReqData,
+    terms_values: Arc<dyn ColumnValues>,
+    hist_values: Arc<dyn ColumnValues>,
+    num_terms: usize,
+    range: DenseRange,
+) -> crate::Result<Box<dyn SegmentAggregationCollector>> {
+    let resolver = ComputedBucketResolver::<COLUMN_TYPE_ID>::new(
         &hist_req_data,
-        hist_values.clone(),
-        base_pos,
-        num_time_buckets,
+        hist_values,
+        range.base_pos,
+        range.len,
     );
     build_flattened_collector_with_resolver::<_, LANES>(
         agg_data,
@@ -790,7 +784,7 @@ fn build_flattened_collector<const LANES: usize>(
         terms_values,
         hist_req_data,
         num_terms,
-        base_pos,
+        range.base_pos,
         resolver,
     )
 }
