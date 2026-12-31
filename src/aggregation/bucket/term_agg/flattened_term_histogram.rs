@@ -25,7 +25,7 @@ use crate::aggregation::intermediate_agg_result::{
 };
 use crate::aggregation::segment_agg_result::{BucketIdProvider, SegmentAggregationCollector};
 use crate::aggregation::value_source::ColumnBlockAccessor;
-use crate::aggregation::{f64_from_fastfield_u64, BucketId, ValueSource};
+use crate::aggregation::{convert_to_f64, f64_from_fastfield_u64, BucketId, ValueSource};
 
 /// Maximum number of physical counters in the flattened flat grid. Above this the grid would be too
 /// large/cache-unfriendly, so we fall back to the general buffered path. Count lanes are included
@@ -173,16 +173,17 @@ impl BucketResolver for ComputedBucketResolver {
         term_ids: impl Iterator<Item = u64>,
         counts: &mut [[u32; LANES]],
     ) {
-        let field_type = self.field_type;
-        let interval = self.interval;
-        let offset = self.offset;
-        let base_pos = self.base_pos;
-        let num_buckets = self.num_buckets;
-        for (term_id, hist_raw) in term_ids.zip(self.hist_block.iter_vals()) {
-            let val = f64_from_fastfield_u64(hist_raw, field_type);
-            let bucket = (get_bucket_pos_f64(val, interval, offset) as i64 - base_pos) as usize;
-            self.next_count_lane = (self.next_count_lane + 1) % LANES;
-            increment_grid_count(counts, term_id, bucket, num_buckets, self.next_count_lane);
+        match self.field_type {
+            ColumnType::U64 | ColumnType::Bool => {
+                self.collect_block_typed::<LANES, { ColumnType::U64 as u8 }>(term_ids, counts)
+            }
+            ColumnType::I64 | ColumnType::DateTime => {
+                self.collect_block_typed::<LANES, { ColumnType::I64 as u8 }>(term_ids, counts)
+            }
+            ColumnType::F64 => {
+                self.collect_block_typed::<LANES, { ColumnType::F64 as u8 }>(term_ids, counts)
+            }
+            _ => panic!("unexpected type {:?}", self.field_type),
         }
     }
 
@@ -193,7 +194,63 @@ impl BucketResolver for ComputedBucketResolver {
         counts: &mut [[u32; LANES]],
         term_counts: &mut [[u32; LANES]],
     ) {
-        let field_type = self.field_type;
+        match self.field_type {
+            ColumnType::U64 | ColumnType::Bool => self
+                .collect_block_with_bounds_typed::<LANES, { ColumnType::U64 as u8 }>(
+                    term_ids,
+                    counts,
+                    term_counts,
+                ),
+            ColumnType::I64 | ColumnType::DateTime => self
+                .collect_block_with_bounds_typed::<LANES, { ColumnType::I64 as u8 }>(
+                    term_ids,
+                    counts,
+                    term_counts,
+                ),
+            ColumnType::F64 => self
+                .collect_block_with_bounds_typed::<LANES, { ColumnType::F64 as u8 }>(
+                    term_ids,
+                    counts,
+                    term_counts,
+                ),
+            _ => panic!("unexpected type {:?}", self.field_type),
+        }
+    }
+}
+
+/// The counting loops. They are generic over the column type, so that the type is checked once per
+/// block and not once per value.
+///
+/// `COLUMN_TYPE_ID` must match `self.field_type`. `Bool` shares the conversion of `U64`, and
+/// `DateTime` the one of `I64`.
+impl ComputedBucketResolver {
+    #[inline]
+    fn collect_block_typed<const LANES: usize, const COLUMN_TYPE_ID: u8>(
+        &mut self,
+        term_ids: impl Iterator<Item = u64>,
+        counts: &mut [[u32; LANES]],
+    ) {
+        let interval = self.interval;
+        let offset = self.offset;
+        let base_pos = self.base_pos;
+        let num_buckets = self.num_buckets;
+        let mut next_count_lane = self.next_count_lane;
+        for (term_id, hist_raw) in term_ids.zip(self.hist_block.iter_vals()) {
+            let val = convert_to_f64::<COLUMN_TYPE_ID>(hist_raw);
+            let bucket = (get_bucket_pos_f64(val, interval, offset) as i64 - base_pos) as usize;
+            increment_grid_count(counts, term_id, bucket, num_buckets, next_count_lane);
+            next_count_lane = (next_count_lane + 1) % LANES;
+        }
+        self.next_count_lane = next_count_lane;
+    }
+
+    #[inline]
+    fn collect_block_with_bounds_typed<const LANES: usize, const COLUMN_TYPE_ID: u8>(
+        &mut self,
+        term_ids: impl Iterator<Item = u64>,
+        counts: &mut [[u32; LANES]],
+        term_counts: &mut [[u32; LANES]],
+    ) {
         let interval = self.interval;
         let offset = self.offset;
         let base_pos = self.base_pos;
@@ -201,7 +258,7 @@ impl BucketResolver for ComputedBucketResolver {
         let bounds = self.bounds;
         let mut next_count_lane = self.next_count_lane;
         for (term_id, hist_raw) in term_ids.zip(self.hist_block.iter_vals()) {
-            let val = f64_from_fastfield_u64(hist_raw, field_type);
+            let val = convert_to_f64::<COLUMN_TYPE_ID>(hist_raw);
             if bounds.contains(val) {
                 let bucket = (get_bucket_pos_f64(val, interval, offset) as i64 - base_pos) as usize;
                 increment_grid_count(counts, term_id, bucket, num_buckets, next_count_lane);
