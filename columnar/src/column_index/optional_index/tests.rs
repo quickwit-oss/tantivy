@@ -360,22 +360,5 @@ fn test_for_each_rank_if_exists_sparse_dense() {
             .filter_map(|&doc_id| Some((doc_id, index.rank_if_exists(doc_id)?)))
             .collect();
         assert_eq!(got, expected, "doc_ids={doc_ids:?}");
-
-        let mut retained = doc_ids.to_vec();
-        index.retain_present(&mut retained);
-        let expected_retained: Vec<u32> = expected.iter().map(|&(doc_id, _)| doc_id).collect();
-        assert_eq!(
-            retained, expected_retained,
-            "retain_present doc_ids={doc_ids:?}"
-        );
     }
-    // Also exercise multi-chunk (>64 docs) within a single sparse block.
-    let mut wide_sparse: Vec<u32> = (0..150).map(|i| i * 10).collect();
-    let expected_wide: Vec<u32> = wide_sparse
-        .iter()
-        .copied()
-        .filter(|&d| index.contains(d))
-        .collect();
-    index.retain_present(&mut wide_sparse);
-    assert_eq!(wide_sparse, expected_wide);
 }

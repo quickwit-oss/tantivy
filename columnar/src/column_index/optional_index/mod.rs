@@ -350,7 +350,12 @@ impl OptionalIndex {
         let mut block_doc_start = 0usize;
         while block_doc_start < doc_ids.len() {
             let block_id = row_addr_from_row_id(doc_ids[block_doc_start]).block_id;
-            let block_doc_end = next_block_end(doc_ids.as_slice(), block_doc_start);
+            let mut block_doc_end = block_doc_start + 1;
+            while block_doc_end < doc_ids.len()
+                && row_addr_from_row_id(doc_ids[block_doc_end]).block_id == block_id
+            {
+                block_doc_end += 1;
+            }
 
             if let Some(&block_meta) = self.block_metas.get(block_id as usize) {
                 let block_doc_id_start = block_id as u32 * ELEMENTS_PER_BLOCK;
@@ -370,38 +375,6 @@ impl OptionalIndex {
 
             block_doc_start = block_doc_end;
         }
-    }
-
-    /// Retains only doc IDs present in this index, preserving order.
-    ///
-    /// Precondition: `doc_ids` is strictly increasing. Only checked in debug builds.
-    ///
-    /// Processes the docs one block at a time without heap allocations.
-    #[inline]
-    pub fn retain_present(&self, doc_ids: &mut Vec<DocId>) {
-        debug_assert!(
-            doc_ids.is_sorted_by(|left, right| left < right),
-            "doc ids must be strictly increasing"
-        );
-        // Partition sorted `doc_ids` into per-block runs and compact present docs into `0..write`.
-        let mut write = 0usize;
-        let mut block_doc_start = 0usize;
-        while block_doc_start < doc_ids.len() {
-            let block_id = row_addr_from_row_id(doc_ids[block_doc_start]).block_id;
-            let block_doc_end = next_block_end(doc_ids, block_doc_start);
-
-            // Out-of-range block IDs have no metadata and contain no present docs.
-            if let Some(&block_meta) = self.block_metas.get(block_id as usize) {
-                write = self.block(block_meta).retain_present(
-                    block_id,
-                    doc_ids,
-                    block_doc_start..block_doc_end,
-                    write,
-                );
-            }
-            block_doc_start = block_doc_end;
-        }
-        doc_ids.truncate(write);
     }
 
     pub fn iter_non_null_docs(&self) -> impl Iterator<Item = RowId> + '_ {
@@ -453,10 +426,6 @@ impl OptionalIndex {
     // The Iterator API is a probably a bad idea
 }
 
-/// Stack staging size for sparse compaction in [`Block::retain_present`]. Matches
-/// `COLLECT_BLOCK_BUFFER_LEN`.
-const RETAIN_SPARSE_CHUNK_LEN: usize = 64;
-
 #[derive(Copy, Clone)]
 enum Block<'a> {
     Dense(DenseBlock<'a>),
@@ -483,73 +452,6 @@ impl Block<'_> {
             }
         }
     }
-
-    /// Compacts the docs in `doc_ids[range]` present in this block into `doc_ids[write..]`,
-    /// returning the updated `write` index. Precondition: `write <= range.start`.
-    #[inline]
-    fn retain_present(
-        self,
-        block_id: u16,
-        doc_ids: &mut [DocId],
-        range: std::ops::Range<usize>,
-        mut write: usize,
-    ) -> usize {
-        match self {
-            // Dense bitset: O(1) bit test per doc. Compacts in place since `write <= read`.
-            Block::Dense(dense_block) => {
-                for read in range {
-                    let doc_id = doc_ids[read];
-                    let in_block_row_id = row_addr_from_row_id(doc_id).in_block_row_id;
-                    if dense_block.contains(in_block_row_id) {
-                        doc_ids[write] = doc_id;
-                        write += 1;
-                    }
-                }
-                write
-            }
-            // Sparse list: single forward cursor scan per chunk to avoid per-doc binary search.
-            Block::Sparse(sparse_block) => {
-                let block_doc_id_start = block_id as u32 * ELEMENTS_PER_BLOCK;
-                let mut chunk_start = range.start;
-                while chunk_start < range.end {
-                    let chunk_end = (chunk_start + RETAIN_SPARSE_CHUNK_LEN).min(range.end);
-                    // Stage matches on the stack because `rank_if_exists_batch` borrows this chunk
-                    // immutably. Since `write <= chunk_start`, copying back never overwrites
-                    // unread entries at `chunk_end..`.
-                    let mut matched = [0u32; RETAIN_SPARSE_CHUNK_LEN];
-                    let mut count = 0usize;
-
-                    // Strip the block prefix to get 16-bit offsets expected by `SparseBlock`.
-                    let in_block_doc_ids = doc_ids[chunk_start..chunk_end]
-                        .iter()
-                        .map(|&doc_id| row_addr_from_row_id(doc_id).in_block_row_id);
-
-                    // Reconstruct global doc IDs into the stack staging buffer.
-                    let on_match = |in_block_doc_id, _| {
-                        matched[count] = block_doc_id_start + in_block_doc_id as u32;
-                        count += 1;
-                    };
-
-                    sparse_block.rank_if_exists_batch(in_block_doc_ids, on_match);
-                    doc_ids[write..write + count].copy_from_slice(&matched[..count]);
-                    write += count;
-                    chunk_start = chunk_end;
-                }
-                write
-            }
-        }
-    }
-}
-
-/// Returns the exclusive end index of the run starting at `start` whose docs share a `block_id`.
-#[inline]
-fn next_block_end(doc_ids: &[DocId], start: usize) -> usize {
-    let block_id = row_addr_from_row_id(doc_ids[start]).block_id;
-    let mut end = start + 1;
-    while end < doc_ids.len() && row_addr_from_row_id(doc_ids[end]).block_id == block_id {
-        end += 1;
-    }
-    end
 }
 
 fn serialize_optional_index_block(block_els: &[u16], out: &mut impl io::Write) -> io::Result<()> {

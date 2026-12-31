@@ -1,7 +1,7 @@
 //! The value sources of a jitexpr expression on a segment.
 
 use columnar::{ColumnIndex, ColumnType, MonotonicallyMappableToU64};
-use common::{StrictlySortedU32Slice, VersatileBuffer};
+use common::{StrictlySortedU32Slice, StrictlySortedU32Vec, VersatileBuffer};
 use jitexpr::ast::VariablePresenceCondition;
 use jitexpr::compile::{CompiledFnCtx, TypedVariable};
 use jitexpr::types::{VarType, VariableValue};
@@ -50,8 +50,9 @@ pub(crate) struct JitExprValueSource {
     evaluation: Evaluation,
     /// Sparse required input positions in `inputs` (`<= 50%` populated), ordered sparsest-first.
     filter_inputs: Box<[usize]>,
-    /// Scratch buffer holding the filtered doc IDs of the current block.
-    present_docs: Vec<DocId>,
+    /// Two scratch buffers for the filtered doc ids of the current block: each filter step reads
+    /// one and writes the other.
+    present_docs: [StrictlySortedU32Vec; 2],
 }
 
 /// How `compiled_fn` is evaluated on a segment.
@@ -246,39 +247,59 @@ pub(super) fn plan_presence_filter(
     SegmentPresenceFilter::Filter(sparse.into_iter().map(|(pos, _)| pos).collect())
 }
 
+/// Appends to `out` the docs of `docs` that have a value in `column_index`.
+///
+/// Precondition: `out` is empty, or its last doc is lower than the first doc of `docs`. Only
+/// checked in debug builds, by `StrictlySortedU32Vec::push`.
+fn push_docs_with_value(
+    column_index: &ColumnIndex,
+    docs: StrictlySortedU32Slice<'_>,
+    out: &mut StrictlySortedU32Vec,
+) {
+    match column_index {
+        ColumnIndex::Optional(opt) => opt.for_each_rank_if_exists(docs, |doc, _| out.push(doc)),
+        index => {
+            for &doc in docs {
+                if index.has_value(doc) {
+                    out.push(doc);
+                }
+            }
+        }
+    }
+}
+
 /// Filters `docs` to documents present in every input of `filter_inputs`.
 ///
-/// Returns `docs` directly when `filter_inputs` is empty. Otherwise writes the surviving doc IDs
-/// into `present_docs` and returns them. The order of `docs` is preserved.
+/// Returns `docs` directly when `filter_inputs` is empty. Otherwise returns one of the
+/// `present_docs` buffers.
 fn filter_present_docs<'a>(
     docs: StrictlySortedU32Slice<'a>,
     inputs: &[InputColumn],
     filter_inputs: &[usize],
-    present_docs: &'a mut Vec<DocId>,
+    present_docs: &'a mut [StrictlySortedU32Vec; 2],
 ) -> StrictlySortedU32Slice<'a> {
     let Some((&head_filter_input_id, tail_filter_input_ids)) = filter_inputs.split_first() else {
         return docs;
     };
-    present_docs.clear();
-    // Seed `present_docs` from the sparsest required input without copying `docs`.
-    match inputs[head_filter_input_id].column_index() {
-        ColumnIndex::Optional(opt) => {
-            opt.for_each_rank_if_exists(docs, |doc, _| present_docs.push(doc));
-        }
-        index => present_docs.extend(docs.iter().copied().filter(|&d| index.has_value(d))),
-    }
-    // Intersect in place with any remaining sparse required inputs.
+    let [mut current, mut next] = present_docs.each_mut();
+    // Seed `current` from the sparsest required input.
+    current.clear();
+    push_docs_with_value(inputs[head_filter_input_id].column_index(), docs, current);
+    // Intersect with the remaining sparse required inputs: read `current`, write `next`, swap.
     for &input_pos in tail_filter_input_ids {
-        if present_docs.is_empty() {
+        if current.is_empty() {
             break;
         }
-        match inputs[input_pos].column_index() {
-            ColumnIndex::Optional(opt) => opt.retain_present(present_docs),
-            index => present_docs.retain(|&d| index.has_value(d)),
-        }
+        next.clear();
+        push_docs_with_value(
+            inputs[input_pos].column_index(),
+            current.as_sorted_ref(),
+            next,
+        );
+        std::mem::swap(&mut current, &mut next);
     }
-    // Filtering a strictly sorted slice keeps it strictly sorted.
-    StrictlySortedU32Slice::assume_sorted(present_docs)
+    let current: &'a StrictlySortedU32Vec = current;
+    current.as_sorted_ref()
 }
 
 impl JitExprValueSource {
@@ -307,7 +328,7 @@ impl JitExprValueSource {
             args: VersatileBuffer::with_capacity(num_inputs),
             evaluation,
             filter_inputs,
-            present_docs: Vec::new(),
+            present_docs: Default::default(),
         }
     }
 
