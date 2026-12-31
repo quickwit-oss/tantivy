@@ -102,6 +102,9 @@ impl FastFieldsWriter {
                 columnar_writer.record_tie_breaker_column(field_entry.name());
                 continue;
             }
+            if matches!(field_entry.field_type(), FieldType::DenseUuid) {
+                continue;
+            }
             fast_field_names[field_id.field_id() as usize] = Some(field_entry.name().to_string());
             let value_type = field_entry.field_type().value_type();
             if let FieldType::Date(date_options) = field_entry.field_type() {
@@ -247,10 +250,10 @@ impl FastFieldsWriter {
                             .record_str(doc_id, field_name, &token.text);
                     }
                 }
-                // Custom fields are never fast (`is_fast() == false`), so they are not registered
-                // in `fast_field_names` and `add_doc_value` returns early above.
-                ReferenceValueLeaf::Custom(_) => {
-                    unreachable!("the fast field writer does not support custom field types")
+                // Custom and DenseUuid fields are not registered in `fast_field_names` and
+                // `add_doc_value` returns early above.
+                ReferenceValueLeaf::DenseUuid(_) | ReferenceValueLeaf::Custom(_) => {
+                    unreachable!("the fast field writer does not support this field type")
                 }
             },
             ReferenceValue::Array(val) => {
@@ -390,8 +393,8 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
                     "Pre-tokenized string support in dynamic fields is not yet implemented"
                 )
             }
-            ReferenceValueLeaf::Custom(_) => {
-                unimplemented!("the JSON field does not support custom field types")
+            ReferenceValueLeaf::DenseUuid(_) | ReferenceValueLeaf::Custom(_) => {
+                unimplemented!("the JSON field does not support this field type")
             }
         },
         ReferenceValue::Array(elements) => {

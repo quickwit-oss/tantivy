@@ -81,6 +81,8 @@ pub enum Type {
     Json = b'j',
     /// IpAddr
     IpAddr = b'p',
+    /// Generated dense 128-bit UUID
+    DenseUuid = b'v',
     /// A plugin-defined custom type. Opaque to the built-ins; see [`CustomOptions`].
     ///
     /// [`CustomOptions`]: crate::schema::CustomOptions
@@ -102,7 +104,7 @@ impl From<ColumnType> for Type {
     }
 }
 
-const ALL_TYPES: [Type; 11] = [
+const ALL_TYPES: [Type; 12] = [
     Type::Str,
     Type::U64,
     Type::I64,
@@ -113,6 +115,7 @@ const ALL_TYPES: [Type; 11] = [
     Type::Bytes,
     Type::Json,
     Type::IpAddr,
+    Type::DenseUuid,
     Type::Custom,
 ];
 
@@ -154,6 +157,7 @@ impl Type {
             Type::Bytes => "Bytes",
             Type::Json => "Json",
             Type::IpAddr => "IpAddr",
+            Type::DenseUuid => "DenseUuid",
             Type::Custom => "Custom",
         }
     }
@@ -173,6 +177,7 @@ impl Type {
             b'b' => Some(Type::Bytes),
             b'j' => Some(Type::Json),
             b'p' => Some(Type::IpAddr),
+            b'v' => Some(Type::DenseUuid),
             b'c' => Some(Type::Custom),
             _ => None,
         }
@@ -210,6 +215,8 @@ pub enum FieldType {
     JsonObject(JsonObjectOptions),
     /// IpAddr field
     IpAddr(IpAddrOptions),
+    /// Generated dense 128-bit UUID field (indexed, fast, and stored via segment ranges).
+    DenseUuid,
     /// A plugin-defined field type. Opaque to the built-ins; populated via
     /// [`add_custom`](crate::TantivyDocument::add_custom) and consumed by a
     /// [`SegmentPlugin`](crate::SegmentPlugin).
@@ -230,6 +237,7 @@ impl FieldType {
             FieldType::Bytes(_) => Type::Bytes,
             FieldType::JsonObject(_) => Type::Json,
             FieldType::IpAddr(_) => Type::IpAddr,
+            FieldType::DenseUuid => Type::DenseUuid,
             FieldType::Custom(_) => Type::Custom,
         }
     }
@@ -277,6 +285,7 @@ impl FieldType {
             FieldType::Bytes(ref bytes_options) => bytes_options.is_indexed(),
             FieldType::JsonObject(ref json_object_options) => json_object_options.is_indexed(),
             FieldType::IpAddr(ref ip_addr_options) => ip_addr_options.is_indexed(),
+            FieldType::DenseUuid => true,
             FieldType::TieBreaker | FieldType::Custom(_) => false,
         }
     }
@@ -320,6 +329,7 @@ impl FieldType {
             | FieldType::IpAddr(_)
             | FieldType::JsonObject(_)
             | FieldType::TieBreaker
+            | FieldType::DenseUuid
             | FieldType::Custom(_) => None,
         }
     }
@@ -337,7 +347,7 @@ impl FieldType {
             FieldType::IpAddr(ref ip_addr_options) => ip_addr_options.is_fast(),
             FieldType::Facet(_) => true,
             FieldType::JsonObject(ref json_object_options) => json_object_options.is_fast(),
-            FieldType::TieBreaker => true,
+            FieldType::TieBreaker | FieldType::DenseUuid => true,
             FieldType::Custom(_) => false,
         }
     }
@@ -358,7 +368,7 @@ impl FieldType {
             FieldType::Bytes(ref bytes_options) => bytes_options.fieldnorms(),
             FieldType::JsonObject(ref _json_object_options) => false,
             FieldType::IpAddr(ref ip_addr_options) => ip_addr_options.fieldnorms(),
-            FieldType::TieBreaker | FieldType::Custom(_) => false,
+            FieldType::TieBreaker | FieldType::DenseUuid | FieldType::Custom(_) => false,
         }
     }
 
@@ -410,6 +420,7 @@ impl FieldType {
                     None
                 }
             }
+            FieldType::DenseUuid => Some(IndexRecordOption::Basic),
             FieldType::TieBreaker | FieldType::Custom(_) => None,
         }
     }
@@ -523,6 +534,10 @@ impl FieldType {
                     expected: "a generated tie-breaker field",
                     json: JsonValue::String(field_text),
                 }),
+                FieldType::DenseUuid => Err(ValueParsingError::TypeError {
+                    expected: "a generated dense_uuid field",
+                    json: JsonValue::String(field_text),
+                }),
                 FieldType::Custom(_) => Err(custom_not_json_error(JsonValue::String(field_text))),
             },
             JsonValue::Number(field_val_num) => match self {
@@ -584,6 +599,10 @@ impl FieldType {
                 }),
                 FieldType::TieBreaker => Err(ValueParsingError::TypeError {
                     expected: "a generated tie-breaker field",
+                    json: JsonValue::Number(field_val_num),
+                }),
+                FieldType::DenseUuid => Err(ValueParsingError::TypeError {
+                    expected: "a generated dense_uuid field",
                     json: JsonValue::Number(field_val_num),
                 }),
                 FieldType::Custom(_) => {

@@ -100,6 +100,14 @@ pub struct FastFieldExistsWeight {
 
 impl Weight for FastFieldExistsWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
+        if self.field_type == Type::DenseUuid {
+            let all_scorer = AllScorer::new(reader.max_doc());
+            return Ok(if boost != 1.0f32 {
+                Box::new(BoostScorer::new(all_scorer, boost))
+            } else {
+                Box::new(all_scorer)
+            });
+        }
         let fast_field_reader = reader.fast_fields();
         let mut column_handles = fast_field_reader.dynamic_column_handles(&self.field_name)?;
         if self.field_type == Type::Json && self.json_subpaths {

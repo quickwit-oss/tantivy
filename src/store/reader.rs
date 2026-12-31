@@ -6,6 +6,7 @@ use std::ops::{AddAssign, Range};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use columnar::ColumnValues;
 use common::{BinarySerializable, OwnedBytes};
 use lru::LruCache;
 
@@ -14,8 +15,12 @@ use super::index::SkipIndex;
 use super::Decompressor;
 use crate::directory::FileSlice;
 use crate::error::DataCorruption;
-use crate::fastfield::AliveBitSet;
-use crate::schema::document::{BinaryDocumentDeserializer, DocumentDeserialize};
+use crate::fastfield::{AliveBitSet, U128FieldColumns};
+use crate::schema::document::{
+    BinaryDocumentDeserializer, BinaryValueDeserializer, DeserializeError, DocumentDeserialize,
+    DocumentDeserializer, ValueDeserialize, ValueType,
+};
+use crate::schema::Field;
 use crate::space_usage::StoreSpaceUsage;
 use crate::store::index::Checkpoint;
 use crate::DocId;
@@ -67,6 +72,7 @@ pub struct StoreReader {
     skip_index: Arc<SkipIndex>,
     space_usage: StoreSpaceUsage,
     cache: BlockCache,
+    dense_uuids: U128FieldColumns,
 }
 
 /// The cache for decompressed blocks.
@@ -155,6 +161,14 @@ impl StoreReader {
     /// `cache_num_blocks` sets the number of decompressed blocks to be cached in an LRU.
     /// The size of blocks is configurable, this should be reflexted in the
     pub fn open(store_file: FileSlice, cache_num_blocks: usize) -> io::Result<StoreReader> {
+        Self::open_with_dense_uuids(store_file, cache_num_blocks, Arc::from([]))
+    }
+
+    pub(crate) fn open_with_dense_uuids(
+        store_file: FileSlice,
+        cache_num_blocks: usize,
+        dense_uuids: U128FieldColumns,
+    ) -> io::Result<StoreReader> {
         let (footer, data_and_offset) = DocStoreFooter::extract_footer(store_file)?;
 
         let (data_file, offset_index_file) = data_and_offset.split(footer.offset as usize);
@@ -174,6 +188,7 @@ impl StoreReader {
             },
             skip_index: Arc::new(skip_index),
             space_usage,
+            dense_uuids,
         })
     }
 
@@ -236,12 +251,30 @@ impl StoreReader {
     /// It should not be called to score documents
     /// for instance.
     pub fn get<D: DocumentDeserialize>(&self, doc_id: DocId) -> crate::Result<D> {
-        let mut doc_bytes = self.get_document_bytes(doc_id)?;
+        let doc_bytes = self.get_document_bytes(doc_id)?;
+        self.deserialize_doc(doc_id, doc_bytes)
+    }
 
+    fn deserialize_doc<D: DocumentDeserialize>(
+        &self,
+        doc_id: DocId,
+        mut doc_bytes: OwnedBytes,
+    ) -> crate::Result<D> {
         let deserializer =
             BinaryDocumentDeserializer::from_reader(&mut doc_bytes, self.doc_store_version)
                 .map_err(crate::TantivyError::from)?;
-        D::deserialize(deserializer).map_err(crate::TantivyError::from)
+        if self.dense_uuids.is_empty() {
+            D::deserialize(deserializer).map_err(crate::TantivyError::from)
+        } else {
+            D::deserialize(DenseUuidDocumentDeserializer {
+                inner: deserializer,
+                dense_uuids: &self.dense_uuids,
+                doc_id,
+                doc_store_version: self.doc_store_version,
+                next_idx: 0,
+            })
+            .map_err(crate::TantivyError::from)
+        }
     }
 
     /// Returns raw bytes of a given document.
@@ -277,13 +310,9 @@ impl StoreReader {
         &'b self,
         alive_bitset: Option<&'a AliveBitSet>,
     ) -> impl Iterator<Item = crate::Result<D>> + 'b {
-        self.iter_raw(alive_bitset).map(|doc_bytes_res| {
-            let mut doc_bytes = doc_bytes_res?;
-
-            let deserializer =
-                BinaryDocumentDeserializer::from_reader(&mut doc_bytes, self.doc_store_version)
-                    .map_err(crate::TantivyError::from)?;
-            D::deserialize(deserializer).map_err(crate::TantivyError::from)
+        self.iter_raw_with_doc_id(alive_bitset).map(|res| {
+            let (doc_id, doc_bytes) = res?;
+            self.deserialize_doc(doc_id, doc_bytes)
         })
     }
 
@@ -294,6 +323,14 @@ impl StoreReader {
         &'b self,
         alive_bitset: Option<&'a AliveBitSet>,
     ) -> impl Iterator<Item = crate::Result<OwnedBytes>> + 'b {
+        self.iter_raw_with_doc_id(alive_bitset)
+            .map(|res| res.map(|(_, bytes)| bytes))
+    }
+
+    fn iter_raw_with_doc_id<'a: 'b, 'b>(
+        &'b self,
+        alive_bitset: Option<&'a AliveBitSet>,
+    ) -> impl Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + 'b {
         let last_doc_id = self
             .block_checkpoints()
             .last()
@@ -325,14 +362,14 @@ impl StoreReader {
                     .map(|bitset| bitset.is_alive(doc_id))
                     .unwrap_or(true);
                 let res = if alive {
-                    Some((curr_block.clone(), doc_pos))
+                    Some((doc_id, curr_block.clone(), doc_pos))
                 } else {
                     None
                 };
                 doc_pos += 1;
                 res
             })
-            .map(move |(block, doc_pos)| {
+            .map(move |(doc_id, block, doc_pos)| {
                 let block = block
                     .ok_or_else(|| {
                         DataCorruption::comment_only(
@@ -345,7 +382,7 @@ impl StoreReader {
                     })?;
 
                 let range = block_read_index(&block, doc_pos)?;
-                Ok(block.slice(range))
+                Ok((doc_id, block.slice(range)))
             })
     }
 
@@ -434,12 +471,46 @@ impl StoreReader {
         doc_id: DocId,
         executor: &Executor,
     ) -> crate::Result<D> {
-        let mut doc_bytes = self.get_document_bytes_async(doc_id, executor).await?;
+        let doc_bytes = self.get_document_bytes_async(doc_id, executor).await?;
+        self.deserialize_doc(doc_id, doc_bytes)
+    }
+}
 
-        let deserializer =
-            BinaryDocumentDeserializer::from_reader(&mut doc_bytes, self.doc_store_version)
-                .map_err(crate::TantivyError::from)?;
-        D::deserialize(deserializer).map_err(crate::TantivyError::from)
+struct DenseUuidDocumentDeserializer<'a, D> {
+    inner: D,
+    dense_uuids: &'a [(Field, Arc<dyn ColumnValues<u128>>)],
+    doc_id: DocId,
+    doc_store_version: DocStoreVersion,
+    next_idx: usize,
+}
+
+impl<'de, 'a, D: DocumentDeserializer<'de>> DocumentDeserializer<'de>
+    for DenseUuidDocumentDeserializer<'a, D>
+{
+    fn size_hint(&self) -> usize {
+        self.inner.size_hint() + (self.dense_uuids.len() - self.next_idx)
+    }
+
+    fn next_field<V: ValueDeserialize>(&mut self) -> Result<Option<(Field, V)>, DeserializeError> {
+        if let Some(entry) = self.inner.next_field()? {
+            return Ok(Some(entry));
+        }
+        let Some((field, values)) = self.dense_uuids.get(self.next_idx) else {
+            return Ok(None);
+        };
+        self.next_idx += 1;
+        let mut buf = [0u8; 16];
+        values
+            .get_val(self.doc_id)
+            .serialize(&mut buf.as_mut_slice())
+            .expect("serializing u128 into 16-byte buffer cannot fail");
+        let mut slice: &[u8] = &buf;
+        let value = V::deserialize(BinaryValueDeserializer::from_value_type(
+            ValueType::DenseUuid,
+            &mut slice,
+            self.doc_store_version,
+        ))?;
+        Ok(Some((*field, value)))
     }
 }
 

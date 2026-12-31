@@ -7,7 +7,7 @@ use common::{f64_to_u64, BinarySerializable, VInt};
 
 use super::{OwnedValue, ReferenceValueLeaf};
 use crate::schema::document::{type_codes, Document, ReferenceValue, Value};
-use crate::schema::Schema;
+use crate::schema::{FieldType, Schema};
 
 /// A serializer writing documents which implement [`Document`] to a provided writer.
 pub struct BinaryDocumentSerializer<'se, W> {
@@ -29,8 +29,10 @@ where W: Write
     pub(crate) fn serialize_doc<D>(&mut self, doc: &D) -> io::Result<()>
     where D: Document {
         let stored_field_values = || {
-            doc.iter_fields_and_values()
-                .filter(|(field, _)| self.schema.get_field_entry(*field).is_stored())
+            doc.iter_fields_and_values().filter(|(field, _)| {
+                let entry = self.schema.get_field_entry(*field);
+                entry.is_stored() && !matches!(entry.field_type(), FieldType::DenseUuid)
+            })
         };
         let num_field_values = stored_field_values().count();
         let mut actual_length = 0;
@@ -133,6 +135,9 @@ where W: Write
                     self.write_type_code(type_codes::EXT_CODE)?;
                     self.serialize_with_type_code(type_codes::TOK_STR_EXT_CODE, &*val)
                 }
+                ReferenceValueLeaf::DenseUuid(_) => Err(io::Error::other(
+                    "dense_uuid fields are not serialized in the doc store",
+                )),
                 // Custom fields are never stored (`is_stored() == false`), so the document
                 // serializer never reaches this arm. Guard it explicitly rather than inventing an
                 // on-disk type code for an opaque, plugin-owned payload.

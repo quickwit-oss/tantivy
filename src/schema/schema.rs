@@ -72,6 +72,19 @@ impl SchemaBuilder {
         self.add_field(FieldEntry::new_tie_breaker(field_name_str.to_string()))
     }
 
+    /// Adds a generated dense 128-bit UUID field.
+    ///
+    /// Values are derived from a segment's starting ID plus `doc_id` and exposed through
+    /// fast fields, search queries, and the doc store without storing values in those files.
+    /// Values supplied by documents for this field are ignored.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the field already exists.
+    pub fn add_dense_uuid_field(&mut self, field_name_str: &str) -> Field {
+        self.add_field(FieldEntry::new_dense_uuid(field_name_str.to_string()))
+    }
+
     /// Adds a new i64 field.
     /// Returns the associated field handle
     ///

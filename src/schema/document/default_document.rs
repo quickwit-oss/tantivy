@@ -222,7 +222,7 @@ impl CompactDoc {
             if let Ok(field) = schema.get_field(&field_name) {
                 let field_entry = schema.get_field_entry(field);
                 let field_type = field_entry.field_type();
-                if matches!(field_type, FieldType::TieBreaker) {
+                if matches!(field_type, FieldType::TieBreaker | FieldType::DenseUuid) {
                     continue;
                 }
                 match json_value {
@@ -268,6 +268,7 @@ impl CompactDoc {
                 write_into(&mut self.node_data, date.into_timestamp_nanos())
             }
             ReferenceValueLeaf::IpAddr(num) => write_into(&mut self.node_data, num.to_u128()),
+            ReferenceValueLeaf::DenseUuid(num) => write_into(&mut self.node_data, num),
             ReferenceValueLeaf::PreTokStr(pre_tok) => write_into(&mut self.node_data, *pre_tok),
         };
         ValueAddr { type_id, val_addr }
@@ -479,6 +480,11 @@ impl<'a> CompactDocValue<'a> {
                 .read_from::<u128>(addr)
                 .map(|num| ReferenceValueLeaf::IpAddr(Ipv6Addr::from_u128(num)))
                 .map(Into::into),
+            ValueType::DenseUuid => self
+                .container
+                .read_from::<u128>(addr)
+                .map(ReferenceValueLeaf::DenseUuid)
+                .map(Into::into),
             ValueType::PreTokStr => self
                 .container
                 .read_from::<PreTokenizedString>(addr)
@@ -565,6 +571,8 @@ pub enum ValueType {
     Array = 12,
     /// Opaque payload of a plugin-defined custom field.
     Custom = 13,
+    /// Generated dense 128-bit UUID.
+    DenseUuid = 14,
 }
 
 impl BinarySerializable for ValueType {
@@ -575,7 +583,7 @@ impl BinarySerializable for ValueType {
 
     fn deserialize<R: Read>(reader: &mut R) -> io::Result<Self> {
         let num = u8::deserialize(reader)?;
-        let type_id = if (0..=13).contains(&num) {
+        let type_id = if (0..=14).contains(&num) {
             unsafe { std::mem::transmute::<u8, ValueType>(num) }
         } else {
             return Err(io::Error::new(
@@ -607,6 +615,7 @@ impl<'a> From<&ReferenceValueLeaf<'a>> for ValueType {
             ReferenceValueLeaf::Bool(_) => ValueType::Bool,
             ReferenceValueLeaf::Date(_) => ValueType::Date,
             ReferenceValueLeaf::IpAddr(_) => ValueType::IpAddr,
+            ReferenceValueLeaf::DenseUuid(_) => ValueType::DenseUuid,
             ReferenceValueLeaf::PreTokStr(_) => ValueType::PreTokStr,
             ReferenceValueLeaf::Facet(_) => ValueType::Facet,
             ReferenceValueLeaf::Bytes(_) => ValueType::Bytes,

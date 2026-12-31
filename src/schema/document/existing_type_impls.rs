@@ -231,6 +231,12 @@ impl ValueDeserialize for serde_json::Value {
                 Ok(serde_json::Value::Bool(val))
             }
 
+            fn visit_dense_uuid(&self, val: u128) -> Result<Self::Value, DeserializeError> {
+                Ok(serde_json::Value::String(
+                    crate::dense_uuid::format_dense_uuid(val),
+                ))
+            }
+
             fn visit_array<'de, A>(&self, mut access: A) -> Result<Self::Value, DeserializeError>
             where A: ArrayAccess<'de> {
                 let mut elements = Vec::with_capacity(access.size_hint());

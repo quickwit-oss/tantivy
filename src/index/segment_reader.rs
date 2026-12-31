@@ -3,14 +3,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::{fmt, io};
 
+use columnar::ColumnValues;
 use common::{ByteCount, HasLen};
 use fnv::FnvHashMap;
 use itertools::Itertools;
 
+use crate::dense_uuid::{deserialize_dense_uuids, DenseUuidReader};
 use crate::directory::error::OpenReadError;
 use crate::directory::{CompositeFile, Directory, FileSlice};
 use crate::error::DataCorruption;
-use crate::fastfield::{intersect_alive_bitsets, AliveBitSet, FacetReader, FastFieldReaders};
+use crate::fastfield::{
+    intersect_alive_bitsets, AliveBitSet, FacetReader, FastFieldReaders, U128FieldColumns,
+};
 use crate::fieldnorm::{FieldNormReader, FieldNormReaders};
 use crate::index::{Index, InvertedIndexReader, Segment, SegmentComponent, SegmentId};
 use crate::json_utils::json_path_sep_to_dot;
@@ -48,6 +52,8 @@ pub struct SegmentReader {
     fieldnorm_readers: FieldNormReaders,
 
     store_file: FileSlice,
+    dense_uuids: Arc<[(Field, Arc<DenseUuidReader>)]>,
+    dense_uuid_columns: U128FieldColumns,
     alive_bitset_opt: Option<AliveBitSet>,
     schema: Schema,
 }
@@ -144,7 +150,19 @@ impl SegmentReader {
     /// `cache_num_blocks` sets the number of decompressed blocks to be cached in an LRU.
     /// The size of blocks is configurable, this should be reflexted in the
     pub fn get_store_reader(&self, cache_num_blocks: usize) -> io::Result<StoreReader> {
-        StoreReader::open(self.store_file.clone(), cache_num_blocks)
+        StoreReader::open_with_dense_uuids(
+            self.store_file.clone(),
+            cache_num_blocks,
+            Arc::clone(&self.dense_uuid_columns),
+        )
+    }
+
+    /// Returns the [`DenseUuidReader`] for `field`, if present in this segment.
+    pub fn dense_uuid_reader(&self, field: Field) -> Option<&Arc<DenseUuidReader>> {
+        self.dense_uuids
+            .iter()
+            .find(|(f, _)| *f == field)
+            .map(|(_, reader)| reader)
     }
 
     /// Open a new segment for reading.
@@ -175,8 +193,26 @@ impl SegmentReader {
 
         let schema = segment.schema();
 
+        let dense_uuids: Arc<[(Field, Arc<DenseUuidReader>)]> =
+            match segment.open_read(SegmentComponent::DenseUuid) {
+                Ok(file) => {
+                    let bytes = file.read_bytes()?;
+                    Arc::from(deserialize_dense_uuids(&mut bytes.as_slice())?)
+                }
+                Err(OpenReadError::FileDoesNotExist(_)) => Arc::from([]),
+                Err(open_read_error) => return Err(open_read_error.into()),
+            };
+        let dense_uuid_columns: U128FieldColumns = dense_uuids
+            .iter()
+            .map(|(field, reader)| (*field, Arc::clone(reader) as Arc<dyn ColumnValues<u128>>))
+            .collect();
+
         let fast_fields_data = segment.open_read(SegmentComponent::FastFields)?;
-        let fast_fields_readers = FastFieldReaders::open(fast_fields_data, schema.clone())?;
+        let fast_fields_readers = FastFieldReaders::open_with_dense_uuids(
+            fast_fields_data,
+            schema.clone(),
+            Arc::clone(&dense_uuid_columns),
+        )?;
         let fieldnorm_data = segment.open_read(SegmentComponent::FieldNorms)?;
         let fieldnorm_readers = FieldNormReaders::open(fieldnorm_data)?;
 
@@ -208,6 +244,8 @@ impl SegmentReader {
             segment_id: segment.id(),
             delete_opstamp: segment.meta().delete_opstamp(),
             store_file,
+            dense_uuids,
+            dense_uuid_columns,
             alive_bitset_opt,
             positions_composite,
             schema,
@@ -497,6 +535,7 @@ impl SegmentReader {
             SegmentComponent::FastFields => ".fast".to_string(),
             SegmentComponent::FieldNorms => ".fieldnorm".to_string(),
             SegmentComponent::Delete => format!(".{}.del", self.delete_opstamp().unwrap_or(0)),
+            SegmentComponent::DenseUuid => ".uuid".to_string(),
             SegmentComponent::Custom(ext) => format!(".{ext}"),
         });
         PathBuf::from(path)

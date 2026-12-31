@@ -13,6 +13,7 @@ use super::segment::Segment;
 use super::segment_reader::merge_field_meta_data;
 use super::{FieldMetadata, IndexSettings};
 use crate::core::{Executor, META_FILEPATH};
+use crate::dense_uuid::{DenseUuidPlugin, IdStartProvider, RandomIdStartProvider};
 use crate::directory::error::OpenReadError;
 #[cfg(feature = "mmap")]
 use crate::directory::MmapDirectory;
@@ -63,6 +64,7 @@ pub(crate) fn builtin_plugins() -> Vec<Arc<dyn SegmentPlugin>> {
         Arc::new(InvertedIndexPlugin),
         Arc::new(FastFieldsPlugin),
         Arc::new(StorePlugin),
+        Arc::new(DenseUuidPlugin),
     ]
 }
 
@@ -166,6 +168,7 @@ pub struct IndexBuilder {
     tokenizer_manager: TokenizerManager,
     fast_field_tokenizer_manager: TokenizerManager,
     custom_plugins: Vec<Arc<dyn SegmentPlugin>>,
+    id_start_provider: Option<Arc<dyn IdStartProvider>>,
 }
 impl Default for IndexBuilder {
     fn default() -> Self {
@@ -181,6 +184,7 @@ impl IndexBuilder {
             tokenizer_manager: TokenizerManager::default(),
             fast_field_tokenizer_manager: TokenizerManager::default(),
             custom_plugins: Vec::new(),
+            id_start_provider: None,
         }
     }
 
@@ -216,6 +220,13 @@ impl IndexBuilder {
     #[must_use]
     pub fn register_plugin(mut self, plugin: Arc<dyn SegmentPlugin>) -> Self {
         self.custom_plugins.push(plugin);
+        self
+    }
+
+    /// Sets a custom [`IdStartProvider`] for `DenseUuid` fields.
+    #[must_use]
+    pub fn id_start_provider(mut self, provider: Arc<dyn IdStartProvider>) -> Self {
+        self.id_start_provider = Some(provider);
         self
     }
 
@@ -294,6 +305,9 @@ impl IndexBuilder {
         index.set_tokenizers(self.tokenizer_manager.clone());
         if index.schema() == self.get_expect_schema()? {
             index.custom_plugins.extend(self.custom_plugins);
+            if let Some(provider) = self.id_start_provider {
+                index.id_start_provider = provider;
+            }
             Ok(index)
         } else {
             Err(TantivyError::SchemaError(
@@ -320,9 +334,12 @@ impl IndexBuilder {
                     ))
                 })?;
                 let entry = schema.get_field_entry(schema_field);
-                if matches!(entry.field_type(), FieldType::TieBreaker) {
+                if matches!(
+                    entry.field_type(),
+                    FieldType::TieBreaker | FieldType::DenseUuid
+                ) {
                     return Err(TantivyError::InvalidArgument(format!(
-                        "Field {} is a tie-breaker field and cannot be used to sort an index",
+                        "Field {} is a generated field and cannot be used to sort an index",
                         sort_by_field.field
                     )));
                 }
@@ -376,6 +393,9 @@ impl IndexBuilder {
         index.set_tokenizers(self.tokenizer_manager);
         index.set_fast_field_tokenizers(self.fast_field_tokenizer_manager);
         index.custom_plugins.extend(self.custom_plugins);
+        if let Some(provider) = self.id_start_provider {
+            index.id_start_provider = provider;
+        }
         Ok(index)
     }
 }
@@ -391,6 +411,7 @@ pub struct Index {
     fast_field_tokenizers: TokenizerManager,
     inventory: SegmentMetaInventory,
     custom_plugins: Vec<Arc<dyn SegmentPlugin>>,
+    id_start_provider: Arc<dyn IdStartProvider>,
     #[cfg(feature = "jitexpr")]
     expr_compilation_cache: ExprCompilationCache,
 }
@@ -513,6 +534,7 @@ impl Index {
             executor: Executor::single_thread(),
             inventory,
             custom_plugins: Vec::new(),
+            id_start_provider: Arc::new(RandomIdStartProvider::new()),
             // We default to a capacity of 64, but it only allocates if used.
             #[cfg(feature = "jitexpr")]
             expr_compilation_cache: ExprCompilationCache::with_capacity(64),
@@ -537,6 +559,16 @@ impl Index {
     /// deleting its files during garbage collection.
     pub fn register_plugin(&mut self, plugin: Arc<dyn SegmentPlugin>) {
         self.custom_plugins.push(plugin);
+    }
+
+    /// Sets the [`IdStartProvider`] used for `DenseUuid` fields.
+    pub fn set_id_start_provider(&mut self, provider: Arc<dyn IdStartProvider>) {
+        self.id_start_provider = provider;
+    }
+
+    /// Returns the [`IdStartProvider`] used for `DenseUuid` fields.
+    pub fn id_start_provider(&self) -> &Arc<dyn IdStartProvider> {
+        &self.id_start_provider
     }
 
     /// Accessor for the tokenizer manager.
