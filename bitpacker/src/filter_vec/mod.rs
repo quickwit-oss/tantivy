@@ -5,6 +5,9 @@ use std::ops::RangeInclusive;
 #[cfg(target_arch = "x86_64")]
 mod avx2;
 
+#[cfg(target_arch = "x86_64")]
+mod avx512;
+
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
@@ -17,6 +20,8 @@ mod scalar;
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 #[repr(u8)]
 enum FilterImplPerInstructionSet {
+    #[cfg(target_arch = "x86_64")]
+    AVX512 = 4u8,
     #[cfg(target_arch = "x86_64")]
     AVX2 = 0u8,
     #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
@@ -31,6 +36,10 @@ impl FilterImplPerInstructionSet {
     pub fn is_available(&self) -> bool {
         match *self {
             #[cfg(target_arch = "x86_64")]
+            FilterImplPerInstructionSet::AVX512 => {
+                is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("popcnt")
+            }
+            #[cfg(target_arch = "x86_64")]
             FilterImplPerInstructionSet::AVX2 => is_x86_feature_detected!("avx2"),
             #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
             FilterImplPerInstructionSet::SVE => is_aarch64_feature_detected!("sve"),
@@ -44,7 +53,8 @@ impl FilterImplPerInstructionSet {
 
 // List of available implementations in preferred order.
 #[cfg(target_arch = "x86_64")]
-const IMPLS: [FilterImplPerInstructionSet; 2] = [
+const IMPLS: [FilterImplPerInstructionSet; 3] = [
+    FilterImplPerInstructionSet::AVX512,
     FilterImplPerInstructionSet::AVX2,
     FilterImplPerInstructionSet::Scalar,
 ];
@@ -72,6 +82,10 @@ impl FilterImplPerInstructionSet {
     #[allow(unused_variables)]
     fn from(code: u8) -> FilterImplPerInstructionSet {
         #[cfg(target_arch = "x86_64")]
+        if code == FilterImplPerInstructionSet::AVX512 as u8 {
+            return FilterImplPerInstructionSet::AVX512;
+        }
+        #[cfg(target_arch = "x86_64")]
         if code == FilterImplPerInstructionSet::AVX2 as u8 {
             return FilterImplPerInstructionSet::AVX2;
         }
@@ -89,6 +103,12 @@ impl FilterImplPerInstructionSet {
     #[inline]
     fn filter_vec_in_place(self, range: RangeInclusive<u32>, offset: u32, output: &mut Vec<u32>) {
         match self {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: AVX-512F availability was verified by is_available() before selecting this
+            // impl.
+            FilterImplPerInstructionSet::AVX512 => unsafe {
+                avx512::filter_vec_in_place(range, offset, output)
+            },
             #[cfg(target_arch = "x86_64")]
             FilterImplPerInstructionSet::AVX2 => avx2::filter_vec_in_place(range, offset, output),
             #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
@@ -145,6 +165,7 @@ mod tests {
     #[test]
     fn test_instruction_set_to_code_from_code() {
         for instruction_set in [
+            FilterImplPerInstructionSet::AVX512,
             FilterImplPerInstructionSet::AVX2,
             FilterImplPerInstructionSet::Scalar,
         ] {
@@ -217,6 +238,14 @@ mod tests {
         test_filter_impl_simple_aux_shifted(filter_impl);
         test_filter_impl_simple_outside_i32_range(filter_impl);
         test_filter_impl_empty_range_aux(filter_impl);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn test_filter_implementation_avx512() {
+        if FilterImplPerInstructionSet::AVX512.is_available() {
+            test_filter_impl_test_suite(FilterImplPerInstructionSet::AVX512);
+        }
     }
 
     #[test]
