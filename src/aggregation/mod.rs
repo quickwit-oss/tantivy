@@ -148,11 +148,12 @@ use std::sync::Arc;
 
 #[cfg(feature = "jitexpr")]
 pub(crate) use value_source::jitexpr_value_source;
-pub(crate) use value_source::ColumnBlockAccessor;
+pub(crate) use value_source::DocValues;
 #[cfg(feature = "jitexpr")]
 pub use value_source::JitExprValueSourceProvider;
 pub use value_source::{
-    ValueSource, ValueSourceDictionary, ValueSourceProvider, ValueSourceRegistry,
+    ClearOnBorrow, DocValueBlock, LoadedValues, ValueSource, ValueSourceBuffers,
+    ValueSourceDictionary, ValueSourceProvider, ValueSourceRegistry,
 };
 
 #[cfg(test)]

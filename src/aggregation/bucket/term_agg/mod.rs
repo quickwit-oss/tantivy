@@ -26,7 +26,7 @@ use crate::aggregation::intermediate_agg_result::{
     IntermediateKey, IntermediateTermBucketEntry, IntermediateTermBucketResult,
 };
 use crate::aggregation::segment_agg_result::{BucketIdProvider, SegmentAggregationCollector};
-use crate::aggregation::{format_date, BucketId, Key, ValueSource};
+use crate::aggregation::{format_date, BucketId, Key, LoadedValues, ValueSource};
 use crate::error::DataCorruption;
 use crate::TantivyError;
 
@@ -38,7 +38,10 @@ mod flattened_term_histogram;
 pub(crate) struct TermsAggReqData {
     /// The column accessor to access the fast field values.
     pub(crate) accessor: Box<dyn ValueSource>,
-    /// The missing value as u64 value.
+    /// The missing value as u64 value. `None` if there is none, or if `include` / `exclude` filter
+    /// it out.
+    ///
+    /// Invariant: if `allowed_term_ids` is set, it contains this value.
     pub(crate) missing_value_for_accessor: Option<u64>,
     /// Used to build the correct nested result when we have an empty result.
     pub(crate) sub_aggregations: Aggregations,
@@ -646,8 +649,20 @@ pub(crate) trait TermAggregationMap<K: AggregationMapKey = u64>:
     /// Estimate the memory consumption of this struct in bytes.
     fn get_memory_consumption(&self) -> usize;
 
-    /// Increments the count and returns the bucket id slot associated with `key`.
-    fn term_entry(&mut self, key: K, bucket_id_provider: &mut BucketIdProvider) -> Self::Slot;
+    #[inline]
+    fn term_entry(&mut self, key: K, bucket_id_provider: &mut BucketIdProvider) -> Self::Slot {
+        self.term_entry_multiple(key, 1, bucket_id_provider)
+    }
+
+    /// Adds `count` to the doc count of `key`, and returns its bucket id slot.
+    ///
+    /// Precondition: `count > 0`. Some maps would create an empty bucket otherwise.
+    fn term_entry_multiple(
+        &mut self,
+        key: K,
+        count: u32,
+        bucket_id_provider: &mut BucketIdProvider,
+    ) -> Self::Slot;
 
     /// Returns the aggregation as a vector of `(key, bucket)` pairs, in any order.
     fn into_vec(self) -> Vec<(K, Bucket<Self::Slot>)>;
@@ -748,7 +763,12 @@ impl<B: BucketIdSlot> TermAggregationMap for PagedTermMap<B> {
     }
 
     #[inline]
-    fn term_entry(&mut self, term_id: u64, bucket_id_provider: &mut BucketIdProvider) -> B {
+    fn term_entry_multiple(
+        &mut self,
+        term_id: u64,
+        count: u32,
+        bucket_id_provider: &mut BucketIdProvider,
+    ) -> B {
         let term_id = term_id as usize;
         let page_idx = term_id >> PAGE_SHIFT;
         let offset = term_id & PAGE_MASK;
@@ -766,11 +786,11 @@ impl<B: BucketIdSlot> TermAggregationMap for PagedTermMap<B> {
 
         if page.is_set(offset) {
             let bucket = &mut page.data[offset];
-            bucket.count += 1;
+            bucket.count += count;
             bucket.bucket_id
         } else {
             let mut bucket = Bucket::new(bucket_id_provider);
-            bucket.count = 1;
+            bucket.count = count;
             page.data[offset] = bucket;
             page.set_present(offset);
             bucket.bucket_id
@@ -818,7 +838,12 @@ impl<K: AggregationMapKey, B: BucketIdSlot> TermAggregationMap<K> for HashMapTer
     }
 
     #[inline]
-    fn term_entry(&mut self, key: K, bucket_id_provider: &mut BucketIdProvider) -> B {
+    fn term_entry_multiple(
+        &mut self,
+        key: K,
+        count: u32,
+        bucket_id_provider: &mut BucketIdProvider,
+    ) -> B {
         let bucket = match self.bucket_map.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -826,7 +851,7 @@ impl<K: AggregationMapKey, B: BucketIdSlot> TermAggregationMap<K> for HashMapTer
                 entry.insert(Bucket::new(bucket_id_provider))
             }
         };
-        bucket.count += 1;
+        bucket.count += count;
         bucket.bucket_id
     }
 
@@ -915,13 +940,17 @@ impl<B: BucketIdSlot, const LANES: usize> TermAggregationMap for VecTermBuckets<
         self.buckets.capacity() * std::mem::size_of::<TermBucketWithLanes<B, LANES>>()
     }
 
-    /// Add an occurrence of the given term id.
     #[inline]
-    fn term_entry(&mut self, term_id: u64, _bucket_id_provider: &mut BucketIdProvider) -> B {
+    fn term_entry_multiple(
+        &mut self,
+        term_id: u64,
+        count: u32,
+        _bucket_id_provider: &mut BucketIdProvider,
+    ) -> B {
         let next_count_lane = self.next_count_lane();
         // Panics if `term_id` exceeds the column's stored max value (corrupt column).
         let bucket = &mut self.buckets[term_id as usize];
-        bucket.count_lanes[next_count_lane] += 1;
+        bucket.count_lanes[next_count_lane] += count;
         bucket.bucket_id
     }
 
@@ -972,9 +1001,13 @@ impl<B: BucketIdSlot> TermAggregationMap for LazyVecTermBuckets<B> {
         self.buckets.capacity() * std::mem::size_of::<Bucket<B>>()
     }
 
-    /// Add an occurrence of the given term id.
     #[inline]
-    fn term_entry(&mut self, term_id: u64, bucket_id_provider: &mut BucketIdProvider) -> B {
+    fn term_entry_multiple(
+        &mut self,
+        term_id: u64,
+        count: u32,
+        bucket_id_provider: &mut BucketIdProvider,
+    ) -> B {
         // Panics if `term_id` exceeds the column's stored max value (corrupt column).
         let bucket = &mut self.buckets[term_id as usize];
         // Assign the id the first time the term is seen (`count == 0`). `B::assign` is a no-op for
@@ -982,7 +1015,7 @@ impl<B: BucketIdSlot> TermAggregationMap for LazyVecTermBuckets<B> {
         if bucket.count == 0 {
             bucket.bucket_id = B::assign(bucket_id_provider);
         }
-        bucket.count += 1;
+        bucket.count += count;
         bucket.bucket_id
     }
 
@@ -1060,18 +1093,13 @@ impl<TermMap: TermAggregationMap, B: SubAggBuffer> SegmentAggregationCollector
 
         let req_data = &mut self.terms_req_data;
 
-        agg_data
-            .column_block_accessor
-            .fetch_block_with_missing_unique_per_doc(
-                docs,
-                &mut *req_data.accessor,
-                req_data.missing_value_for_accessor,
-                self.sub_agg.is_some(),
-            );
-
         if let Some(sub_agg) = &mut self.sub_agg {
             let term_buckets = &mut self.parent_buckets[parent_bucket_id as usize];
-            let it = agg_data.column_block_accessor.iter_docid_vals(&docs);
+            let it = req_data
+                .accessor
+                .load_block(docs, &mut agg_data.value_source_buffers)
+                .into_distinct_doc_values(req_data.missing_value_for_accessor)
+                .iter();
             if let Some(allowed_bs) = req_data.allowed_term_ids.as_ref() {
                 let it = it.filter(move |&(_doc, term_id)| allowed_bs.contains(term_id as u32));
                 Self::collect_terms_with_docs(
@@ -1090,12 +1118,28 @@ impl<TermMap: TermAggregationMap, B: SubAggBuffer> SegmentAggregationCollector
             }
         } else {
             let term_buckets = &mut self.parent_buckets[parent_bucket_id as usize];
-            let it = agg_data.column_block_accessor.iter_vals();
+            let missing_opt: Option<u64> = req_data.missing_value_for_accessor;
+            let loaded: LoadedValues = req_data.accessor.load_distinct_values(
+                docs,
+                missing_opt.is_some(),
+                &mut agg_data.value_source_buffers,
+            );
+            let num_missing: u32 = loaded.num_docs_without_value as u32;
+            let it = loaded.values.iter().copied();
             if let Some(allowed_bs) = req_data.allowed_term_ids.as_ref() {
                 let it = it.filter(move |&term_id| allowed_bs.contains(term_id as u32));
                 Self::collect_terms(it, term_buckets, &mut self.bucket_id_provider);
             } else {
                 Self::collect_terms(it, term_buckets, &mut self.bucket_id_provider);
+            }
+            if let Some(missing) = missing_opt {
+                if num_missing > 0 {
+                    term_buckets.term_entry_multiple(
+                        missing,
+                        num_missing,
+                        &mut self.bucket_id_provider,
+                    );
+                }
             }
         }
 

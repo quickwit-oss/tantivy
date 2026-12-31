@@ -1,14 +1,15 @@
 //! The value sources of a jitexpr expression on a segment.
 
-use columnar::{Cardinality, ColumnIndex, ColumnType, MonotonicallyMappableToU64, RowId};
+use columnar::{ColumnIndex, ColumnType, MonotonicallyMappableToU64};
 use common::{StrictlySortedU32Slice, VersatileBuffer};
 use jitexpr::compile::CompiledFnCtx;
 use jitexpr::types::{VarType, VariableValue};
 
 use super::dynamic_term_dictionary::DynamicTermDictionary;
 use super::input_column::{DictionaryEncodedValues, InputColumn};
-use crate::aggregation::f64_from_fastfield_u64;
-use crate::aggregation::value_source::{coerce_to_f64, ValueSource, ValueSourceDictionary};
+use crate::aggregation::value_source::{
+    DocValueBlock, ValueSource, ValueSourceBuffers, ValueSourceDictionary,
+};
 use crate::DocId;
 
 /// Maximum input dictionary size eligible for per-term-ord memoization ([`TermOrdResults`]).
@@ -120,13 +121,6 @@ impl TermOrdResults {
         let val = eval();
         *slot = MemoSlot::Value(val);
         val
-    }
-
-    fn clear(&mut self) {
-        for page in self.pages.iter_mut().flatten() {
-            page.fill(MemoSlot::Unknown);
-        }
-        self.no_value = MemoSlot::Unknown;
     }
 }
 
@@ -271,15 +265,13 @@ impl ValueSource for JitExprValueSource {
         self.column_type
     }
 
-    fn load_block(
+    fn load_block<'a>(
         &mut self,
-        docs: StrictlySortedU32Slice<'_>,
-        values: &mut Vec<u64>,
-        docids: &mut Vec<DocId>,
-        _row_ids: &mut Vec<RowId>,
-    ) -> Cardinality {
-        values.clear();
-        docids.clear();
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> DocValueBlock<'a> {
+        let values: &'a mut Vec<u64> = buffers.values.borrow_cleared();
+        let doc_ids: &'a mut Vec<DocId> = buffers.doc_ids.borrow_cleared();
         let JitExprValueSource {
             compiled_fn,
             inputs,
@@ -300,7 +292,7 @@ impl ValueSource for JitExprValueSource {
                     });
                     if let Some(value) = value_opt {
                         values.push(value);
-                        docids.push(doc);
+                        doc_ids.push(doc);
                     }
                 }
             }
@@ -323,40 +315,21 @@ impl ValueSource for JitExprValueSource {
                         unsafe { encode_result(result, result_type, term_dictionary) };
                     if let Some(value) = value_opt {
                         values.push(value);
-                        docids.push(doc);
+                        doc_ids.push(doc);
                     }
                 }
             }
         }
         if values.len() == docs.len() {
             // Each doc has exactly one value, in the order of `docs`.
-            Cardinality::Full
+            DocValueBlock::Full { docs, values }
         } else {
-            Cardinality::Optional
+            DocValueBlock::Optional {
+                requested_docs: docs,
+                docs: doc_ids,
+                values,
+            }
         }
-    }
-
-    fn to_f64(mut self: Box<Self>) -> Box<dyn ValueSource> {
-        if !matches!(self.column_type, ColumnType::U64 | ColumnType::I64) {
-            return self;
-        }
-        // The expression wrapped in a coercion to `f64`, compiled once per compiled function.
-        let coerced_fn = match self.compiled_fn.compiled_fn().coerce_result_to_f64() {
-            Ok(coerced_fn) => coerced_fn,
-            // Should not happen for an `i64` / `u64` result. We still have a correct (slower)
-            // fallback: converting the values after evaluation.
-            Err(_) => return coerce_to_f64(self),
-        };
-        // The coerced function has the same inputs: `self.inputs` stay bound to it.
-        debug_assert!(coerced_fn.inputs() == self.compiled_fn.inputs());
-        self.compiled_fn = coerced_fn.context();
-        self.column_type = ColumnType::F64;
-        // Memoized results are encoded for the previous result type.
-        match &mut self.evaluation {
-            Evaluation::PerTermOrd(results) => results.clear(),
-            Evaluation::PerDoc => {}
-        }
-        self
     }
 
     fn term_dictionary(&self) -> Option<&dyn ValueSourceDictionary> {
@@ -410,24 +383,14 @@ impl ValueSource for ConstantValueSource {
         self.column_type
     }
 
-    fn load_block(
+    fn load_block<'a>(
         &mut self,
-        docs: StrictlySortedU32Slice<'_>,
-        values: &mut Vec<u64>,
-        _docids: &mut Vec<DocId>,
-        _row_ids: &mut Vec<RowId>,
-    ) -> Cardinality {
-        values.clear();
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> DocValueBlock<'a> {
+        let values: &'a mut Vec<u64> = buffers.values.borrow_cleared();
         values.resize(docs.len(), self.value);
-        Cardinality::Full
-    }
-
-    fn to_f64(mut self: Box<Self>) -> Box<dyn ValueSource> {
-        if matches!(self.column_type, ColumnType::U64 | ColumnType::I64) {
-            self.value = f64_from_fastfield_u64(self.value, self.column_type).to_u64();
-            self.column_type = ColumnType::F64;
-        }
-        self
+        DocValueBlock::Full { docs, values }
     }
 
     fn term_dictionary(&self) -> Option<&dyn ValueSourceDictionary> {
@@ -467,6 +430,8 @@ unsafe fn encode_result(
 
 #[cfg(test)]
 mod tests {
+    use columnar::Cardinality;
+
     use super::*;
     use crate::aggregation::jitexpr_value_source::{
         JitExprSegmentSource, JitExprValueSourceProvider,
@@ -511,19 +476,17 @@ mod tests {
         source: &mut dyn ValueSource,
         docs: &[DocId],
     ) -> (Cardinality, Vec<u64>, Vec<DocId>) {
-        let mut values = Vec::new();
-        let mut docids = Vec::new();
-        let mut row_ids = Vec::new();
-        let cardinality = source.load_block(
-            StrictlySortedU32Slice::try_new(docs).unwrap(),
-            &mut values,
-            &mut docids,
-            &mut row_ids,
-        );
-        if cardinality.is_full() {
-            docids.clear();
+        let mut buffers = ValueSourceBuffers::default();
+        let block = source.load_block(StrictlySortedU32Slice::try_new(docs).unwrap(), &mut buffers);
+        match block {
+            DocValueBlock::Full { values, .. } => (Cardinality::Full, values.clone(), Vec::new()),
+            DocValueBlock::Optional { docs, values, .. } => {
+                (Cardinality::Optional, values.clone(), docs.clone())
+            }
+            DocValueBlock::Multivalued { docs, values, .. } => {
+                (Cardinality::Multivalued, values.clone(), docs.clone())
+            }
         }
-        (cardinality, values, docids)
     }
 
     fn terms(source: &dyn ValueSource, term_ords: &[u64]) -> Vec<String> {
@@ -751,22 +714,6 @@ mod tests {
     }
 
     #[test]
-    fn test_to_f64_after_memoized_block() {
-        let index = create_index(&["a", "b", "a"], &[]);
-        let mut source = open_value_source(&index, r#"(IF (EQ label "a") 1i64 2i64)"#);
-        assert!(matches!(source.evaluation, Evaluation::PerTermOrd(_)));
-        // Memoizes the `i64` encodings.
-        let (_, values, _) = load_block(&mut source, &[0, 1, 2]);
-        let decoded: Vec<i64> = values.iter().map(|value| i64::from_u64(*value)).collect();
-        assert_eq!(decoded, vec![1, 2, 1]);
-        let mut source = Box::new(source).to_f64();
-        assert_eq!(source.column_type(), ColumnType::F64);
-        let (_, values, _) = load_block(&mut *source, &[0, 1, 2]);
-        let decoded: Vec<f64> = values.iter().map(|value| f64::from_u64(*value)).collect();
-        assert_eq!(decoded, vec![1.0, 2.0, 1.0]);
-    }
-
-    #[test]
     fn test_term_ord_results_with_cached_term_resolver() {
         // More than `FULL_DECODE_MAX_NUM_TERMS` (1024) but <= `TERM_ORD_RESULTS_MAX_NUM_TERMS`:
         // exercises `TermResolver::Cached` together with `Evaluation::PerTermOrd`.
@@ -845,35 +792,6 @@ mod tests {
         assert_eq!(values, vec![1, 1]);
         if let Evaluation::PerTermOrd(ref results) = source.evaluation {
             assert!(results.pages.is_empty());
-        }
-    }
-
-    #[test]
-    fn test_to_f64() {
-        let index = create_index(&["a", "b", "c"], &[1]);
-        let searcher = index.reader().unwrap().searcher();
-        let docs: Vec<DocId> = vec![0, 1, 2];
-        for expression in ["(ADD number 10u64)", "(ADD 1i64 2i64)"] {
-            let provider =
-                JitExprValueSourceProvider::new(jitexpr::ast::deserialize(expression).unwrap())
-                    .unwrap();
-            let source: Box<dyn ValueSource> = provider
-                .for_segment(searcher.segment_reader(0), None)
-                .unwrap()
-                .expect("a jitexpr field always returns a source");
-            assert_ne!(source.column_type(), ColumnType::F64);
-            let mut source = source.to_f64();
-            assert_eq!(source.column_type(), ColumnType::F64, "`{expression}`");
-            let (_, values, docids) = load_block(&mut *source, &docs);
-            let decoded: Vec<f64> = values.iter().map(|value| f64::from_u64(*value)).collect();
-            if expression == "(ADD 1i64 2i64)" {
-                // A constant: all of the docs have the value.
-                assert_eq!(decoded, vec![3.0, 3.0, 3.0]);
-            } else {
-                // Doc 1 has no `number`.
-                assert_eq!(docids, vec![0, 2]);
-                assert_eq!(decoded, vec![10.0, 12.0]);
-            }
         }
     }
 }

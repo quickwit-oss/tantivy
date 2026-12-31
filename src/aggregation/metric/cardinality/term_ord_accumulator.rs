@@ -118,8 +118,7 @@ impl PagedBitset {
 /// Threshold below which we use `BitSet` instead of `TermOrdSet`.
 ///
 /// Both `BitSet` and `FxHashSet<u64>` have the same 32-byte struct, so the comparison is heap only:
-///   * `BitSet` at T=256: 5 `TinySet` words covering 258 bits (with the missing-value sentinel) =
-///     40 bytes.
+///   * `BitSet` at T=256: 4 `TinySet` words covering 256 bits = 32 bytes.
 ///   * `FxHashSet<u64>` after one insert: 4-bucket hashbrown table ≈ 56 bytes
 pub(crate) const BITSET_MAX_TERM_ORD: u64 = 256;
 
@@ -156,9 +155,8 @@ impl TermOrdAccumulator for BitSet {
     #[inline]
     fn new(max_term_ord_inclusive: u64) -> Self {
         // `BitSet::with_max_value(M)` accepts ords in [0, M).
-        // We need ords up to and including `max_term_ord_inclusive`, plus
-        // the missing-value sentinel `column.max_value() + 1`.
-        BitSet::with_max_value((max_term_ord_inclusive + 2) as u32)
+        // We need ords up to and including `max_term_ord_inclusive`.
+        BitSet::with_max_value((max_term_ord_inclusive + 1) as u32)
     }
     #[inline]
     fn insert(&mut self, term_ord: u64) {
@@ -244,7 +242,7 @@ impl TermOrdAccumulator for TermOrdSet {
         if set.len() as u64 * PROMOTION_RATIO <= self.max_term_ord_inclusive {
             return;
         }
-        let mut bitset = PagedBitset::with_max_term_ord(self.max_term_ord_inclusive + 1);
+        let mut bitset = PagedBitset::with_max_term_ord(self.max_term_ord_inclusive);
         let set = std::mem::take(set);
         for ord in set {
             bitset.insert(ord);

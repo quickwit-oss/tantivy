@@ -17,7 +17,7 @@ use crate::aggregation::intermediate_agg_result::{
     IntermediateRangeBucketEntry, IntermediateRangeBucketResult,
 };
 use crate::aggregation::segment_agg_result::{BucketIdProvider, SegmentAggregationCollector};
-use crate::aggregation::value_source::ValueSource;
+use crate::aggregation::value_source::{DocValues, ValueSource};
 use crate::aggregation::*;
 use crate::TantivyError;
 
@@ -280,23 +280,21 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
-        let accessor = &mut agg_data.column_block_accessor;
-        accessor.fetch_block_with_missing_unique_per_doc(
-            docs,
-            &mut *self.req_data.accessor,
-            None,
-            false,
-        );
+        let block: DocValues = self
+            .req_data
+            .accessor
+            .load_block(docs, &mut agg_data.value_source_buffers)
+            .into_distinct_doc_values(None);
 
         let buckets = &mut self.parent_buckets[parent_bucket_id as usize];
 
         // Known single-valued sources compile out deduplication; otherwise check the loaded batch.
-        let multivalued = SOURCE_CONTAINS_MULTIVALUES && accessor.is_batch_multivalued();
+        let multivalued = SOURCE_CONTAINS_MULTIVALUES && block.is_multivalued();
         let mut previous = None;
-        for (doc, val) in accessor.iter_docid_vals(&docs) {
+        for (doc, val) in block.iter() {
             let bucket_pos = get_bucket_pos(val, buckets);
             if multivalued {
-                // The fetcher makes equal range hits consecutive within each document.
+                // `DocValues` makes equal range hits consecutive within each document.
                 if previous == Some((doc, bucket_pos)) {
                     continue;
                 }

@@ -32,7 +32,9 @@ use crate::aggregation::intermediate_agg_result::{
     IntermediateKey, IntermediateTermBucketEntry, PruneMode,
 };
 use crate::aggregation::segment_agg_result::{BucketIdProvider, SegmentAggregationCollector};
-use crate::aggregation::{f64_to_fastfield_u64, format_date, BucketId, ColumnBlockAccessor, Key};
+use crate::aggregation::{
+    f64_to_fastfield_u64, format_date, BucketId, DocValues, Key, ValueSource, ValueSourceBuffers,
+};
 use crate::{DocId, TantivyError};
 
 /// Multi-terms aggregation: one bucket per unique combination of values across N term fields.
@@ -217,24 +219,17 @@ fn block_missing_value(missing: Option<&MultiTermsMissingAccessor>) -> Option<u6
         .map(|missing| missing.missing_value)
 }
 
-/// Fetches one field into the shared block accessor with missing values in document order,
-/// keeping values from different fields aligned by document.
-/// Returns whether decoding produced exactly one aligned value per document.
+/// Fetches the distinct values of one field for `docs`.
 #[inline]
-fn fetch_field_block(
-    docs: StrictlySortedU32Slice<'_>,
+fn fetch_field_block<'a>(
+    docs: StrictlySortedU32Slice<'a>,
     field: &MultiTermsFieldAccessor,
     missing: Option<&MultiTermsMissingAccessor>,
-    block_accessor: &mut ColumnBlockAccessor,
-) -> bool {
-    let missing_value = block_missing_value(missing);
-    block_accessor.fetch_block_with_missing_unique_per_doc(
-        docs,
-        &mut (&field.column, field.column_type),
-        missing_value,
-        true,
-    );
-    block_accessor.has_one_value_per_doc(docs)
+    buffers: &'a mut ValueSourceBuffers,
+) -> DocValues<'a> {
+    (&field.column, field.column_type)
+        .load_block(docs, buffers)
+        .into_distinct_doc_values(block_missing_value(missing))
 }
 
 /// Packing operations used by the unified collector.
@@ -367,6 +362,9 @@ where
     /// Documents still able to form a key from the field accessors processed so far. A document
     /// is removed when a field accessor has no value and no `missing` fallback.
     alive_docs: StrictlySortedU32Vec,
+    /// Scratch buffer to build the next `alive_docs` while the fetched block borrows the current
+    /// one.
+    next_alive_docs: StrictlySortedU32Vec,
     /// One document ID per partial Cartesian-product combination in `keys_buf`. Empty while
     /// combinations and unique documents are one-to-one.
     doc_ids_per_partial_combination: Vec<DocId>,
@@ -429,14 +427,17 @@ fn missing_value_for_doc(
 }
 
 /// Expands the existing partial combinations with every value of one field.
-#[allow(clippy::too_many_arguments)]
+///
+/// `field_block` must hold the values of the field for `alive_docs`.
+/// On return, `doc_ids_per_partial_combination` is aligned with `keys_buf`, even if no doc is
+/// repeated. The caller must then call [`update_alive_docs_after_expansion`].
 fn expand_partial_combinations_for_field<Packing: MultiTermsPacking>(
     packing: &Packing,
     field_idx: usize,
     missing: Option<&MultiTermsMissingAccessor>,
-    block_accessor: &ColumnBlockAccessor,
+    field_block: DocValues<'_>,
     keys_buf: &mut Vec<Packing::PackingType>,
-    alive_docs: &mut StrictlySortedU32Vec,
+    alive_docs: StrictlySortedU32Slice<'_>,
     doc_ids_per_partial_combination: &mut Vec<DocId>,
 ) {
     // Keep the current partial combinations as a prefix while appending their expansion.
@@ -454,7 +455,7 @@ fn expand_partial_combinations_for_field<Packing: MultiTermsPacking>(
     );
 
     {
-        let mut field_values = block_accessor.iter_docid_vals(alive_docs).peekable();
+        let mut field_values = field_block.iter().peekable();
         let mut doc_values = SmallVec::<[u64; 2]>::new();
         let mut combination_start = 0;
 
@@ -502,7 +503,16 @@ fn expand_partial_combinations_for_field<Packing: MultiTermsPacking>(
     if doc_ids_have_input_prefix {
         doc_ids_per_partial_combination.drain(..partial_combination_count);
     }
+}
 
+/// Keeps in `alive_docs` the docs that have at least one partial combination.
+///
+/// If no doc is repeated, `doc_ids_per_partial_combination` is cleared: the doc ids are then
+/// implicit in `alive_docs`.
+fn update_alive_docs_after_expansion(
+    alive_docs: &mut StrictlySortedU32Vec,
+    doc_ids_per_partial_combination: &mut Vec<DocId>,
+) {
     alive_docs.clear();
     // The combinations are grouped by doc, in the order of the previous `alive_docs`.
     for &doc_id in doc_ids_per_partial_combination.iter() {
@@ -549,19 +559,19 @@ where
     fn build_keys_from_full_fields(
         &mut self,
         docs: StrictlySortedU32Slice<'_>,
-        block_accessor: &mut ColumnBlockAccessor,
+        buffers: &mut ValueSourceBuffers,
     ) {
         for (field_idx, field) in self.req_data.fields.iter().enumerate() {
-            fetch_field_block(
+            let field_block: DocValues = fetch_field_block(
                 docs,
                 field,
                 self.req_data.missing_accessors[field_idx].as_ref(),
-                block_accessor,
+                buffers,
             );
             self.packing.push_full_values(
                 &mut self.keys_buf,
                 field_idx,
-                block_accessor.iter_vals(),
+                field_block.values().iter().copied(),
             );
         }
     }
@@ -569,7 +579,7 @@ where
     fn build_keys_from_non_full_fields(
         &mut self,
         docs: StrictlySortedU32Slice<'_>,
-        block_accessor: &mut ColumnBlockAccessor,
+        buffers: &mut ValueSourceBuffers,
     ) {
         self.alive_docs.clear();
         self.alive_docs.extend(docs);
@@ -578,21 +588,17 @@ where
         for (field_idx, field) in self.req_data.fields.iter().enumerate() {
             let missing: Option<&MultiTermsMissingAccessor> =
                 self.req_data.missing_accessors[field_idx].as_ref();
-            let has_one_value_per_doc: bool = fetch_field_block(
-                self.alive_docs.as_sorted_ref(),
-                field,
-                missing,
-                block_accessor,
-            );
-            if has_one_value_per_doc {
+            let field_block: DocValues =
+                fetch_field_block(self.alive_docs.as_sorted_ref(), field, missing, buffers);
+            if let Some(values) = field_block.one_value_per_doc() {
                 if self.doc_ids_per_partial_combination.is_empty() {
                     self.packing.push_full_values(
                         &mut self.keys_buf,
                         field_idx,
-                        block_accessor.iter_vals(),
+                        values.iter().copied(),
                     );
                 } else {
-                    let mut values = block_accessor.iter_vals();
+                    let mut values = values.iter().copied();
                     let mut keys = self.keys_buf.iter_mut();
                     for key_doc_group in self
                         .doc_ids_per_partial_combination
@@ -610,14 +616,16 @@ where
             }
 
             // Until expansion, sparse single-value fields can filter keys in place.
-            if self.doc_ids_per_partial_combination.is_empty()
-                && !block_accessor.is_batch_multivalued()
-                && missing.is_none()
-            {
+            let docs_with_value_opt: Option<StrictlySortedU32Slice> =
+                if self.doc_ids_per_partial_combination.is_empty() && missing.is_none() {
+                    field_block.distinct_doc_ids()
+                } else {
+                    None
+                };
+            if let Some(docs_with_value) = docs_with_value_opt {
                 let mut source_idx = 0usize;
                 let mut target_idx = 0usize;
-                for (&doc_id, &value) in block_accessor.docids().iter().zip(block_accessor.values())
-                {
+                for (doc_id, value) in field_block.iter() {
                     while self.alive_docs[source_idx] < doc_id {
                         source_idx += 1;
                     }
@@ -630,17 +638,11 @@ where
                     source_idx += 1;
                     target_idx += 1;
                 }
-                // If no doc was dropped, `alive_docs` is already up to date.
-                // If not, we need to update it.
-                if target_idx != self.alive_docs.len() {
-                    // Every doc of the block was alive, so these are the docs still alive. The
-                    // block is not multivalued, so they are distinct.
-                    self.alive_docs.clear();
-                    self.alive_docs
-                        .extend(StrictlySortedU32Slice::assume_sorted(
-                            block_accessor.docids(),
-                        ));
-                }
+                // Only alive docs were fetched, so the docs with a value are the docs still alive.
+                // At least one doc was dropped, otherwise there is one value per doc.
+                self.next_alive_docs.clear();
+                self.next_alive_docs.extend(docs_with_value);
+                std::mem::swap(&mut self.alive_docs, &mut self.next_alive_docs);
                 self.keys_buf.truncate(target_idx);
                 continue;
             }
@@ -649,8 +651,12 @@ where
                 &self.packing,
                 field_idx,
                 missing,
-                block_accessor,
+                field_block,
                 &mut self.keys_buf,
+                self.alive_docs.as_sorted_ref(),
+                &mut self.doc_ids_per_partial_combination,
+            );
+            update_alive_docs_after_expansion(
                 &mut self.alive_docs,
                 &mut self.doc_ids_per_partial_combination,
             );
@@ -816,11 +822,11 @@ where
         for key in &mut self.keys_buf {
             packing.clear_packing(key);
         }
-        let block_accessor = &mut agg_data.column_block_accessor;
+        let buffers = &mut agg_data.value_source_buffers;
         if self.all_fields_full {
-            self.build_keys_from_full_fields(docs, block_accessor);
+            self.build_keys_from_full_fields(docs, buffers);
         } else {
-            self.build_keys_from_non_full_fields(docs, block_accessor);
+            self.build_keys_from_non_full_fields(docs, buffers);
         }
 
         let buckets = &mut self.parent_buckets[parent_bucket_id as usize];
@@ -1078,6 +1084,7 @@ where
         all_fields_full,
         keys_buf: Vec::new(),
         alive_docs: StrictlySortedU32Vec::default(),
+        next_alive_docs: StrictlySortedU32Vec::default(),
         doc_ids_per_partial_combination: Vec::new(),
     }))
 }
