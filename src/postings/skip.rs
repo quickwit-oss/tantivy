@@ -170,16 +170,19 @@ impl SkipReader {
 
     // Returns the block max score for this block if available.
     //
-    // The block max score is available for all full bitpacked block,
-    // but no available for the last VInt encoded incomplete block.
+    // The block max score is available for full bitpacked blocks that store
+    // block-wand metadata (`block_wand_term_freq > 0`), and not available for
+    // `IndexRecordOption::Basic` or the last VInt encoded incomplete block.
     pub fn block_max_score(&self, bm25_weight: &Bm25Weight) -> Option<Score> {
         match self.block_info {
             BlockInfo::BitPacked {
                 block_wand_fieldnorm_id,
                 block_wand_term_freq,
                 ..
-            } => Some(bm25_weight.score(block_wand_fieldnorm_id, block_wand_term_freq)),
-            BlockInfo::VInt { .. } => None,
+            } if block_wand_term_freq > 0 => {
+                Some(bm25_weight.score(block_wand_fieldnorm_id, block_wand_term_freq))
+            }
+            _ => None,
         }
     }
 
@@ -445,6 +448,37 @@ mod tests {
         );
         skip_reader.advance();
         assert_eq!(skip_reader.block_info(), BlockInfo::VInt { num_docs: 0u32 });
+    }
+
+    #[test]
+    fn test_skip_block_max_score_unavailable_without_tf() {
+        let bm25_weight = crate::query::Bm25Weight::for_one_term(10, 1000, 10.0);
+        let buf = {
+            let mut skip_serializer = SkipSerializer::new();
+            skip_serializer.write_doc(1u32, 2u8);
+            skip_serializer.data().to_owned()
+        };
+        let doc_freq = 3u32 + COMPRESSION_BLOCK_SIZE as u32;
+        let skip_reader = SkipReader::new(OwnedBytes::new(buf), doc_freq, IndexRecordOption::Basic);
+        assert_eq!(skip_reader.block_max_score(&bm25_weight), None);
+
+        // Even with WithFreqs encoding, a zero block_wand_term_freq (e.g. legacy
+        // segments indexed without fieldnorms) falls back safely to None.
+        let zero_tf_buf = {
+            let mut skip_serializer = SkipSerializer::new();
+            skip_serializer.write_doc(1u32, 2u8);
+            skip_serializer.write_term_freq(3u8);
+            skip_serializer.write_blockwand_max(0u8, 0u32);
+            skip_serializer.data().to_owned()
+        };
+        let mut skip_reader = SkipReader::new(
+            OwnedBytes::new(zero_tf_buf),
+            doc_freq,
+            IndexRecordOption::WithFreqs,
+        );
+        assert_eq!(skip_reader.block_max_score(&bm25_weight), None);
+        skip_reader.advance();
+        assert_eq!(skip_reader.block_max_score(&bm25_weight), None);
     }
 
     #[test]

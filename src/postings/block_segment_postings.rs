@@ -170,11 +170,11 @@ impl BlockSegmentPostings {
             self.block_max_score_cache = Some(block_max_score);
             return block_max_score;
         }
-        // We do not have access to any good block max value. We return bm25_weight.max_score()
+        // We do not have access to any good block max value. We return an upper bound
         // as it is a valid upperbound.
         //
         // We do not cache it however, so that it gets computed when once block is loaded.
-        bm25_weight.max_score()
+        bm25_weight.max_score_for_fieldnorm(fieldnorm_reader)
     }
 
     pub(crate) fn freq_reading_option(&self) -> FreqReadingOption {

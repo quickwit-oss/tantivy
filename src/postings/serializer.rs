@@ -400,29 +400,37 @@ impl PostingsSerializer {
                 let sum_freq = self.block.term_freqs().iter().cloned().sum();
                 self.skip_write.write_total_term_freq(sum_freq);
             }
-            let mut blockwand_params = (0u8, 0u32);
-            if let Some(bm25_weight) = self.bm25_weight.as_ref() {
-                if let Some(fieldnorm_reader) = self.fieldnorm_reader.as_ref() {
-                    let docs = self.block.doc_ids().iter().cloned();
-                    let term_freqs = self.block.term_freqs().iter().cloned();
-                    let fieldnorms = docs.map(|doc| fieldnorm_reader.fieldnorm_id(doc));
-                    blockwand_params = fieldnorms
-                        .zip(term_freqs)
-                        .max_by(
-                            |(left_fieldnorm_id, left_term_freq),
-                             (right_fieldnorm_id, right_term_freq)| {
-                                let left_score =
-                                    bm25_weight.tf_factor(*left_fieldnorm_id, *left_term_freq);
-                                let right_score =
-                                    bm25_weight.tf_factor(*right_fieldnorm_id, *right_term_freq);
-                                left_score
-                                    .partial_cmp(&right_score)
-                                    .unwrap_or(Ordering::Equal)
-                            },
-                        )
-                        .unwrap();
-                }
-            }
+            let blockwand_params = if let (Some(bm25_weight), Some(fieldnorm_reader)) =
+                (self.bm25_weight.as_ref(), self.fieldnorm_reader.as_ref())
+            {
+                let docs = self.block.doc_ids().iter().cloned();
+                let term_freqs = self.block.term_freqs().iter().cloned();
+                let fieldnorms = docs.map(|doc| fieldnorm_reader.fieldnorm_id(doc));
+                fieldnorms
+                    .zip(term_freqs)
+                    .max_by(
+                        |(left_fieldnorm_id, left_term_freq),
+                         (right_fieldnorm_id, right_term_freq)| {
+                            let left_score =
+                                bm25_weight.tf_factor(*left_fieldnorm_id, *left_term_freq);
+                            let right_score =
+                                bm25_weight.tf_factor(*right_fieldnorm_id, *right_term_freq);
+                            left_score
+                                .partial_cmp(&right_score)
+                                .unwrap_or(Ordering::Equal)
+                        },
+                    )
+                    .unwrap()
+            } else if self.fieldnorm_reader.is_none() {
+                // Without fieldnorms, scoring uses a constant fieldnorm of 1
+                // (`TermWeight::fieldnorm_reader`), so the block max score
+                // depends monotonically on term frequency alone.
+                let fieldnorm_id = FieldNormReader::fieldnorm_to_id(1);
+                let max_term_freq = self.block.term_freqs().iter().copied().max().unwrap_or(0);
+                (fieldnorm_id, max_term_freq)
+            } else {
+                (0u8, 0u32)
+            };
             let (fieldnorm_id, term_freq) = blockwand_params;
             self.skip_write.write_blockwand_max(fieldnorm_id, term_freq);
         }
