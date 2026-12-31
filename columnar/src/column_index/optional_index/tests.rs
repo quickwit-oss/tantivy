@@ -332,7 +332,7 @@ fn test_optional_index_for_tests() {
 }
 
 #[test]
-fn test_for_each_rank_if_exists_sparse_dense_duplicates_unsorted() {
+fn test_for_each_rank_if_exists_sparse_dense() {
     let mut non_nulls = vec![5u32, 100, 1000];
     non_nulls.extend((0..10_000).map(|i| ELEMENTS_PER_BLOCK + i * 2));
     let num_docs = 3 * ELEMENTS_PER_BLOCK;
@@ -341,33 +341,29 @@ fn test_for_each_rank_if_exists_sparse_dense_duplicates_unsorted() {
         &[
             0,
             5,
-            5,
             100,
-            1000,
             1000,
             ELEMENTS_PER_BLOCK,
             ELEMENTS_PER_BLOCK + 1,
             ELEMENTS_PER_BLOCK + 20,
-            ELEMENTS_PER_BLOCK + 20,
             2 * ELEMENTS_PER_BLOCK + 7,
             num_docs + 5,
         ][..],
-        &[ELEMENTS_PER_BLOCK + 20, 5, 100, 0, ELEMENTS_PER_BLOCK, 5],
         &[],
         &[1, 2, 3, ELEMENTS_PER_BLOCK + 1],
     ] {
-        let mut got = vec![None; doc_ids.len()];
-        index.for_each_pos_rank_if_exists(doc_ids, |pos, row_id| got[pos] = Some(row_id));
-        let expected: Vec<Option<u32>> = doc_ids.iter().map(|&d| index.rank_if_exists(d)).collect();
+        let sorted_doc_ids = StrictlySortedU32Slice::try_new(doc_ids).unwrap();
+        let mut got: Vec<(u32, u32)> = Vec::new();
+        index.for_each_rank_if_exists(sorted_doc_ids, |doc_id, row_id| got.push((doc_id, row_id)));
+        let expected: Vec<(u32, u32)> = doc_ids
+            .iter()
+            .filter_map(|&doc_id| Some((doc_id, index.rank_if_exists(doc_id)?)))
+            .collect();
         assert_eq!(got, expected, "doc_ids={doc_ids:?}");
 
         let mut retained = doc_ids.to_vec();
         index.retain_present(&mut retained);
-        let expected_retained: Vec<u32> = doc_ids
-            .iter()
-            .copied()
-            .filter(|&d| index.rank_if_exists(d).is_some())
-            .collect();
+        let expected_retained: Vec<u32> = expected.iter().map(|&(doc_id, _)| doc_id).collect();
         assert_eq!(
             retained, expected_retained,
             "retain_present doc_ids={doc_ids:?}"

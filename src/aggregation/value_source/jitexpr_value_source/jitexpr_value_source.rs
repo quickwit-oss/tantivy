@@ -263,7 +263,7 @@ fn filter_present_docs<'a>(
     // Seed `present_docs` from the sparsest required input without copying `docs`.
     match inputs[head_filter_input_id].column_index() {
         ColumnIndex::Optional(opt) => {
-            opt.for_each_pos_rank_if_exists(&docs, |pos, _| present_docs.push(docs[pos]));
+            opt.for_each_rank_if_exists(docs, |doc, _| present_docs.push(doc));
         }
         index => present_docs.extend(docs.iter().copied().filter(|&d| index.has_value(d))),
     }

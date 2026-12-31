@@ -26,7 +26,7 @@ pub use serialize::{
 };
 pub use str_and_bytes::{BytesColumn, StrColumn};
 
-use crate::column_index::ColumnIndex;
+use crate::column_index::{ColumnIndex, Set};
 use crate::column_values::monotonic_mapping::StrictlyMonotonicMappingToInternal;
 use crate::column_values::{ColumnValues, monotonic_map_column};
 use crate::{Cardinality, DocId, EmptyColumnValues, MonotonicallyMappableToU64, RowId};
@@ -101,7 +101,22 @@ impl<T: PartialOrd + Copy + Debug + Send + Sync + 'static> Column<T> {
             ColumnIndex::Full => self.values.get_vals_opt(docids, output),
             ColumnIndex::Optional(optional_index) => {
                 output[..docids.len()].fill(None);
-                optional_index.for_each_pos_rank_if_exists(docids, |pos, row_id| {
+                let Some(sorted_docids) = StrictlySortedU32Slice::try_new(docids) else {
+                    // Unsorted input cannot use the batched lookup.
+                    for (pos, &docid) in docids.iter().enumerate() {
+                        output[pos] = optional_index
+                            .rank_if_exists(docid)
+                            .map(|row_id| self.values.get_val(row_id));
+                    }
+                    return;
+                };
+                // `doc_id` comes from `docids` in order: a forward cursor finds its position in
+                // amortized O(1).
+                let mut pos = 0;
+                optional_index.for_each_rank_if_exists(sorted_docids, |doc_id, row_id| {
+                    while docids[pos] != doc_id {
+                        pos += 1;
+                    }
                     output[pos] = Some(self.values.get_val(row_id));
                 });
             }
