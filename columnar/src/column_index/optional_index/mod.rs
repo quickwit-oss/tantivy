@@ -342,7 +342,7 @@ impl OptionalIndex {
     /// Calls `collect(doc_id, row_id)` for each doc of `doc_ids` that has a value, in the order of
     /// `doc_ids`.
     #[inline]
-    pub(crate) fn for_each_rank_if_exists(
+    pub fn for_each_rank_if_exists(
         &self,
         doc_ids: StrictlySortedU32Slice<'_>,
         mut collect: impl FnMut(DocId, RowId),

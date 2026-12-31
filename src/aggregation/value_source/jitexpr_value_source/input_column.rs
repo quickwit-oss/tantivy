@@ -46,7 +46,7 @@ impl U64MappedValues {
         // `first_vals` does not write the entries of the docs without a value: we reset them.
         self.first_values.clear();
         self.first_values.resize(docs.len(), None);
-        self.column.first_vals(&docs, &mut self.first_values);
+        self.column.first_vals(docs, &mut self.first_values);
     }
 }
 

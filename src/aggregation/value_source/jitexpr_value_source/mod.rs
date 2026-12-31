@@ -9,13 +9,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use columnar::{ColumnType, DynamicColumnHandle};
-use jitexpr::ast::{infer_types, infer_types_with_target, InferredTypeSet, TypeError, UntypedExpr};
+use jitexpr::ast::{
+    infer_types, infer_types_with_target, required_presence, InferredTypeSet, TypeError,
+    UntypedExpr, VariablePresenceCondition,
+};
 use jitexpr::compile::CompiledFn;
 use jitexpr::types::VarType;
 
 use self::input_column::InputColumn;
-use self::jitexpr_value_source::ConstantValueSource;
 pub(crate) use self::jitexpr_value_source::JitExprValueSource;
+use self::jitexpr_value_source::{
+    plan_presence_filter, ConstantValueSource, SegmentPresenceFilter,
+};
 use super::{ValueSource, ValueSourceProvider};
 use crate::aggregation::accessor_helpers::build_empty_value_source;
 use crate::{SegmentReader, TantivyError};
@@ -58,6 +63,8 @@ pub struct JitExprValueSourceProvider {
     expression: UntypedExpr,
     /// Fast fields read by `expression`, extracted during type inference.
     input_fields: Vec<String>,
+    /// Necessary presence condition for `expression` to produce a non-null value.
+    required_presence: VariablePresenceCondition,
 }
 
 impl JitExprValueSourceProvider {
@@ -69,9 +76,11 @@ impl JitExprValueSourceProvider {
             .map(|variable_name| variable_name.to_string())
             .collect();
         input_fields.sort();
+        let required_presence = required_presence(&expression);
         Ok(JitExprValueSourceProvider {
             expression,
             input_fields,
+            required_presence,
         })
     }
 
@@ -191,10 +200,18 @@ impl JitExprValueSourceProvider {
             }
             inputs.push(input);
         }
+        let filter_inputs =
+            match plan_presence_filter(compiled_fn.inputs(), &inputs, &self.required_presence) {
+                SegmentPresenceFilter::AlwaysNull => {
+                    return Ok(JitExprSegmentSource::AlwaysNull(column_type));
+                }
+                SegmentPresenceFilter::Filter(filter_inputs) => filter_inputs,
+            };
         Ok(JitExprSegmentSource::Variable(JitExprValueSource::new(
             compiled_fn.context(),
             column_type,
             inputs,
+            filter_inputs,
         )))
     }
 }
