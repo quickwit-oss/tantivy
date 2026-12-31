@@ -242,7 +242,7 @@ pub(super) fn plan_presence_filter(
             sparse.push((pos, num_vals));
         }
     }
-    sparse.sort_unstable_by_key(|&(_, num_vals)| num_vals);
+    sparse.sort_by_key(|&(_, num_vals)| num_vals);
     SegmentPresenceFilter::Filter(sparse.into_iter().map(|(pos, _)| pos).collect())
 }
 
@@ -256,19 +256,19 @@ fn filter_present_docs<'a>(
     filter_inputs: &[usize],
     present_docs: &'a mut Vec<DocId>,
 ) -> StrictlySortedU32Slice<'a> {
-    let Some((&first, rest)) = filter_inputs.split_first() else {
+    let Some((&head_filter_input_id, tail_filter_input_ids)) = filter_inputs.split_first() else {
         return docs;
     };
     present_docs.clear();
     // Seed `present_docs` from the sparsest required input without copying `docs`.
-    match inputs[first].column_index() {
+    match inputs[head_filter_input_id].column_index() {
         ColumnIndex::Optional(opt) => {
             opt.for_each_pos_rank_if_exists(&docs, |pos, _| present_docs.push(docs[pos]));
         }
         index => present_docs.extend(docs.iter().copied().filter(|&d| index.has_value(d))),
     }
     // Intersect in place with any remaining sparse required inputs.
-    for &input_pos in rest {
+    for &input_pos in tail_filter_input_ids {
         if present_docs.is_empty() {
             break;
         }
