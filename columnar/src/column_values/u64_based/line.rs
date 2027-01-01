@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 
 use common::{BinarySerializable, VInt};
 
+#[cfg(test)]
 use crate::column_values::ColumnValues;
 
 const MID_POINT: u64 = (1u64 << 32) - 1u64;
@@ -131,7 +132,9 @@ impl Line {
     ///
     /// This function is only invariable by translation if all of the
     /// `ys` are packaged into half of the space. (See heuristic below)
-    /// TODO USE array
+    ///
+    /// The serializers use [`Line::train_from_slice`]; this is its reference in tests.
+    #[cfg(test)]
     pub fn train(ys: &dyn ColumnValues) -> Self {
         let first_val = ys.iter().next().unwrap();
         let last_val = ys.iter().nth(ys.num_vals() as usize - 1).unwrap();
@@ -140,6 +143,26 @@ impl Line {
             last_val,
             ys.num_vals(),
             ys.iter().enumerate().map(|(pos, val)| (pos as u64, val)),
+        )
+    }
+
+    /// Same as [`Line::train`] on a column holding `ys`, without its three passes of dynamic
+    /// `get_val` calls (`ys` must hold at most `u32::MAX` values).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ys` is empty, as `train` does.
+    pub fn train_from_slice(ys: &[u64]) -> Self {
+        let first_val = ys[0];
+        let last_val = ys[ys.len() - 1];
+        Self::train_from(
+            first_val,
+            last_val,
+            ys.len() as u32,
+            ys.iter()
+                .copied()
+                .enumerate()
+                .map(|(pos, val)| (pos as u64, val)),
         )
     }
 }
@@ -205,5 +228,23 @@ mod tests {
         test_line_interpol_with_translation(&data, Some(0));
         let data: Vec<u64> = (0..255).map(|el| el * 2).collect();
         test_line_interpol_with_translation(&data, Some(0));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn test_train_from_slice_matches_train(
+            ys in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::prelude::any::<u64>(),
+                    0u64..1000,
+                    (u64::MAX - 1000)..=u64::MAX,
+                ],
+                1..600,
+            )
+        ) {
+            let expected = Line::train(&VecColumn::from(ys.clone()));
+            let line = Line::train_from_slice(&ys);
+            proptest::prop_assert_eq!((line.slope, line.intercept), (expected.slope, expected.intercept));
+        }
     }
 }
