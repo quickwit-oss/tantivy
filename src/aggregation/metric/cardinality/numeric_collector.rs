@@ -10,8 +10,9 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use columnar::column_values::CompactSpaceU64Accessor;
-use columnar::ColumnType;
+use columnar::{ColumnType, DateTime, MonotonicallyMappableToU64};
 use common::StrictlySortedU32Slice;
+use datasketches::hll::Coupon;
 
 use super::{CardinalityAggReqData, CardinalityCollector};
 use crate::aggregation::agg_data::AggregationsSegmentCtx;
@@ -23,18 +24,12 @@ use crate::aggregation::value_source::{LoadedValues, ValueSource};
 use crate::aggregation::*;
 use crate::TantivyError;
 
-/// Segment collector for `cardinality` over any non-str column
-/// (numeric, bool, date, IpAddr).
+/// Per-column value reader for non-`Str` cardinality collectors.
 ///
-/// Hidden contract: `column_type` must not be `ColumnType::Str`. Values are
-/// inserted into the HLL sketch during collection, so the sketch of a bucket
-/// is already complete when the bucket is finalized.
-pub(crate) struct SegmentNumericCardinalityCollector {
-    /// Buckets are Some(_) until they get consumed by
-    /// `add_intermediate_aggregation_result`.
-    buckets: Vec<Option<CardinalityCollector>>,
-    /// The name of the aggregation.
-    name: String,
+/// Shared between [`SegmentNumericCardinalityCollector`] (single-column segments) and
+/// [`super::SegmentMultiColumnCardinalityCollector`] (multi-column segments) so both hash
+/// non-`Str` values through the exact same canonical coupon dispatch loop.
+pub(super) struct NumericCardinalitySource {
     /// The column accessor to access the fast field values.
     accessor: Box<dyn ValueSource>,
     /// The column_type of the field.
@@ -43,32 +38,24 @@ pub(crate) struct SegmentNumericCardinalityCollector {
     /// construction: the raw column values are compact-space codes that must
     /// be expanded to their u128 ip representation before hashing.
     compact_space_accessor: Option<Arc<CompactSpaceU64Accessor>>,
-    /// The missing value normalized to the internal u64 representation of the field type.
-    missing_value_for_accessor: Option<u64>,
 }
 
-impl Debug for SegmentNumericCardinalityCollector {
+impl Debug for NumericCardinalitySource {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.debug_struct("SegmentNumericCardinalityCollector")
+        f.debug_struct("NumericCardinalitySource")
             .field("column_type", &self.column_type)
-            .field(
-                "missing_value_for_accessor",
-                &self.missing_value_for_accessor,
-            )
             .finish()
     }
 }
 
-impl SegmentNumericCardinalityCollector {
-    pub(crate) fn from_req(req_data: CardinalityAggReqData) -> crate::Result<Self> {
-        let CardinalityAggReqData {
-            accessor,
-            missing_value_for_accessor,
-            name,
-            ..
-        } = req_data;
+impl NumericCardinalitySource {
+    pub(super) fn new(accessor: Box<dyn ValueSource>) -> crate::Result<Self> {
         let column_type = accessor.column_type();
-        assert_ne!(column_type, ColumnType::Str);
+        if matches!(column_type, ColumnType::Str | ColumnType::Bytes) {
+            return Err(TantivyError::InternalError(format!(
+                "unexpected column type {column_type:?} in NumericCardinalitySource"
+            )));
+        }
         let compact_space_accessor = if column_type == ColumnType::IpAddr {
             let compact_space_accessor = accessor
                 .as_physical_column()
@@ -95,12 +82,115 @@ impl SegmentNumericCardinalityCollector {
             None
         };
         Ok(Self {
-            buckets: Vec::new(),
-            name,
             accessor,
             column_type,
             compact_space_accessor,
-            missing_value_for_accessor,
+        })
+    }
+
+    pub(super) fn collect_into(
+        &mut self,
+        docs: StrictlySortedU32Slice<'_>,
+        cardinality: &mut CardinalityCollector,
+        agg_data: &mut AggregationsSegmentCtx,
+    ) -> crate::Result<usize> {
+        let loaded: LoadedValues = self
+            .accessor
+            .load_values(docs, &mut agg_data.value_source_buffers);
+        // Dispatch on column_type once per block so the hot per-value loop stays branch-light
+        // with zero allocations.
+        match self.column_type {
+            ColumnType::U64 => {
+                for &val in loaded.values {
+                    cardinality.insert_u64(val);
+                }
+            }
+            ColumnType::I64 => {
+                for &val in loaded.values {
+                    cardinality.insert_i64(i64::from_u64(val));
+                }
+            }
+            ColumnType::F64 => {
+                for &val in loaded.values {
+                    cardinality.insert_f64(f64::from_u64(val));
+                }
+            }
+            ColumnType::Bool => {
+                for &val in loaded.values {
+                    cardinality.insert_bool(bool::from_u64(val));
+                }
+            }
+            ColumnType::DateTime => {
+                for &val in loaded.values {
+                    cardinality
+                        .insert_datetime_nanos(DateTime::from_u64(val).into_timestamp_nanos());
+                }
+            }
+            ColumnType::IpAddr => {
+                let compact_space_accessor =
+                    self.compact_space_accessor.as_ref().ok_or_else(|| {
+                        crate::TantivyError::InternalError(
+                            "IpAddr cardinality requires compact_space_accessor".to_string(),
+                        )
+                    })?;
+                for &val in loaded.values {
+                    let val: u128 = compact_space_accessor.compact_to_u128(val as u32);
+                    cardinality.insert_ip_addr(val);
+                }
+            }
+            ColumnType::Str | ColumnType::Bytes => {
+                return Err(crate::TantivyError::InternalError(format!(
+                    "unexpected column type {:?} in NumericCardinalitySource",
+                    self.column_type
+                )));
+            }
+        }
+        Ok(loaded.num_docs_without_value)
+    }
+}
+
+/// Segment collector for `cardinality` over any non-str column
+/// (numeric, bool, date, IpAddr).
+///
+/// Hidden contract: `column_type` must not be `ColumnType::Str`. Values are
+/// inserted into the HLL sketch during collection, so the sketch of a bucket
+/// is already complete when the bucket is finalized.
+pub(crate) struct SegmentNumericCardinalityCollector {
+    /// Buckets are Some(_) until they get consumed by
+    /// `add_intermediate_aggregation_result`.
+    buckets: Vec<Option<CardinalityCollector>>,
+    /// The name of the aggregation.
+    name: String,
+    /// Per-column reader and canonical coupon dispatcher.
+    source: NumericCardinalitySource,
+    /// Pre-computed canonical HLL coupon for the configured `missing` key, if handled by this
+    /// collector.
+    missing_coupon: Option<Coupon>,
+}
+
+impl Debug for SegmentNumericCardinalityCollector {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("SegmentNumericCardinalityCollector")
+            .field("column_type", &self.source.column_type)
+            .field("missing_coupon", &self.missing_coupon)
+            .finish()
+    }
+}
+
+impl SegmentNumericCardinalityCollector {
+    pub(crate) fn from_req(req_data: CardinalityAggReqData) -> crate::Result<Self> {
+        let CardinalityAggReqData {
+            accessor,
+            missing_coupon,
+            name,
+            ..
+        } = req_data;
+        let source = NumericCardinalitySource::new(accessor)?;
+        Ok(Self {
+            buckets: Vec::new(),
+            name,
+            source,
+            missing_coupon,
         })
     }
 }
@@ -135,14 +225,6 @@ impl SegmentAggregationCollector for SegmentNumericCardinalityCollector {
         docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
-        let loaded: LoadedValues = self
-            .accessor
-            .load_values(docs, &mut agg_data.value_source_buffers);
-        // Inserting the missing value once is enough, regardless of the number of docs.
-        let missing_opt: Option<u64> = self
-            .missing_value_for_accessor
-            .filter(|_| loaded.num_docs_without_value > 0);
-        let values = loaded.values.iter().copied().chain(missing_opt);
         let cardinality = self.buckets[parent_bucket_id as usize]
             .as_mut()
             .ok_or_else(|| {
@@ -150,14 +232,10 @@ impl SegmentAggregationCollector for SegmentNumericCardinalityCollector {
                     "collection should not happen after finalization".to_string(),
                 )
             })?;
-        if let Some(compact_space_accessor) = self.compact_space_accessor.as_ref() {
-            for val in values {
-                let val: u128 = compact_space_accessor.compact_to_u128(val as u32);
-                cardinality.insert(val);
-            }
-        } else {
-            for val in values {
-                cardinality.insert(val);
+        let num_docs_without_value = self.source.collect_into(docs, cardinality, agg_data)?;
+        if let Some(missing_coupon) = self.missing_coupon {
+            if num_docs_without_value > 0 {
+                cardinality.insert_coupon(missing_coupon);
             }
         }
         Ok(())
@@ -169,9 +247,8 @@ impl SegmentAggregationCollector for SegmentNumericCardinalityCollector {
         _agg_data: &AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         if max_bucket as usize >= self.buckets.len() {
-            let column_type = self.column_type;
             self.buckets.resize_with(max_bucket as usize + 1, || {
-                Some(CardinalityCollector::new(column_type as u8))
+                Some(CardinalityCollector::default())
             });
         }
         Ok(())
