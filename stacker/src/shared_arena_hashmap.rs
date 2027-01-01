@@ -296,8 +296,12 @@ impl SharedArenaHashMap {
     /// `Some(previous_value)`.
     ///
     /// The key will be truncated to u16::MAX bytes.
+    ///
+    /// # Safety
+    /// Stored bytes must form valid values of `V`, and uninitialized padding of
+    /// stored values must not be read through `MemoryArena::slice`.
     #[inline]
-    pub fn mutate_or_create<V>(
+    pub unsafe fn mutate_or_create<V>(
         &mut self,
         key: &[u8],
         memory_arena: &mut MemoryArena,
@@ -327,7 +331,8 @@ impl SharedArenaHashMap {
                     data[..2].copy_from_slice(&key_len_bytes);
                     let stop = 2 + key.len();
                     fast_short_slice_copy(key, &mut data[2..stop]);
-                    store(&mut data[stop..], val);
+                    // SAFETY: The caller upholds the read contract for `V`.
+                    unsafe { store(&mut data[stop..], val) };
                 }
 
                 self.set_bucket(hash, key_addr, bucket);
@@ -339,7 +344,7 @@ impl SharedArenaHashMap {
             {
                 let v = memory_arena.read(val_addr);
                 let new_v = updater(Some(v));
-                memory_arena.write_at(val_addr, new_v);
+                unsafe { memory_arena.write_at(val_addr, new_v) };
                 return new_v;
             }
             // This allows fetching the next bucket before the loop jmp
@@ -361,18 +366,24 @@ mod tests {
     fn test_hash_map() {
         let mut memory_arena = MemoryArena::default();
         let mut hash_map: SharedArenaHashMap = SharedArenaHashMap::default();
-        hash_map.mutate_or_create(b"abc", &mut memory_arena, |opt_val: Option<u32>| {
-            assert_eq!(opt_val, None);
-            3u32
-        });
-        hash_map.mutate_or_create(b"abcd", &mut memory_arena, |opt_val: Option<u32>| {
-            assert_eq!(opt_val, None);
-            4u32
-        });
-        hash_map.mutate_or_create(b"abc", &mut memory_arena, |opt_val: Option<u32>| {
-            assert_eq!(opt_val, Some(3u32));
-            5u32
-        });
+        unsafe {
+            hash_map.mutate_or_create(b"abc", &mut memory_arena, |opt_val: Option<u32>| {
+                assert_eq!(opt_val, None);
+                3u32
+            })
+        };
+        unsafe {
+            hash_map.mutate_or_create(b"abcd", &mut memory_arena, |opt_val: Option<u32>| {
+                assert_eq!(opt_val, None);
+                4u32
+            })
+        };
+        unsafe {
+            hash_map.mutate_or_create(b"abc", &mut memory_arena, |opt_val: Option<u32>| {
+                assert_eq!(opt_val, Some(3u32));
+                5u32
+            })
+        };
         let mut vanilla_hash_map = HashMap::new();
         let iter_values = hash_map.iter(&memory_arena);
         for (key, addr) in iter_values {
@@ -388,18 +399,22 @@ mod tests {
         let mut memory_arena = MemoryArena::default();
         let mut hash_map: SharedArenaHashMap = SharedArenaHashMap::default();
         let key1 = (0..u16::MAX as usize).map(|i| i as u8).collect::<Vec<_>>();
-        hash_map.mutate_or_create(&key1, &mut memory_arena, |opt_val: Option<u32>| {
-            assert_eq!(opt_val, None);
-            4u32
-        });
+        unsafe {
+            hash_map.mutate_or_create(&key1, &mut memory_arena, |opt_val: Option<u32>| {
+                assert_eq!(opt_val, None);
+                4u32
+            })
+        };
         // Due to truncation, this key is the same as key1
         let key2 = (0..u16::MAX as usize + 1)
             .map(|i| i as u8)
             .collect::<Vec<_>>();
-        hash_map.mutate_or_create(&key2, &mut memory_arena, |opt_val: Option<u32>| {
-            assert_eq!(opt_val, Some(4));
-            3u32
-        });
+        unsafe {
+            hash_map.mutate_or_create(&key2, &mut memory_arena, |opt_val: Option<u32>| {
+                assert_eq!(opt_val, Some(4));
+                3u32
+            })
+        };
         let mut vanilla_hash_map = HashMap::new();
         let iter_values = hash_map.iter(&memory_arena);
         for (key, addr) in iter_values {
@@ -432,11 +447,13 @@ mod tests {
         let mut terms: Vec<String> = (0..20_000).map(|val| val.to_string()).collect();
         let mut hash_map: SharedArenaHashMap = SharedArenaHashMap::default();
         for term in terms.iter() {
-            hash_map.mutate_or_create(
-                term.as_bytes(),
-                &mut memory_arena,
-                |_opt_val: Option<u32>| 5u32,
-            );
+            unsafe {
+                hash_map.mutate_or_create(
+                    term.as_bytes(),
+                    &mut memory_arena,
+                    |_opt_val: Option<u32>| 5u32,
+                )
+            };
         }
         let mut terms_back: Vec<String> = hash_map
             .iter(&memory_arena)

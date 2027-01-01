@@ -22,10 +22,13 @@ fn test_with_seed(seed: u64) {
 
         let key: Vec<u8> = (0..key_length).map(|_| rng.gen()).collect();
 
-        arena_hashmap.mutate_or_create(&key, |current_count| {
-            let count: u64 = current_count.unwrap_or(0);
-            count + 1
-        });
+        // SAFETY: `u64` has no padding and every bit pattern is valid.
+        unsafe {
+            arena_hashmap.mutate_or_create(&key, |current_count| {
+                let count: u64 = current_count.unwrap_or(0);
+                count + 1
+            })
+        };
         hash_map.entry(key).and_modify(|e| *e += 1).or_insert(1);
     }
 

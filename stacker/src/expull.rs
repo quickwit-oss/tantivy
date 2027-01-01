@@ -67,7 +67,8 @@ fn ensure_capacity<'a>(
     if eull.head.is_null() {
         eull.head = new_block_addr;
     } else {
-        arena.write_at(eull.tail, new_block_addr);
+        // SAFETY: `Addr` has no padding and is only read as `Addr`.
+        unsafe { arena.write_at(eull.tail, new_block_addr) };
     }
 
     eull.tail = new_block_addr;

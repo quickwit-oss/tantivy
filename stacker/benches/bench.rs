@@ -139,14 +139,17 @@ impl DocIdRecorder {
 fn create_hash_map<T: AsRef<[u8]>>(terms: impl Iterator<Item = T>) -> ArenaHashMap {
     let mut map = ArenaHashMap::with_capacity(HASHMAP_CAPACITY);
     for term in terms {
-        map.mutate_or_create(term.as_ref(), |val| {
-            if let Some(mut val) = val {
-                val += 1;
-                val
-            } else {
-                1u64
-            }
-        });
+        // SAFETY: `u64` has no padding and every bit pattern is valid.
+        unsafe {
+            map.mutate_or_create(term.as_ref(), |val| {
+                if let Some(mut val) = val {
+                    val += 1;
+                    val
+                } else {
+                    1u64
+                }
+            })
+        };
     }
 
     map
@@ -158,14 +161,17 @@ fn create_hash_map_with_expull<T: AsRef<[u8]>>(
     let mut memory_arena = MemoryArena::default();
     let mut map = ArenaHashMap::with_capacity(HASHMAP_CAPACITY);
     for (i, term) in terms {
-        map.mutate_or_create(term.as_ref(), |val: Option<DocIdRecorder>| {
-            if let Some(mut rec) = val {
-                rec.new_doc(i, &mut memory_arena);
-                rec
-            } else {
-                DocIdRecorder::default()
-            }
-        });
+        // SAFETY: Recorders are only read as `DocIdRecorder`, never through byte slices.
+        unsafe {
+            map.mutate_or_create(term.as_ref(), |val: Option<DocIdRecorder>| {
+                if let Some(mut rec) = val {
+                    rec.new_doc(i, &mut memory_arena);
+                    rec
+                } else {
+                    DocIdRecorder::default()
+                }
+            })
+        };
     }
 
     map
