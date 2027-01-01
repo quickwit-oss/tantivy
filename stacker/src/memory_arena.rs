@@ -82,8 +82,12 @@ pub fn store<Item: Copy + 'static>(dest: &mut [u8], val: Item) {
     }
 }
 
+/// Reads an `Item` from bytes.
+///
+/// # Safety
+/// `data` must contain a valid `Item`.
 #[inline]
-pub fn load<Item: Copy + 'static>(data: &[u8]) -> Item {
+pub unsafe fn load<Item: Copy + 'static>(data: &[u8]) -> Item {
     debug_assert_eq!(data.len(), std::mem::size_of::<Item>());
     unsafe { ptr::read_unaligned(data.as_ptr() as *const Item) }
 }
@@ -129,12 +133,15 @@ impl MemoryArena {
 
     /// Read an item in the memory arena at the given `address`.
     ///
+    /// # Safety
+    /// The bytes at `addr` must form a valid `Item`.
+    ///
     /// # Panics
     ///
     /// If the address is erroneous
     #[inline]
-    pub fn read<Item: Copy + 'static>(&self, addr: Addr) -> Item {
-        load(self.slice(addr, mem::size_of::<Item>()))
+    pub unsafe fn read<Item: Copy + 'static>(&self, addr: Addr) -> Item {
+        unsafe { load(self.slice(addr, mem::size_of::<Item>())) }
     }
     #[inline]
     fn get_page(&self, page_id: usize) -> &Page {
@@ -346,7 +353,7 @@ mod tests {
         let addr_b = arena.allocate_space(num_bytes);
         arena.write_at(addr_b, b);
 
-        assert_eq!(arena.read::<MyTest>(addr_a), a);
-        assert_eq!(arena.read::<MyTest>(addr_b), b);
+        assert_eq!(unsafe { arena.read::<MyTest>(addr_a) }, a);
+        assert_eq!(unsafe { arena.read::<MyTest>(addr_b) }, b);
     }
 }

@@ -35,9 +35,13 @@ impl ArenaHashMap {
         }
     }
 
+    /// Reads an item from the arena.
+    ///
+    /// # Safety
+    /// The bytes at `addr` must form a valid `Item`.
     #[inline]
-    pub fn read<Item: Copy + 'static>(&self, addr: Addr) -> Item {
-        self.memory_arena.read(addr)
+    pub unsafe fn read<Item: Copy + 'static>(&self, addr: Addr) -> Item {
+        unsafe { self.memory_arena.read(addr) }
     }
 
     #[inline]
@@ -61,10 +65,13 @@ impl ArenaHashMap {
     }
 
     /// Get a value associated to a key.
+    ///
+    /// # Safety
+    /// The bytes stored for `V` must form a valid value of `V`.
     #[inline]
-    pub fn get<V>(&self, key: &[u8]) -> Option<V>
+    pub unsafe fn get<V>(&self, key: &[u8]) -> Option<V>
     where V: Copy + 'static {
-        self.shared_arena_hashmap.get(key, &self.memory_arena)
+        unsafe { self.shared_arena_hashmap.get(key, &self.memory_arena) }
     }
 
     /// `update` create a new entry for a given key if it does not exist
@@ -77,11 +84,16 @@ impl ArenaHashMap {
     /// will be in charge of returning a default value.
     /// If the key already as an associated value, then it will be passed
     /// `Some(previous_value)`.
+    ///
+    /// # Safety
+    /// The bytes stored for `V` must form a valid value of `V`.
     #[inline]
-    pub fn mutate_or_create<V>(&mut self, key: &[u8], updater: impl FnMut(Option<V>) -> V)
+    pub unsafe fn mutate_or_create<V>(&mut self, key: &[u8], updater: impl FnMut(Option<V>) -> V)
     where V: Copy + 'static {
-        self.shared_arena_hashmap
-            .mutate_or_create(key, &mut self.memory_arena, updater);
+        unsafe {
+            self.shared_arena_hashmap
+                .mutate_or_create(key, &mut self.memory_arena, updater);
+        }
     }
 }
 
@@ -95,22 +107,28 @@ mod tests {
     #[test]
     fn test_hash_map() {
         let mut hash_map: ArenaHashMap = ArenaHashMap::default();
-        hash_map.mutate_or_create(b"abc", |opt_val: Option<u32>| {
-            assert_eq!(opt_val, None);
-            3u32
-        });
-        hash_map.mutate_or_create(b"abcd", |opt_val: Option<u32>| {
-            assert_eq!(opt_val, None);
-            4u32
-        });
-        hash_map.mutate_or_create(b"abc", |opt_val: Option<u32>| {
-            assert_eq!(opt_val, Some(3u32));
-            5u32
-        });
+        unsafe {
+            hash_map.mutate_or_create(b"abc", |opt_val: Option<u32>| {
+                assert_eq!(opt_val, None);
+                3u32
+            })
+        };
+        unsafe {
+            hash_map.mutate_or_create(b"abcd", |opt_val: Option<u32>| {
+                assert_eq!(opt_val, None);
+                4u32
+            })
+        };
+        unsafe {
+            hash_map.mutate_or_create(b"abc", |opt_val: Option<u32>| {
+                assert_eq!(opt_val, Some(3u32));
+                5u32
+            })
+        };
         let mut vanilla_hash_map = HashMap::new();
         let iter_values = hash_map.iter();
         for (key, addr) in iter_values {
-            let val: u32 = hash_map.memory_arena.read(addr);
+            let val: u32 = unsafe { hash_map.memory_arena.read(addr) };
             vanilla_hash_map.insert(key.to_owned(), val);
         }
         assert_eq!(vanilla_hash_map.len(), 2);
@@ -118,7 +136,7 @@ mod tests {
     #[test]
     fn test_empty_hashmap() {
         let hash_map: ArenaHashMap = ArenaHashMap::default();
-        assert_eq!(hash_map.get::<u32>(b"abc"), None);
+        assert_eq!(unsafe { hash_map.get::<u32>(b"abc") }, None);
     }
 
     #[test]
@@ -126,7 +144,7 @@ mod tests {
         let mut terms: Vec<String> = (0..20_000).map(|val| val.to_string()).collect();
         let mut hash_map: ArenaHashMap = ArenaHashMap::default();
         for term in terms.iter() {
-            hash_map.mutate_or_create(term.as_bytes(), |_opt_val: Option<u32>| 5u32);
+            unsafe { hash_map.mutate_or_create(term.as_bytes(), |_opt_val: Option<u32>| 5u32) };
         }
         let mut terms_back: Vec<String> = hash_map
             .iter()

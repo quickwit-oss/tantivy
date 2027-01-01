@@ -264,8 +264,11 @@ impl SharedArenaHashMap {
     }
 
     /// Get a value associated to a key.
+    ///
+    /// # Safety
+    /// The bytes stored for `V` must form a valid value of `V`.
     #[inline]
-    pub fn get<V>(&self, key: &[u8], memory_arena: &MemoryArena) -> Option<V>
+    pub unsafe fn get<V>(&self, key: &[u8], memory_arena: &MemoryArena) -> Option<V>
     where V: Copy + 'static {
         let hash = self.get_hash(key);
         let mut probe = self.probe(hash);
@@ -278,7 +281,7 @@ impl SharedArenaHashMap {
                 && let Some(val_addr) =
                     self.get_value_addr_if_key_match(key, kv.key_value_addr, memory_arena)
             {
-                let v = memory_arena.read(val_addr);
+                let v = unsafe { memory_arena.read(val_addr) };
                 return Some(v);
             }
         }
@@ -296,8 +299,11 @@ impl SharedArenaHashMap {
     /// `Some(previous_value)`.
     ///
     /// The key will be truncated to u16::MAX bytes.
+    ///
+    /// # Safety
+    /// The bytes stored for `V` must form a valid value of `V`.
     #[inline]
-    pub fn mutate_or_create<V>(
+    pub unsafe fn mutate_or_create<V>(
         &mut self,
         key: &[u8],
         memory_arena: &mut MemoryArena,
@@ -337,7 +343,7 @@ impl SharedArenaHashMap {
                 && let Some(val_addr) =
                     self.get_value_addr_if_key_match(key, kv.key_value_addr, memory_arena)
             {
-                let v = memory_arena.read(val_addr);
+                let v = unsafe { memory_arena.read(val_addr) };
                 let new_v = updater(Some(v));
                 memory_arena.write_at(val_addr, new_v);
                 return new_v;
@@ -361,22 +367,28 @@ mod tests {
     fn test_hash_map() {
         let mut memory_arena = MemoryArena::default();
         let mut hash_map: SharedArenaHashMap = SharedArenaHashMap::default();
-        hash_map.mutate_or_create(b"abc", &mut memory_arena, |opt_val: Option<u32>| {
-            assert_eq!(opt_val, None);
-            3u32
-        });
-        hash_map.mutate_or_create(b"abcd", &mut memory_arena, |opt_val: Option<u32>| {
-            assert_eq!(opt_val, None);
-            4u32
-        });
-        hash_map.mutate_or_create(b"abc", &mut memory_arena, |opt_val: Option<u32>| {
-            assert_eq!(opt_val, Some(3u32));
-            5u32
-        });
+        unsafe {
+            hash_map.mutate_or_create(b"abc", &mut memory_arena, |opt_val: Option<u32>| {
+                assert_eq!(opt_val, None);
+                3u32
+            })
+        };
+        unsafe {
+            hash_map.mutate_or_create(b"abcd", &mut memory_arena, |opt_val: Option<u32>| {
+                assert_eq!(opt_val, None);
+                4u32
+            })
+        };
+        unsafe {
+            hash_map.mutate_or_create(b"abc", &mut memory_arena, |opt_val: Option<u32>| {
+                assert_eq!(opt_val, Some(3u32));
+                5u32
+            })
+        };
         let mut vanilla_hash_map = HashMap::new();
         let iter_values = hash_map.iter(&memory_arena);
         for (key, addr) in iter_values {
-            let val: u32 = memory_arena.read(addr);
+            let val: u32 = unsafe { memory_arena.read(addr) };
             vanilla_hash_map.insert(key.to_owned(), val);
         }
         assert_eq!(vanilla_hash_map.len(), 2);
@@ -388,22 +400,26 @@ mod tests {
         let mut memory_arena = MemoryArena::default();
         let mut hash_map: SharedArenaHashMap = SharedArenaHashMap::default();
         let key1 = (0..u16::MAX as usize).map(|i| i as u8).collect::<Vec<_>>();
-        hash_map.mutate_or_create(&key1, &mut memory_arena, |opt_val: Option<u32>| {
-            assert_eq!(opt_val, None);
-            4u32
-        });
+        unsafe {
+            hash_map.mutate_or_create(&key1, &mut memory_arena, |opt_val: Option<u32>| {
+                assert_eq!(opt_val, None);
+                4u32
+            })
+        };
         // Due to truncation, this key is the same as key1
         let key2 = (0..u16::MAX as usize + 1)
             .map(|i| i as u8)
             .collect::<Vec<_>>();
-        hash_map.mutate_or_create(&key2, &mut memory_arena, |opt_val: Option<u32>| {
-            assert_eq!(opt_val, Some(4));
-            3u32
-        });
+        unsafe {
+            hash_map.mutate_or_create(&key2, &mut memory_arena, |opt_val: Option<u32>| {
+                assert_eq!(opt_val, Some(4));
+                3u32
+            })
+        };
         let mut vanilla_hash_map = HashMap::new();
         let iter_values = hash_map.iter(&memory_arena);
         for (key, addr) in iter_values {
-            let val: u32 = memory_arena.read(addr);
+            let val: u32 = unsafe { memory_arena.read(addr) };
             vanilla_hash_map.insert(key.to_owned(), val);
             assert_eq!(key.len(), key1[..].len());
             assert_eq!(key, &key1[..])
@@ -415,7 +431,7 @@ mod tests {
     fn test_empty_hashmap() {
         let memory_arena = MemoryArena::default();
         let hash_map: SharedArenaHashMap = SharedArenaHashMap::default();
-        assert_eq!(hash_map.get::<u32>(b"abc", &memory_arena), None);
+        assert_eq!(unsafe { hash_map.get::<u32>(b"abc", &memory_arena) }, None);
     }
 
     #[test]
@@ -432,11 +448,13 @@ mod tests {
         let mut terms: Vec<String> = (0..20_000).map(|val| val.to_string()).collect();
         let mut hash_map: SharedArenaHashMap = SharedArenaHashMap::default();
         for term in terms.iter() {
-            hash_map.mutate_or_create(
-                term.as_bytes(),
-                &mut memory_arena,
-                |_opt_val: Option<u32>| 5u32,
-            );
+            unsafe {
+                hash_map.mutate_or_create(
+                    term.as_bytes(),
+                    &mut memory_arena,
+                    |_opt_val: Option<u32>| 5u32,
+                )
+            };
         }
         let mut terms_back: Vec<String> = hash_map
             .iter(&memory_arena)

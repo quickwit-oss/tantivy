@@ -95,10 +95,10 @@ impl ColumnarWriter {
     pub fn sort_order(&self, sort_field: &str, num_docs: RowId, reversed: bool) -> Vec<u32> {
         let sort_field_bytes = sort_field.as_bytes();
         let mut symbols_buffer = Vec::new();
-        if let Some(numerical_col_writer) = self
-            .numerical_field_hash_map
-            .get::<NumericalColumnWriter>(sort_field_bytes)
-        {
+        if let Some(numerical_col_writer) = unsafe {
+            self.numerical_field_hash_map
+                .get::<NumericalColumnWriter>(sort_field_bytes)
+        } {
             return collect_numerical_sort_order(
                 numerical_col_writer.operation_iterator(&self.arena, None, &mut symbols_buffer),
                 num_docs,
@@ -107,10 +107,10 @@ impl ColumnarWriter {
         }
         // Datetime columns store a plain `ColumnWriter` (not a `NumericalColumnWriter`), with
         // `NumericalValue::I64` values.
-        if let Some(datetime_col_writer) = self
-            .datetime_field_hash_map
-            .get::<ColumnWriter>(sort_field_bytes)
-        {
+        if let Some(datetime_col_writer) = unsafe {
+            self.datetime_field_hash_map
+                .get::<ColumnWriter>(sort_field_bytes)
+        } {
             return collect_numerical_sort_order(
                 datetime_col_writer.operation_iterator::<NumericalValue>(
                     &self.arena,
@@ -121,13 +121,14 @@ impl ColumnarWriter {
                 reversed,
             );
         }
-        let str_or_bytes_column_opt = self
-            .str_field_hash_map
-            .get::<StrOrBytesColumnWriter>(sort_field_bytes)
-            .or_else(|| {
-                self.bytes_field_hash_map
-                    .get::<StrOrBytesColumnWriter>(sort_field_bytes)
-            });
+        let str_or_bytes_column_opt = unsafe {
+            self.str_field_hash_map
+                .get::<StrOrBytesColumnWriter>(sort_field_bytes)
+        }
+        .or_else(|| unsafe {
+            self.bytes_field_hash_map
+                .get::<StrOrBytesColumnWriter>(sort_field_bytes)
+        });
         let Some(str_or_bytes_column) = str_or_bytes_column_opt else {
             return Vec::new();
         };
@@ -197,32 +198,40 @@ impl ColumnarWriter {
                 );
             }
             ColumnType::Bool => {
-                self.bool_field_hash_map.mutate_or_create(
-                    column_name.as_bytes(),
-                    |column_opt: Option<ColumnWriter>| column_opt.unwrap_or_default(),
-                );
+                unsafe {
+                    self.bool_field_hash_map.mutate_or_create(
+                        column_name.as_bytes(),
+                        |column_opt: Option<ColumnWriter>| column_opt.unwrap_or_default(),
+                    )
+                };
             }
             ColumnType::DateTime => {
-                self.datetime_field_hash_map.mutate_or_create(
-                    column_name.as_bytes(),
-                    |column_opt: Option<ColumnWriter>| column_opt.unwrap_or_default(),
-                );
+                unsafe {
+                    self.datetime_field_hash_map.mutate_or_create(
+                        column_name.as_bytes(),
+                        |column_opt: Option<ColumnWriter>| column_opt.unwrap_or_default(),
+                    )
+                };
             }
             ColumnType::I64 | ColumnType::F64 | ColumnType::U64 => {
                 let numerical_type = column_type.numerical_type().unwrap();
-                self.numerical_field_hash_map.mutate_or_create(
-                    column_name.as_bytes(),
-                    |column_opt: Option<NumericalColumnWriter>| {
-                        let mut column: NumericalColumnWriter = column_opt.unwrap_or_default();
-                        column.force_numerical_type(numerical_type);
-                        column
-                    },
-                );
+                unsafe {
+                    self.numerical_field_hash_map.mutate_or_create(
+                        column_name.as_bytes(),
+                        |column_opt: Option<NumericalColumnWriter>| {
+                            let mut column: NumericalColumnWriter = column_opt.unwrap_or_default();
+                            column.force_numerical_type(numerical_type);
+                            column
+                        },
+                    )
+                };
             }
-            ColumnType::IpAddr => self.ip_addr_field_hash_map.mutate_or_create(
-                column_name.as_bytes(),
-                |column_opt: Option<ColumnWriter>| column_opt.unwrap_or_default(),
-            ),
+            ColumnType::IpAddr => unsafe {
+                self.ip_addr_field_hash_map.mutate_or_create(
+                    column_name.as_bytes(),
+                    |column_opt: Option<ColumnWriter>| column_opt.unwrap_or_default(),
+                )
+            },
         }
     }
 
@@ -263,37 +272,39 @@ impl ColumnarWriter {
             },
             &mut self.dictionaries,
         );
-        hash_map.mutate_or_create(
-            column_name.as_bytes(),
-            |column_opt: Option<StrOrBytesColumnWriter>| {
-                if let Some(column_writer) = column_opt {
-                    if column_writer.codec() == codec {
-                        return column_writer;
+        unsafe {
+            hash_map.mutate_or_create(
+                column_name.as_bytes(),
+                |column_opt: Option<StrOrBytesColumnWriter>| {
+                    if let Some(column_writer) = column_opt {
+                        if column_writer.codec() == codec {
+                            return column_writer;
+                        }
+                        assert!(
+                            column_writer.is_empty(),
+                            "the codec of a column must be set before values are recorded"
+                        );
                     }
-                    assert!(
-                        column_writer.is_empty(),
-                        "the codec of a column must be set before values are recorded"
-                    );
-                }
-                let values = match codec {
-                    StrColumnCodec::Dictionary => {
-                        let dictionary_id = dictionaries.len() as u32;
-                        dictionaries.push(DictionaryBuilder::default());
-                        StrOrBytesValues::Dictionary { dictionary_id }
+                    let values = match codec {
+                        StrColumnCodec::Dictionary => {
+                            let dictionary_id = dictionaries.len() as u32;
+                            dictionaries.push(DictionaryBuilder::default());
+                            StrOrBytesValues::Dictionary { dictionary_id }
+                        }
+                        StrColumnCodec::Plain => StrOrBytesValues::Plain {
+                            value_bytes: ExpUnrolledLinkedList::default(),
+                            num_bytes: 0,
+                        },
+                    };
+                    let mut column_writer = StrOrBytesColumnWriter::with_values(values);
+                    if let Some(previous_column_writer) = column_opt {
+                        column_writer.sort_values_within_row =
+                            previous_column_writer.sort_values_within_row;
                     }
-                    StrColumnCodec::Plain => StrOrBytesValues::Plain {
-                        value_bytes: ExpUnrolledLinkedList::default(),
-                        num_bytes: 0,
-                    },
-                };
-                let mut column_writer = StrOrBytesColumnWriter::with_values(values);
-                if let Some(previous_column_writer) = column_opt {
-                    column_writer.sort_values_within_row =
-                        previous_column_writer.sort_values_within_row;
-                }
-                column_writer
-            },
-        );
+                    column_writer
+                },
+            )
+        };
     }
 
     /// Applies `mutate` to the `Str` or `Bytes` column writer, creating it if it does not exist.
@@ -313,20 +324,22 @@ impl ColumnarWriter {
             },
             &mut self.dictionaries,
         );
-        hash_map.mutate_or_create(
-            column_name.as_bytes(),
-            |column_opt: Option<StrOrBytesColumnWriter>| {
-                let mut column_writer = if let Some(column_writer) = column_opt {
+        unsafe {
+            hash_map.mutate_or_create(
+                column_name.as_bytes(),
+                |column_opt: Option<StrOrBytesColumnWriter>| {
+                    let mut column_writer = if let Some(column_writer) = column_opt {
+                        column_writer
+                    } else {
+                        let dictionary_id = dictionaries.len() as u32;
+                        dictionaries.push(DictionaryBuilder::default());
+                        StrOrBytesColumnWriter::with_dictionary_id(dictionary_id)
+                    };
+                    mutate(&mut column_writer);
                     column_writer
-                } else {
-                    let dictionary_id = dictionaries.len() as u32;
-                    dictionaries.push(DictionaryBuilder::default());
-                    StrOrBytesColumnWriter::with_dictionary_id(dictionary_id)
-                };
-                mutate(&mut column_writer);
-                column_writer
-            },
-        );
+                },
+            )
+        };
     }
 
     /// Registers a full `i64` column whose values are generated when this writer is serialized.
@@ -343,54 +356,62 @@ impl ColumnarWriter {
         numerical_value: T,
     ) {
         let (hash_map, arena) = (&mut self.numerical_field_hash_map, &mut self.arena);
-        hash_map.mutate_or_create(
-            column_name.as_bytes(),
-            |column_opt: Option<NumericalColumnWriter>| {
-                let mut column: NumericalColumnWriter = column_opt.unwrap_or_default();
-                column.record_numerical_value(doc, numerical_value.into(), arena);
-                column
-            },
-        );
+        unsafe {
+            hash_map.mutate_or_create(
+                column_name.as_bytes(),
+                |column_opt: Option<NumericalColumnWriter>| {
+                    let mut column: NumericalColumnWriter = column_opt.unwrap_or_default();
+                    column.record_numerical_value(doc, numerical_value.into(), arena);
+                    column
+                },
+            )
+        };
     }
 
     pub fn record_ip_addr(&mut self, doc: RowId, column_name: &str, ip_addr: Ipv6Addr) {
         let (hash_map, arena) = (&mut self.ip_addr_field_hash_map, &mut self.arena);
-        hash_map.mutate_or_create(
-            column_name.as_bytes(),
-            |column_opt: Option<ColumnWriter>| {
-                let mut column: ColumnWriter = column_opt.unwrap_or_default();
-                column.record(doc, ip_addr, arena);
-                column
-            },
-        );
+        unsafe {
+            hash_map.mutate_or_create(
+                column_name.as_bytes(),
+                |column_opt: Option<ColumnWriter>| {
+                    let mut column: ColumnWriter = column_opt.unwrap_or_default();
+                    column.record(doc, ip_addr, arena);
+                    column
+                },
+            )
+        };
     }
 
     pub fn record_bool(&mut self, doc: RowId, column_name: &str, val: bool) {
         let (hash_map, arena) = (&mut self.bool_field_hash_map, &mut self.arena);
-        hash_map.mutate_or_create(
-            column_name.as_bytes(),
-            |column_opt: Option<ColumnWriter>| {
-                let mut column: ColumnWriter = column_opt.unwrap_or_default();
-                column.record(doc, val, arena);
-                column
-            },
-        );
+        unsafe {
+            hash_map.mutate_or_create(
+                column_name.as_bytes(),
+                |column_opt: Option<ColumnWriter>| {
+                    let mut column: ColumnWriter = column_opt.unwrap_or_default();
+                    column.record(doc, val, arena);
+                    column
+                },
+            )
+        };
     }
 
     pub fn record_datetime(&mut self, doc: RowId, column_name: &str, datetime: common::DateTime) {
         let (hash_map, arena) = (&mut self.datetime_field_hash_map, &mut self.arena);
-        hash_map.mutate_or_create(
-            column_name.as_bytes(),
-            |column_opt: Option<ColumnWriter>| {
-                let mut column: ColumnWriter = column_opt.unwrap_or_default();
-                column.record(
-                    doc,
-                    NumericalValue::I64(datetime.into_timestamp_nanos()),
-                    arena,
-                );
-                column
-            },
-        );
+        unsafe {
+            hash_map.mutate_or_create(
+                column_name.as_bytes(),
+                |column_opt: Option<ColumnWriter>| {
+                    let mut column: ColumnWriter = column_opt.unwrap_or_default();
+                    column.record(
+                        doc,
+                        NumericalValue::I64(datetime.into_timestamp_nanos()),
+                        arena,
+                    );
+                    column
+                },
+            )
+        };
     }
 
     pub fn record_str(&mut self, doc: RowId, column_name: &str, value: &str) {
@@ -399,19 +420,21 @@ impl ColumnarWriter {
             &mut self.arena,
             &mut self.dictionaries,
         );
-        hash_map.mutate_or_create(
-            column_name.as_bytes(),
-            |column_opt: Option<StrOrBytesColumnWriter>| {
-                let mut column: StrOrBytesColumnWriter = column_opt.unwrap_or_else(|| {
-                    // Each column has its own dictionary
-                    let dictionary_id = dictionaries.len() as u32;
-                    dictionaries.push(DictionaryBuilder::default());
-                    StrOrBytesColumnWriter::with_dictionary_id(dictionary_id)
-                });
-                column.record_bytes(doc, value.as_bytes(), dictionaries, arena);
-                column
-            },
-        );
+        unsafe {
+            hash_map.mutate_or_create(
+                column_name.as_bytes(),
+                |column_opt: Option<StrOrBytesColumnWriter>| {
+                    let mut column: StrOrBytesColumnWriter = column_opt.unwrap_or_else(|| {
+                        // Each column has its own dictionary
+                        let dictionary_id = dictionaries.len() as u32;
+                        dictionaries.push(DictionaryBuilder::default());
+                        StrOrBytesColumnWriter::with_dictionary_id(dictionary_id)
+                    });
+                    column.record_bytes(doc, value.as_bytes(), dictionaries, arena);
+                    column
+                },
+            )
+        };
     }
 
     pub fn record_bytes(&mut self, doc: RowId, column_name: &str, value: &[u8]) {
@@ -420,19 +443,21 @@ impl ColumnarWriter {
             &mut self.arena,
             &mut self.dictionaries,
         );
-        hash_map.mutate_or_create(
-            column_name.as_bytes(),
-            |column_opt: Option<StrOrBytesColumnWriter>| {
-                let mut column: StrOrBytesColumnWriter = column_opt.unwrap_or_else(|| {
-                    // Each column has its own dictionary
-                    let dictionary_id = dictionaries.len() as u32;
-                    dictionaries.push(DictionaryBuilder::default());
-                    StrOrBytesColumnWriter::with_dictionary_id(dictionary_id)
-                });
-                column.record_bytes(doc, value, dictionaries, arena);
-                column
-            },
-        );
+        unsafe {
+            hash_map.mutate_or_create(
+                column_name.as_bytes(),
+                |column_opt: Option<StrOrBytesColumnWriter>| {
+                    let mut column: StrOrBytesColumnWriter = column_opt.unwrap_or_else(|| {
+                        // Each column has its own dictionary
+                        let dictionary_id = dictionaries.len() as u32;
+                        dictionaries.push(DictionaryBuilder::default());
+                        StrOrBytesColumnWriter::with_dictionary_id(dictionary_id)
+                    });
+                    column.record_bytes(doc, value, dictionaries, arena);
+                    column
+                },
+            )
+        };
     }
     pub fn serialize(
         &mut self,
@@ -447,7 +472,7 @@ impl ColumnarWriter {
             .iter()
             .map(|(column_name, addr)| {
                 let numerical_column_writer: NumericalColumnWriter =
-                    self.numerical_field_hash_map.read(addr);
+                    unsafe { self.numerical_field_hash_map.read(addr) };
                 let column_type_and_codec = match numerical_column_writer.numerical_type() {
                     NumericalType::I64 => ColumnTypeAndCodec::I64,
                     NumericalType::U64 => ColumnTypeAndCodec::U64,
@@ -457,12 +482,14 @@ impl ColumnarWriter {
             })
             .collect();
         columns.extend(self.bytes_field_hash_map.iter().map(|(column_name, addr)| {
-            let column_writer: StrOrBytesColumnWriter = self.bytes_field_hash_map.read(addr);
+            let column_writer: StrOrBytesColumnWriter =
+                unsafe { self.bytes_field_hash_map.read(addr) };
             let column_type_and_codec = ColumnTypeAndCodec::Bytes(column_writer.codec());
             (column_name, column_type_and_codec, addr)
         }));
         columns.extend(self.str_field_hash_map.iter().map(|(column_name, addr)| {
-            let column_writer: StrOrBytesColumnWriter = self.str_field_hash_map.read(addr);
+            let column_writer: StrOrBytesColumnWriter =
+                unsafe { self.str_field_hash_map.read(addr) };
             let column_type_and_codec = ColumnTypeAndCodec::Str(column_writer.codec());
             (column_name, column_type_and_codec, addr)
         }));
@@ -494,7 +521,8 @@ impl ColumnarWriter {
             }
             match column_type {
                 ColumnType::Bool => {
-                    let column_writer: ColumnWriter = self.bool_field_hash_map.read(addr);
+                    let column_writer: ColumnWriter =
+                        unsafe { self.bool_field_hash_map.read(addr) };
                     let cardinality = column_writer.get_cardinality(num_docs);
                     let mut column_serializer =
                         serializer.start_serialize_column(column_name, column_type_and_codec);
@@ -512,7 +540,8 @@ impl ColumnarWriter {
                     column_serializer.finalize()?;
                 }
                 ColumnType::IpAddr => {
-                    let column_writer: ColumnWriter = self.ip_addr_field_hash_map.read(addr);
+                    let column_writer: ColumnWriter =
+                        unsafe { self.ip_addr_field_hash_map.read(addr) };
                     let cardinality = column_writer.get_cardinality(num_docs);
                     let mut column_serializer =
                         serializer.start_serialize_column(column_name, column_type_and_codec);
@@ -532,9 +561,9 @@ impl ColumnarWriter {
                 ColumnType::Bytes | ColumnType::Str => {
                     let str_or_bytes_column_writer: StrOrBytesColumnWriter =
                         if column_type == ColumnType::Bytes {
-                            self.bytes_field_hash_map.read(addr)
+                            unsafe { self.bytes_field_hash_map.read(addr) }
                         } else {
-                            self.str_field_hash_map.read(addr)
+                            unsafe { self.str_field_hash_map.read(addr) }
                         };
                     let cardinality = str_or_bytes_column_writer
                         .column_writer
@@ -600,7 +629,7 @@ impl ColumnarWriter {
                         )?;
                     } else {
                         let numerical_column_writer: NumericalColumnWriter =
-                            self.numerical_field_hash_map.read(addr);
+                            unsafe { self.numerical_field_hash_map.read(addr) };
                         let cardinality = numerical_column_writer.cardinality(num_docs);
                         let numerical_type = column_type.numerical_type().unwrap();
                         serialize_numerical_column(
@@ -619,7 +648,8 @@ impl ColumnarWriter {
                     column_serializer.finalize()?;
                 }
                 ColumnType::DateTime => {
-                    let column_writer: ColumnWriter = self.datetime_field_hash_map.read(addr);
+                    let column_writer: ColumnWriter =
+                        unsafe { self.datetime_field_hash_map.read(addr) };
                     let cardinality = column_writer.get_cardinality(num_docs);
                     let mut column_serializer =
                         serializer.start_serialize_column(column_name, column_type_and_codec);
