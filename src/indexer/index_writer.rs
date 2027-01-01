@@ -308,7 +308,10 @@ impl<D: Document> IndexWriter<D> {
 
         let current_opstamp = index.load_metas()?.opstamp;
 
-        let stamper = Stamper::new(current_opstamp);
+        // A reopened writer must start after the last committed opstamp. Reusing it would
+        // allow a delete from the new writer to be skipped by a merge that already advanced
+        // older segments through that opstamp.
+        let stamper = Stamper::new(current_opstamp + 1);
 
         let segment_updater = SegmentUpdater::create(
             index.clone(),
@@ -920,6 +923,37 @@ mod tests {
 
         let after_delete_opstamp = index.load_metas().unwrap().segments[0].delete_opstamp();
         assert_eq!(after_delete_opstamp, previous_delete_opstamp);
+    }
+
+    #[test]
+    fn test_reopened_writer_does_not_reuse_committed_opstamp_for_delete() -> crate::Result<()> {
+        let mut schema_builder = schema::Schema::builder();
+        let id = schema_builder.add_u64_field("id", INDEXED | STORED);
+        let body = schema_builder.add_text_field("body", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+
+        {
+            let mut writer = index.writer_for_tests()?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+            for segment in 0..8u64 {
+                writer.add_document(doc!(id => segment, body => "filler"))?;
+                writer.commit()?;
+            }
+        }
+
+        {
+            let mut writer = index.writer_for_tests()?;
+            writer.delete_term(Term::from_field_u64(id, 0));
+            writer.add_document(doc!(id => 0u64, body => "filler"))?;
+            writer.commit()?;
+            writer.wait_merging_threads()?;
+        }
+
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+        let query = TermQuery::new(Term::from_field_u64(id, 0), IndexRecordOption::Basic);
+        assert_eq!(searcher.search(&query, &Count)?, 1);
+        Ok(())
     }
 
     #[test]
