@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::value::{ValueReader, ValueWriter, deserialize_vint_u64};
+use crate::value::{ValueReader, ValueWriter, deserialize_vint_u64, deserialize_vint_usize};
 use crate::{BlockAddr, vint};
 
 #[derive(Default)]
@@ -18,16 +18,20 @@ impl ValueReader for IndexValueReader {
 
     fn load(&mut self, mut data: &[u8]) -> io::Result<usize> {
         let original_num_bytes = data.len();
-        let num_vals = deserialize_vint_u64(&mut data) as usize;
+        let num_vals = deserialize_vint_usize(&mut data)?;
         self.vals.clear();
         let mut first_ordinal = 0u64;
-        let mut prev_start = deserialize_vint_u64(&mut data) as usize;
+        let mut prev_start = deserialize_vint_usize(&mut data)?;
         for _ in 0..num_vals {
-            let len = deserialize_vint_u64(&mut data);
-            let delta_ordinal = deserialize_vint_u64(&mut data);
+            let len = deserialize_vint_usize(&mut data)?;
+            let delta_ordinal = deserialize_vint_u64(&mut data)?;
 
-            first_ordinal += delta_ordinal;
-            let end = prev_start + len as usize;
+            first_ordinal = first_ordinal.checked_add(delta_ordinal).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "block ordinal overflow")
+            })?;
+            let end = prev_start.checked_add(len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "block offset overflow")
+            })?;
             self.vals.push(BlockAddr {
                 byte_range: prev_start..end,
                 first_ordinal,
