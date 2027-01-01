@@ -1,4 +1,4 @@
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 
 use crate::query::term_query::TermScorer;
 use crate::query::Scorer;
@@ -142,76 +142,113 @@ fn advance_all_scorers_on_pivot(term_scorers: &mut Vec<TermScorerWithMaxScore>, 
     term_scorers.sort_by_key(|scorer| scorer.doc());
 }
 
+// Given nonnegative per-term upper bounds, summing them in cursor order
+// can still underestimate the hit summed in clause order. A bound below
+// the cutoff has every partial sum <= threshold (all terms nonnegative).
+// Up to the first crossing of threshold in the hit sum, each rounding error
+// in either sum is at most half the spacing at threshold. With at most n-1
+// additions per sum, reserving n spacings therefore covers both orders.
+// A positive cutoff is exact: n * spacing and the difference are multiples
+// of that spacing with at most 24 significant bits. For very large n or
+// f32::MAX we fall back to zero. The callback always sees the original test.
+fn pruning_cutoff(threshold: Score, n: usize) -> Score {
+    if n <= 2 || threshold <= 0.0 || !threshold.is_finite() {
+        return threshold;
+    }
+    let spacing = threshold.next_up() - threshold;
+    (threshold - n as Score * spacing).max(0.0)
+}
+
 /// Implements the WAND (Weak AND) algorithm for dynamic pruning
 /// described in the paper "Faster Top-k Document Retrieval Using Block-Max Indexes".
 /// Link: <http://engineering.nyu.edu/~suel/papers/bmw.pdf>
 pub fn block_wand(
     mut scorers: Vec<TermScorer>,
     mut threshold: Score,
+    ranges: impl Iterator<Item = Range<DocId>>,
     callback: &mut dyn FnMut(u32, Score) -> Score,
 ) {
     scorers.retain(|scorer| scorer.doc() < TERMINATED);
     if scorers.len() == 1 {
         let scorer = scorers.pop().unwrap();
-        return block_wand_single_scorer(scorer, threshold, callback);
+        return block_wand_single_scorer(scorer, threshold, ranges, callback);
     }
     let mut scorers: Vec<TermScorerWithMaxScore> = scorers
         .iter_mut()
-        .map(TermScorerWithMaxScore::from)
+        .enumerate()
+        .map(|(ordinal, scorer)| TermScorerWithMaxScore {
+            max_score: scorer.max_score(),
+            ordinal: ordinal as u32,
+            scorer,
+        })
         .collect();
-    // At this point we need to ensure that the scorers are sorted!
-    scorers.sort_by_key(|scorer| scorer.doc());
-    while let Some((before_pivot_len, pivot_len, pivot_doc)) =
-        find_pivot_doc(&scorers[..], threshold)
-    {
-        debug_assert!(scorers.iter().map(|scorer| scorer.doc()).is_sorted());
-        debug_assert_ne!(pivot_doc, TERMINATED);
-        debug_assert!(before_pivot_len < pivot_len);
-
-        let block_max_score_upperbound: Score = scorers[..pivot_len]
-            .iter_mut()
-            .map(|scorer| {
-                scorer.seek_block(pivot_doc);
-                scorer.block_max_score()
-            })
-            .sum();
-
-        // Beware after shallow advance, skip readers can be in advance compared to
-        // the segment posting lists.
-        //
-        // `block_segment_postings.load_block()` need to be called separately.
-        if block_max_score_upperbound <= threshold {
-            // Block max condition was not reached
-            // We could get away by simply advancing the scorers to DocId + 1 but it would
-            // be inefficient. The optimization requires proper explanation and was
-            // isolated in a different function.
-            block_max_was_too_low_advance_one_scorer(&mut scorers, pivot_len);
-            continue;
+    let mut cutoff = pruning_cutoff(threshold, scorers.len());
+    for range in ranges {
+        if range.start > 0 {
+            scorers.retain_mut(|s| s.doc() >= range.start || s.seek(range.start) != TERMINATED);
         }
+        scorers.sort_by_key(|scorer| scorer.doc());
+        loop {
+            let Some((before_pivot_len, pivot_len, pivot_doc)) = find_pivot_doc(&scorers, cutoff)
+            else {
+                // Global term bounds also rule out every later range.
+                return;
+            };
+            if pivot_doc >= range.end {
+                break;
+            }
+            debug_assert!(scorers.iter().map(|scorer| scorer.doc()).is_sorted());
+            debug_assert_ne!(pivot_doc, TERMINATED);
+            debug_assert!(before_pivot_len < pivot_len);
 
-        // Block max condition is observed.
-        //
-        // Let's try and advance all scorers before the pivot to the pivot.
-        if !align_scorers(&mut scorers, pivot_doc, before_pivot_len) {
-            // At least of the scorer does not contain the pivot.
+            let block_max_score_upperbound: Score = scorers[..pivot_len]
+                .iter_mut()
+                .map(|scorer| {
+                    scorer.seek_block(pivot_doc);
+                    scorer.block_max_score()
+                })
+                .sum();
+
+            // Beware after shallow advance, skip readers can be in advance compared to
+            // the segment posting lists.
             //
-            // Let's stop scoring this pivot and go through the pivot selection again.
-            // Note that the current pivot is not necessarily a bad candidate and it
-            // may be picked again.
-            continue;
-        }
+            // `block_segment_postings.load_block()` need to be called separately.
+            if block_max_score_upperbound <= cutoff {
+                // Block max condition was not reached
+                // We could get away by simply advancing the scorers to DocId + 1 but it would
+                // be inefficient. The optimization requires proper explanation and was
+                // isolated in a different function.
+                block_max_was_too_low_advance_one_scorer(&mut scorers, pivot_len);
+                continue;
+            }
 
-        // At this point, all scorers are positioned on the doc.
-        let score = scorers[..pivot_len]
-            .iter_mut()
-            .map(|scorer| scorer.score())
-            .sum();
+            // Block max condition is observed.
+            //
+            // Let's try and advance all scorers before the pivot to the pivot.
+            if !align_scorers(&mut scorers, pivot_doc, before_pivot_len) {
+                // At least of the scorer does not contain the pivot.
+                //
+                // Let's stop scoring this pivot and go through the pivot selection again.
+                // Note that the current pivot is not necessarily a bad candidate and it
+                // may be picked again.
+                continue;
+            }
 
-        if score > threshold {
-            threshold = callback(pivot_doc, score);
+            // All these scorers are on the same document. Sorting just this
+            // prefix preserves doc order and removes any dependence on the
+            // path to the pivot. Two summands are already commutative.
+            let matching = &mut scorers[..pivot_len];
+            if matching.len() > 2 {
+                matching.sort_unstable_by_key(|s| s.ordinal);
+            }
+            let score: Score = matching.iter_mut().map(|s| s.score()).sum();
+            if score > threshold {
+                threshold = callback(pivot_doc, score);
+                cutoff = pruning_cutoff(threshold, scorers.len());
+            }
+            // let's advance all of the scorers that are currently positioned on the pivot.
+            advance_all_scorers_on_pivot(&mut scorers, pivot_len);
         }
-        // let's advance all of the scorers that are currently positioned on the pivot.
-        advance_all_scorers_on_pivot(&mut scorers, pivot_len);
     }
 }
 
@@ -226,54 +263,57 @@ pub fn block_wand(
 pub fn block_wand_single_scorer(
     mut scorer: TermScorer,
     mut threshold: Score,
+    ranges: impl Iterator<Item = Range<DocId>>,
     callback: &mut dyn FnMut(u32, Score) -> Score,
 ) {
     let mut doc = scorer.doc();
-    loop {
-        // We position the scorer on a block that can reach
-        // the threshold.
-        while scorer.block_max_score() <= threshold {
-            let last_doc_in_block = scorer.last_doc_in_block();
-            if last_doc_in_block == TERMINATED {
-                return;
-            }
-            doc = last_doc_in_block + 1;
+    for range in ranges {
+        if doc < range.start {
+            doc = range.start;
             scorer.seek_block(doc);
         }
-        // Seek will effectively load that block.
-        doc = scorer.seek(doc);
-        if doc == TERMINATED {
-            break;
-        }
-        loop {
-            let score = scorer.score();
-            if score > threshold {
-                threshold = callback(doc, score);
+        'blocks: while doc < range.end {
+            // We position the scorer on a block that can reach
+            // the threshold.
+            while scorer.block_max_score() <= threshold {
+                let last_doc_in_block = scorer.last_doc_in_block();
+                if last_doc_in_block >= range.end - 1 {
+                    break 'blocks;
+                }
+                doc = last_doc_in_block + 1;
+                scorer.seek_block(doc);
             }
-            debug_assert!(doc <= scorer.last_doc_in_block());
-            if doc == scorer.last_doc_in_block() {
+            // Seek will effectively load that block.
+            doc = scorer.seek(doc);
+            if doc >= range.end {
                 break;
             }
-            doc = scorer.advance();
-            if doc == TERMINATED {
-                return;
+            loop {
+                let score = scorer.score();
+                if score > threshold {
+                    threshold = callback(doc, score);
+                }
+                debug_assert!(doc <= scorer.last_doc_in_block());
+                if doc == scorer.last_doc_in_block() {
+                    break;
+                }
+                doc = scorer.advance();
+                if doc >= range.end {
+                    break 'blocks;
+                }
+            }
+            doc += 1;
+            if doc < range.end {
+                scorer.seek_block(doc);
             }
         }
-        doc += 1;
-        scorer.seek_block(doc);
     }
 }
 
 struct TermScorerWithMaxScore<'a> {
     scorer: &'a mut TermScorer,
     max_score: Score,
-}
-
-impl<'a> From<&'a mut TermScorer> for TermScorerWithMaxScore<'a> {
-    fn from(scorer: &'a mut TermScorer) -> Self {
-        let max_score = scorer.max_score();
-        TermScorerWithMaxScore { scorer, max_score }
-    }
+    ordinal: u32,
 }
 
 impl Deref for TermScorerWithMaxScore<'_> {
@@ -352,9 +392,19 @@ mod tests {
 
         if term_scorers.len() == 1 {
             let scorer = term_scorers.pop().unwrap();
-            super::block_wand_single_scorer(scorer, Score::MIN, callback);
+            super::block_wand_single_scorer(
+                scorer,
+                Score::MIN,
+                std::iter::once(0..TERMINATED),
+                callback,
+            );
         } else {
-            super::block_wand(term_scorers, Score::MIN, callback);
+            super::block_wand(
+                term_scorers,
+                Score::MIN,
+                std::iter::once(0..TERMINATED),
+                callback,
+            );
         }
         checkpoints
     }
@@ -422,6 +472,124 @@ mod tests {
                 )
             })
             .boxed()
+    }
+
+    #[test]
+    fn test_union_clause_order_at_pruning_threshold() {
+        // The BM25 tf factor is 1/2 for these norms and frequencies.
+        let term = |score: f32, postings: &[(DocId, u32)]| {
+            let weight = Bm25Weight::new_without_explain(score / 1.1, 9.0);
+            TermScorer::create_for_test(postings, &[7; 3], weight)
+        };
+        let small = term(0.5 * f32::EPSILON, &[(2, 1)]);
+        let large = term(1.0, &[(0, 1), (2, 1)]);
+        // Clause order gives (half + half) + 1, one ULP above 1.
+        // Cursor order after doc 0 gives (1 + half) + half, exactly 1.
+        let scorers = vec![small.clone(), small, large];
+        let ranges = [0..1, 2..3];
+        for intervals in [std::slice::from_ref(&(0..3)), &ranges[..]] {
+            let mut hits = Vec::new();
+            super::block_wand(
+                scorers.clone(),
+                0.0,
+                intervals.iter().cloned(),
+                &mut |doc, score| {
+                    hits.push((doc, score.to_bits()));
+                    score
+                },
+            );
+            assert_eq!(
+                hits,
+                [(0, 1.0f32.to_bits()), (2, 1.0f32.next_up().to_bits())]
+            );
+        }
+    }
+
+    #[test]
+    fn test_union_stops_at_global_cutoff_across_ranges() {
+        let term = |doc, idf| {
+            let weight = Bm25Weight::new_without_explain(idf, 9.0);
+            TermScorer::create_for_test(&[(doc, 1)], &[7; 5], weight)
+        };
+        let scorers = vec![term(2, 10.0), term(4, 1.0)];
+        let mut ranges = [0..1, 2..3, 4..5].into_iter();
+        let mut hits = Vec::new();
+        super::block_wand(scorers, 0.0, &mut ranges, &mut |doc, score| {
+            hits.push(doc);
+            score
+        });
+        // The first pivot is beyond the first range. Once it scores, the
+        // remaining term cannot meet the threshold in any later range.
+        assert_eq!(hits, [2]);
+        assert_eq!(ranges.next(), Some(4..5));
+    }
+
+    #[test]
+    fn test_union_pruning_cutoff_extremes() {
+        for t in [0.0, f32::from_bits(1), f32::MIN_POSITIVE, 1.0, f32::MAX] {
+            assert_eq!(super::pruning_cutoff(t, 2), t);
+            assert_eq!(super::pruning_cutoff(t, 1 << 24), 0.0);
+        }
+        assert_eq!(super::pruning_cutoff(f32::INFINITY, 3), f32::INFINITY);
+        assert_eq!(super::pruning_cutoff(-1.0, 3), -1.0);
+    }
+
+    proptest! {
+        #[test]
+        fn test_union_cutoff_covers_reordered_sums(
+            bits in proptest::collection::vec(0u32..=f32::MAX.to_bits(), 3..64)
+        ) {
+            let terms = bits.iter().copied().map(f32::from_bits);
+            let score: f32 = terms.clone().sum();
+            let bound: f32 = terms.rev().sum();
+            // The largest threshold at which this document must be collected.
+            let threshold = score.next_down();
+            prop_assert!(bound > super::pruning_cutoff(threshold, bits.len()));
+        }
+
+        #[test]
+        fn test_union_ranges_match_exhaustive_clause_order(
+            (postings, norms) in gen_term_scorers(5)
+        ) {
+            // Repeat the input to also exercise full compressed blocks.
+            let stride = norms.len() as DocId;
+            let norms = norms.repeat(4);
+            let max_doc = norms.len();
+            let avg = norms.iter().sum::<u32>() as f32 / max_doc as f32;
+            let mut expected_scores = vec![0.0; max_doc];
+            let scorers: Vec<_> = postings.iter().map(|list| {
+                let docs: Vec<_> = (0..4).flat_map(|i| {
+                    list.iter().map(move |&(d, tf)| (d + i * stride, tf))
+                }).collect();
+                let weight = Bm25Weight::for_one_term(docs.len() as u64, max_doc as u64, avg);
+                let scorer = TermScorer::create_for_test(&docs, &norms, weight);
+                let mut cursor = scorer.clone();
+                while cursor.doc() != TERMINATED {
+                    expected_scores[cursor.doc() as usize] += cursor.score();
+                    cursor.advance();
+                }
+                scorer
+            }).collect();
+            let ranges: Vec<_> = (0..max_doc as u32)
+                .step_by(7)
+                .map(|d| d..(d + 4).min(max_doc as u32))
+                .collect();
+            let mut expected = Vec::new();
+            let mut threshold = 0.0;
+            for doc in ranges.iter().cloned().flatten() {
+                let score = expected_scores[doc as usize];
+                if score > threshold {
+                    expected.push((doc, score.to_bits()));
+                    threshold = score.next_down();
+                }
+            }
+            let mut actual = Vec::new();
+            super::block_wand(scorers, 0.0, ranges.into_iter(), &mut |doc, score| {
+                actual.push((doc, score.to_bits()));
+                score.next_down()
+            });
+            prop_assert_eq!(actual, expected);
+        }
     }
 
     fn test_block_wand_aux(posting_lists: &[Vec<(DocId, u32)>], fieldnorms: &[u32]) {
