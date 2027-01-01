@@ -17,7 +17,7 @@ use crate::aggregation::intermediate_agg_result::{
     IntermediateRangeBucketEntry, IntermediateRangeBucketResult,
 };
 use crate::aggregation::segment_agg_result::{BucketIdProvider, SegmentAggregationCollector};
-use crate::aggregation::value_source::{DocValues, ValueSource};
+use crate::aggregation::value_source::ValueSource;
 use crate::aggregation::*;
 use crate::TantivyError;
 
@@ -36,6 +36,25 @@ pub(crate) struct RangeAggReqData {
 }
 
 impl RangeAggReqData {
+    fn is_missing(&self) -> bool {
+        self.accessor.column_type() == ColumnType::U64
+            && self
+                .accessor
+                .as_physical_column()
+                .is_some_and(|col| matches!(col.index, columnar::ColumnIndex::Empty { .. }))
+    }
+
+    fn range_type(&self) -> ColumnType {
+        // An absent path has no column type. Keep the request's f64 bounds
+        // until a typed segment supplies the buckets at merge time. Converting
+        // to the empty U64 placeholder can collapse distinct ranges.
+        if self.is_missing() {
+            ColumnType::F64
+        } else {
+            self.accessor.column_type()
+        }
+    }
+
     /// Estimate the memory consumption of this struct in bytes.
     pub fn get_memory_consumption(&self) -> usize {
         std::mem::size_of::<Self>()
@@ -44,8 +63,9 @@ impl RangeAggReqData {
 
 /// Provide user-defined buckets to aggregate on.
 ///
-/// Two special buckets will automatically be created to cover the whole range of values.
-/// The provided buckets have to be continuous.
+/// Buckets are added automatically to cover gaps and values outside the requested ranges.
+/// Ranges may overlap. Each document contributes once to every matching bucket, even
+/// when several of its values fall in that bucket.
 /// During the aggregation, the values extracted from the fast_field `field` will be checked
 /// against each bucket range. Note that this aggregation includes the from value and excludes the
 /// to value for each range.
@@ -60,7 +80,7 @@ impl RangeAggReqData {
 /// `DistributedAggregationCollector`.
 ///
 /// # Limitations/Compatibility
-/// Overlapping ranges are not yet supported.
+/// Ranges must have distinct bounds after conversion to the field type.
 ///
 /// # Request JSON Format
 /// ```json
@@ -137,14 +157,10 @@ impl From<Range<f64>> for RangeAggregationRange {
 pub(crate) struct InternalRangeAggregationRange {
     /// Custom key for the range bucket
     key: Option<String>,
+    // A generated gap can end at MAX without including MAX.
+    open_end: bool,
     /// `u64` range value
     range: Range<u64>,
-}
-
-impl From<Range<u64>> for InternalRangeAggregationRange {
-    fn from(range: Range<u64>) -> Self {
-        InternalRangeAggregationRange { key: None, range }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -153,12 +169,21 @@ pub(crate) struct SegmentRangeAndBucketEntry {
     bucket: SegmentRangeBucketEntry,
 }
 
+impl SegmentRangeAndBucketEntry {
+    #[inline]
+    fn contains(&self, val: u64) -> bool {
+        self.range.start <= val && (val < self.range.end || self.bucket.to.is_none())
+    }
+}
+
 /// The collector puts values from the fast field into the correct buckets and does a conversion to
 /// the correct datatype.
 pub struct SegmentRangeCollector<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> {
     /// The buckets containing the aggregation data.
     /// One for each ParentBucketId
     parent_buckets: Vec<Vec<SegmentRangeAndBucketEntry>>,
+    // Only for overlapping ranges. All parents share the same range boundaries.
+    prefix_max_ends: Vec<u64>,
     pub(crate) req_data: RangeAggReqData,
     sub_agg: Option<BufferedSubAggs<B>>,
     /// Here things get a bit weird. We need to assign unique bucket ids across all
@@ -240,7 +265,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         parent_bucket_id: BucketId,
     ) -> crate::Result<()> {
         self.prepare_max_bucket(parent_bucket_id, agg_data)?;
-        let field_type = self.req_data.accessor.column_type();
+        let field_type = self.req_data.range_type();
         let name = self.req_data.name.to_string();
 
         let buckets = std::mem::take(&mut self.parent_buckets[parent_bucket_id as usize]);
@@ -265,7 +290,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
 
         let bucket = IntermediateBucketResult::Range(IntermediateRangeBucketResult {
             buckets,
-            column_type: Some(field_type),
+            column_type: (!self.req_data.is_missing()).then_some(field_type),
         });
 
         results.push(name, IntermediateAggregationResult::Bucket(bucket))?;
@@ -280,7 +305,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
-        let block: DocValues = self
+        let block = self
             .req_data
             .accessor
             .load_block(docs, &mut agg_data.value_source_buffers)
@@ -290,20 +315,53 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
 
         // Known single-valued sources compile out deduplication; otherwise check the loaded batch.
         let multivalued = SOURCE_CONTAINS_MULTIVALUES && block.is_multivalued();
-        let mut previous = None;
-        for (doc, val) in block.iter() {
-            let bucket_pos = get_bucket_pos(val, buckets);
-            if multivalued {
-                // `DocValues` makes equal range hits consecutive within each document.
-                if previous == Some((doc, bucket_pos)) {
-                    continue;
-                }
-                previous = Some((doc, bucket_pos));
-            }
-            let bucket = &mut buckets[bucket_pos];
-            bucket.bucket.doc_count += 1;
+        let mut record = |entry: &mut SegmentRangeAndBucketEntry, doc| {
+            entry.bucket.doc_count += 1;
             if let Some(sub_agg) = self.sub_agg.as_mut() {
-                sub_agg.push(bucket.bucket.bucket_id, doc);
+                sub_agg.push(entry.bucket.bucket_id, doc);
+            }
+        };
+        if self.prefix_max_ends.is_empty() {
+            // Disjoint ranges need only one lookup per value.
+            let mut previous = None;
+            for (doc, val) in block.iter() {
+                let pos = get_bucket_pos(val, buckets);
+                if multivalued {
+                    if previous == Some((doc, pos)) {
+                        continue;
+                    }
+                    previous = Some((doc, pos));
+                }
+                record(&mut buckets[pos], doc);
+            }
+        } else {
+            let mut previous = None;
+            for (doc, val) in block.iter() {
+                // Skip the prefix that has already ended, and stop at the first
+                // range that has not started yet. Nested ranges can end in any order.
+                // MAX may be open. Check exact membership below.
+                let first = self
+                    .prefix_max_ends
+                    .partition_point(|&end| end != u64::MAX && val >= end);
+                for entry in &mut buckets[first..] {
+                    if entry.range.start > val {
+                        break;
+                    }
+                    if !entry.contains(val) {
+                        continue;
+                    }
+                    // Values are sorted within a document except for pairs. In
+                    // either case a repeat hit also contains the preceding value.
+                    if multivalued
+                        && previous.is_some_and(|(prev_doc, prev_val)| {
+                            prev_doc == doc && entry.contains(prev_val)
+                        })
+                    {
+                        continue;
+                    }
+                    record(entry, doc);
+                }
+                previous = Some((doc, val));
             }
         }
 
@@ -384,6 +442,7 @@ fn build_range_collector_with_cardinality<const SOURCE_CONTAINS_MULTIVALUES: boo
             sub_agg: sub_agg.map(LowCardBufferedSubAggs::new),
             req_data,
             parent_buckets: Vec::new(),
+            prefix_max_ends: Vec::new(),
             bucket_id_provider: BucketIdProvider::default(),
             limits: agg_data.context.limits.clone(),
         }))
@@ -395,6 +454,7 @@ fn build_range_collector_with_cardinality<const SOURCE_CONTAINS_MULTIVALUES: boo
             sub_agg: sub_agg.map(BufferedSubAggs::new),
             req_data,
             parent_buckets: Vec::new(),
+            prefix_max_ends: Vec::new(),
             bucket_id_provider: BucketIdProvider::default(),
             limits: agg_data.context.limits.clone(),
         }))
@@ -406,7 +466,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool>
 {
     pub(crate) fn create_new_buckets(&mut self) -> crate::Result<Vec<SegmentRangeAndBucketEntry>> {
         let req_data = &self.req_data;
-        let field_type = req_data.accessor.column_type();
+        let field_type = req_data.range_type();
         // The range input on the request is f64.
         // We need to convert to u64 ranges, because we read the values as u64.
         // The mapping from the conversion is monotonic so ordering is preserved.
@@ -419,7 +479,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool>
                     .clone()
                     .map(|key| Ok(Key::Str(key)))
                     .unwrap_or_else(|| range_to_key(&range.range, &field_type))?;
-                let to = if range.range.end == u64::MAX {
+                let to = if range.open_end {
                     None
                 } else {
                     Some(f64_from_fastfield_u64(range.range.end, field_type))
@@ -444,18 +504,36 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool>
             })
             .collect::<crate::Result<_>>()?;
 
+        if self.parent_buckets.is_empty()
+            && buckets.windows(2).any(|pair| {
+                pair[0].range.end > pair[1].range.start
+                    || pair[0].range.start == pair[1].range.start
+            })
+        {
+            self.limits
+                .add_memory_consumed((buckets.len() * std::mem::size_of::<u64>()) as u64)?;
+            let mut end = u64::MIN;
+            self.prefix_max_ends = buckets
+                .iter()
+                .map(|entry| {
+                    end = end.max(entry.range.end);
+                    end
+                })
+                .collect();
+        }
         self.limits.add_memory_consumed(
             buckets.len() as u64 * std::mem::size_of::<SegmentRangeAndBucketEntry>() as u64,
         )?;
         Ok(buckets)
     }
 }
+
 #[inline]
 fn get_bucket_pos(val: u64, buckets: &[SegmentRangeAndBucketEntry]) -> usize {
     let pos = buckets
         .binary_search_by_key(&val, |probe| probe.range.start)
         .unwrap_or_else(|pos| pos - 1);
-    debug_assert!(buckets[pos].range.contains(&val));
+    debug_assert!(buckets[pos].contains(val));
     pos
 }
 
@@ -491,6 +569,7 @@ fn to_u64_range(
 
     Ok(InternalRangeAggregationRange {
         key: range.key.clone(),
+        open_end: end == u64::MAX,
         range: start..end,
     })
 }
@@ -506,39 +585,44 @@ fn extend_validate_ranges(
         .map(|range| to_u64_range(range, field_type))
         .collect::<crate::Result<Vec<_>>>()?;
 
-    converted_buckets.sort_by_key(|bucket| bucket.range.start);
-    if converted_buckets[0].range.start != u64::MIN {
-        converted_buckets.insert(0, (u64::MIN..converted_buckets[0].range.start).into());
+    converted_buckets.sort_by_key(|bucket| (bucket.range.start, bucket.range.end));
+    // Intermediate results are merged by bounds, even if a custom key is supplied.
+    if converted_buckets
+        .windows(2)
+        .any(|pair| pair[0].range == pair[1].range)
+    {
+        return Err(TantivyError::InvalidArgument(
+            "Duplicate range bounds".to_string(),
+        ));
     }
 
-    if converted_buckets[converted_buckets.len() - 1].range.end != u64::MAX {
-        converted_buckets
-            .push((converted_buckets[converted_buckets.len() - 1].range.end..u64::MAX).into());
-    }
-
-    // fill up holes in the ranges
-    let find_hole = |converted_buckets: &[InternalRangeAggregationRange]| {
-        for (pos, ranges) in converted_buckets.windows(2).enumerate() {
-            if ranges[0].range.end > ranges[1].range.start {
-                return Err(TantivyError::InvalidArgument(format!(
-                    "Overlapping ranges not supported range {:?}, range+1 {:?}",
-                    ranges[0], ranges[1]
-                )));
-            }
-            if ranges[0].range.end != ranges[1].range.start {
-                return Ok(Some(pos));
-            }
+    let mut extended = Vec::with_capacity(converted_buckets.len() + 2);
+    let mut covered_end = u64::MIN;
+    for bucket in converted_buckets {
+        if bucket.range.start > bucket.range.end {
+            return Err(TantivyError::InvalidArgument(
+                "Range start exceeds its end".to_string(),
+            ));
         }
-        Ok(None)
-    };
-
-    while let Some(hole_pos) = find_hole(&converted_buckets)? {
-        let new_range =
-            converted_buckets[hole_pos].range.end..converted_buckets[hole_pos + 1].range.start;
-        converted_buckets.insert(hole_pos + 1, new_range.into());
+        if covered_end < bucket.range.start {
+            extended.push(InternalRangeAggregationRange {
+                key: None,
+                open_end: false,
+                range: covered_end..bucket.range.start,
+            });
+        }
+        // An inner range must not create a gap inside an enclosing range.
+        covered_end = covered_end.max(bucket.range.end);
+        extended.push(bucket);
     }
-
-    Ok(converted_buckets)
+    if covered_end < u64::MAX {
+        extended.push(InternalRangeAggregationRange {
+            key: None,
+            open_end: true,
+            range: covered_end..u64::MAX,
+        });
+    }
+    Ok(extended)
 }
 
 pub(crate) fn range_to_string(
@@ -600,7 +684,7 @@ mod tests {
                     .map(|key| Ok(Key::Str(key)))
                     .unwrap_or_else(|| range_to_key(&range.range, &field_type))
                     .expect("unexpected error in range_to_key");
-                let to = if range.range.end == u64::MAX {
+                let to = if range.open_end {
                     None
                 } else {
                     Some(f64_from_fastfield_u64(range.range.end, field_type))
@@ -622,6 +706,308 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn maximum_value_belongs_to_tail_not_gap() -> crate::Result<()> {
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        let mut schema = Schema::builder();
+        let value = schema.add_u64_field("value", FAST);
+        let score = schema.add_u64_field("score", FAST);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+        writer.add_document(doc!(value => u64::MAX, score => 7u64))?;
+        writer.add_document(doc!(value => u64::MAX, value => 20u64, score => 3u64))?;
+        writer.commit()?;
+
+        for start in [10, 5] {
+            let request = serde_json::from_value(json!({
+                "windows": {
+                    "range": {"field": "value", "ranges": [
+                        {"to": 10}, {"from": start, "to": 20}, {"from": u64::MAX as f64}
+                    ]},
+                    "aggs": {"total": {"sum": {"field": "score"}}}
+                }
+            }))?;
+            let result = exec_request(request, &index)?;
+            let buckets = result["windows"]["buckets"].as_array().unwrap();
+            assert_eq!(buckets.len(), 4);
+            assert_eq!(buckets[2]["to"], u64::MAX as f64);
+            assert_eq!(buckets[2]["doc_count"], 1, "{buckets:?}");
+            assert_eq!(buckets[2]["total"]["value"], 3.0);
+            assert_eq!(buckets[3]["doc_count"], 2);
+            assert_eq!(buckets[3]["total"]["value"], 10.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_ranges_with_open_ends() -> crate::Result<()> {
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        let mut schema = Schema::builder();
+        let value = schema.add_u64_field("value", FAST);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+        writer.add_document(doc!(value => 10u64))?;
+        writer.add_document(doc!(value => 20u64))?;
+        writer.add_document(doc!(value => u64::MAX, value => 30u64))?;
+        writer.commit()?;
+        let request = serde_json::from_value(json!({
+            "windows": {"range": {"field": "value", "ranges": [
+                {"from": 30}, {"from": 10}, {"from": 20}
+            ]}}
+        }))?;
+        let result = exec_request(request, &index)?;
+        let buckets = result["windows"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 4);
+        for (bucket, expected) in buckets.iter().zip([0, 3, 2, 1]) {
+            assert_eq!(bucket["doc_count"], expected);
+        }
+
+        // Buckets with the same start are ordered by end after merging.
+        let request = serde_json::from_value(json!({
+            "windows": {"range": {"field": "value", "ranges": [
+                {"to": 30}, {"to": 10}, {"to": 20}
+            ]}}
+        }))?;
+        let result = exec_request(request, &index)?;
+        let buckets = result["windows"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 4);
+        for (bucket, expected) in buckets.iter().zip([0, 1, 2, 1]) {
+            assert_eq!(bucket["doc_count"], expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_ranges_with_a_missing_path() -> crate::Result<()> {
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        let mut schema = Schema::builder();
+        let data = schema.add_json_field("data", FAST);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+        writer.add_document(doc!(data => json!({"other": 1})))?;
+        writer.commit()?;
+        let request = json!({"values": {"range": {"field": "data.value", "ranges": [
+            {"from": 0.0, "to": 0.1},
+            {"from": 0.1, "to": 0.2},
+            {"from": 0.0, "to": 0.2}
+        ]}}});
+        let empty = exec_request(serde_json::from_value(request.clone())?, &index)?;
+        let buckets = empty["values"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 5);
+        assert!(buckets.iter().all(|bucket| bucket["doc_count"] == 0));
+
+        writer.add_document(doc!(data => json!({"value": 0.15})))?;
+        writer.commit()?;
+        assert_eq!(index.searchable_segment_ids()?.len(), 2);
+        let result = exec_request(serde_json::from_value(request)?, &index)?;
+        let buckets = result["values"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 5);
+        assert_eq!(buckets[1]["key"], "0-0.1");
+        assert_eq!(buckets[1]["doc_count"], 0);
+        assert_eq!(buckets[2]["key"], "0-0.2");
+        assert_eq!(buckets[2]["doc_count"], 1);
+        assert_eq!(buckets[3]["key"], "0.1-0.2");
+        assert_eq!(buckets[3]["doc_count"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_path_preserves_float_range_bounds() -> crate::Result<()> {
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        let mut schema = Schema::builder();
+        let data = schema.add_json_field("data", FAST);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+        writer.add_document(doc!(data => json!({"other": 1})))?;
+        writer.commit()?;
+
+        let large = json!([{"from": 1e20, "to": 2e20}, {"from": 2e20, "to": 3e20}]);
+        let boundary = json!([{"to": u64::MAX as f64}, {"from": u64::MAX as f64}]);
+        let zero = json!([{"to": 1.0}, {"from": 0.0, "to": 1.0}]);
+        let aggregate = |ranges: &Value| -> crate::Result<_> {
+            let request = json!({"values": {"range": {"field": "data.value", "ranges": ranges}}});
+            let result = exec_request(serde_json::from_value(request)?, &index)?;
+            Ok(result["values"]["buckets"].as_array().unwrap().clone())
+        };
+        let empty = aggregate(&large)?;
+        assert_eq!(empty.len(), 4);
+        assert!(empty.iter().all(|bucket| bucket["doc_count"] == 0));
+        assert_eq!(aggregate(&boundary)?[0]["to"], u64::MAX as f64);
+        assert_eq!(aggregate(&zero)?[1]["from"], 0.0);
+
+        for value in [0.5, 1.5e20, 2.5e20] {
+            writer.add_document(doc!(data => json!({"value": value})))?;
+        }
+        writer.commit()?;
+        assert_eq!(index.searchable_segment_ids()?.len(), 2);
+        let buckets = aggregate(&large)?;
+        assert_eq!(buckets[1]["doc_count"], 1);
+        assert_eq!(buckets[2]["doc_count"], 1);
+        assert_eq!(aggregate(&boundary)?[1]["doc_count"], 2);
+        let buckets = aggregate(&zero)?;
+        assert_eq!(buckets[0]["doc_count"], 1);
+        assert_eq!(buckets[1]["doc_count"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_path_preserves_integer_range_buckets() -> crate::Result<()> {
+        use crate::aggregation::DistributedAggregationCollector;
+        use crate::query::AllQuery;
+        use crate::schema::{Schema, FAST, STRING};
+        use crate::Index;
+
+        let request: Aggregations = serde_json::from_value(json!({"values": {
+            "range": {"field": "data.value", "keyed": true, "ranges": [
+                {"from": 1, "to": 3, "key": "exact"},
+                {"from": 1.5, "to": 4.5, "key": "hit"}
+            ]},
+            "aggs": {
+                "total": {"sum": {"field": "score"}},
+                "tags": {"terms": {"field": "tag", "min_doc_count": 0}}
+            }
+        }}))?;
+        let collector =
+            DistributedAggregationCollector::from_aggs(request.clone(), Default::default());
+        let collect = |docs: &[(Value, &str)]| -> crate::Result<_> {
+            let mut schema = Schema::builder();
+            let data = schema.add_json_field("data", FAST);
+            let tag = schema.add_text_field("tag", STRING | FAST);
+            let score = schema.add_u64_field("score", FAST);
+            let index = Index::create_in_ram(schema.build());
+            let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+            for (object, name) in docs {
+                writer.add_document(doc!(data => object.clone(), tag => *name, score => 7u64))?;
+            }
+            writer.commit()?;
+            index.reader()?.searcher().search(&AllQuery, &collector)
+        };
+        let values = [(json!({"value": 2}), "b"), (json!({"other": 2}), "a")];
+        let present = collect(&values[..1])?;
+        let missing = collect(&values[1..])?;
+        // Splitting the documents across segments must preserve the term
+        // dictionary even when converting the bounds changes the bucket keys.
+        let expected = serde_json::to_value(
+            collect(&values)?.into_final_result(request.clone(), Default::default())?,
+        )?;
+        let hit = &expected["values"]["buckets"]["hit"];
+        assert_eq!(hit["doc_count"], 1);
+        assert_eq!(hit["total"]["value"], 7.0);
+        assert_eq!(
+            hit["tags"]["buckets"],
+            json!([
+                {"key": "b", "doc_count": 1},
+                {"key": "a", "doc_count": 0}
+            ])
+        );
+        for (mut left, right) in [(missing.clone(), present.clone()), (present, missing)] {
+            left.merge_fruits(right)?;
+            let actual = left.into_final_result(request.clone(), Default::default())?;
+            assert_eq!(serde_json::to_value(actual)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_and_reversed_range_bounds_are_rejected() {
+        let ranges = [(10.0..20.0).into(), (10.0..20.0).into()];
+        assert!(extend_validate_ranges(&ranges, &ColumnType::U64).is_err());
+        let reversed = RangeAggregationRange {
+            key: None,
+            from: Some(20.0),
+            to: Some(10.0),
+        };
+        assert!(extend_validate_ranges(&[reversed], &ColumnType::U64).is_err());
+    }
+
+    #[test]
+    fn overlapping_ranges_count_each_document_once_per_bucket() -> crate::Result<()> {
+        use crate::schema::{Schema, FAST};
+        use crate::Index;
+
+        let mut schema = Schema::builder();
+        let value = schema.add_u64_field("value", FAST);
+        let score = schema.add_u64_field("score", FAST);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+        let rows: &[&[u64]] = &[
+            &[0],
+            &[10],
+            &[15],
+            &[20],
+            &[30],
+            &[40],
+            &[50],
+            &[60],
+            &[19, 11],
+            &[31, 11],
+            &[15, 10, 15, 25],
+            &[],
+        ];
+        for (i, values) in rows.iter().enumerate() {
+            let mut document = doc!(score => i as u64 + 1);
+            for &val in *values {
+                document.add_u64(value, val);
+            }
+            writer.add_document(document)?;
+            if i == 7 {
+                writer.commit()?;
+            }
+        }
+        writer.commit()?;
+
+        for nested in [false, true] {
+            let mut request = json!({"ranges": {
+                "range": {"field": "value", "keyed": true, "ranges": [
+                    {"from": 15, "to": 30, "key": "crossing"},
+                    {"from": 10, "to": 40, "key": "outer"},
+                    {"from": 10, "to": 20, "key": "inner"},
+                    {"from": 30, "to": 40, "key": "last"},
+                    {"from": 50, "key": "tail"}
+                ]},
+                "aggs": {"score": {"sum": {"field": "score"}}}
+            }});
+            if nested {
+                request = json!({"parent": {"filter": "*", "aggs": request}});
+            }
+            let result = exec_request(serde_json::from_value(request)?, &index)?;
+            let result = if nested { &result["parent"] } else { &result };
+            let buckets = result["ranges"]["buckets"].as_object().unwrap();
+            assert_eq!(buckets.len(), 7);
+            for (key, range) in [
+                ("*-10", 0..10),
+                ("outer", 10..40),
+                ("inner", 10..20),
+                ("crossing", 15..30),
+                ("last", 30..40),
+                ("40-50", 40..50),
+                ("tail", 50..u64::MAX),
+            ] {
+                let docs: Vec<_> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, values)| values.iter().any(|v| range.contains(v)))
+                    .map(|(i, _)| i as u64 + 1)
+                    .collect();
+                assert_eq!(buckets[key]["doc_count"], docs.len() as u64, "{key}");
+                assert_eq!(
+                    buckets[key]["score"]["value"],
+                    docs.iter().sum::<u64>() as f64,
+                    "{key}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

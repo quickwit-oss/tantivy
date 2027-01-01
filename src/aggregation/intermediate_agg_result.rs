@@ -679,6 +679,11 @@ impl IntermediateBucketResult {
                     left.from
                         .unwrap_or(f64::MIN)
                         .total_cmp(&right.from.unwrap_or(f64::MIN))
+                        .then_with(|| {
+                            left.to
+                                .unwrap_or(f64::MAX)
+                                .total_cmp(&right.to.unwrap_or(f64::MAX))
+                        })
                 });
 
                 let is_keyed = req
@@ -832,7 +837,7 @@ impl IntermediateBucketResult {
                 IntermediateBucketResult::Range(range_res_left),
                 IntermediateBucketResult::Range(range_res_right),
             ) => {
-                merge_maps(&mut range_res_left.buckets, range_res_right.buckets)?;
+                range_res_left.merge(range_res_right)?;
             }
             (
                 IntermediateBucketResult::Histogram {
@@ -921,6 +926,36 @@ impl IntermediateBucketResult {
 pub struct IntermediateRangeBucketResult {
     pub(crate) buckets: FxHashMap<SerializedKey, IntermediateRangeBucketEntry>,
     pub(crate) column_type: Option<ColumnType>,
+}
+
+impl IntermediateRangeBucketResult {
+    fn merge(&mut self, mut other: Self) -> crate::Result<()> {
+        if self.column_type.is_some() == other.column_type.is_some() {
+            return merge_maps(&mut self.buckets, other.buckets);
+        }
+
+        // Keep the typed bounds. Converting the request to the column type
+        // can change both the keys and the number of gaps between ranges.
+        if self.column_type.is_none() {
+            std::mem::swap(self, &mut other);
+        }
+
+        // Without the field every bucket collected the same empty document
+        // set. Its children can still contribute dictionary terms with
+        // min_doc_count = 0. Reuse those results once per typed bucket.
+        let mut children = other
+            .buckets
+            .into_values()
+            .map(|bucket| bucket.sub_aggregation_res);
+        if let Some(empty) = children.next() {
+            for bucket in self.buckets.values_mut() {
+                bucket
+                    .sub_aggregation_res
+                    .merge_fruits(children.next().unwrap_or_else(|| empty.clone()))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
