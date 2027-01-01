@@ -91,6 +91,44 @@ fn test_dataframe_writer_u64_multivalued() {
     assert_eq!(divisor_col.num_docs(), 7);
 }
 
+proptest! {
+    #[test]
+    fn test_get_docids_for_value_range(
+        docs in prop::collection::vec(prop::collection::vec(1i64..=16, 0..=3), 1..=32),
+        a in any::<prop::sample::Index>(),
+        b in any::<prop::sample::Index>(),
+        lo in -1i64..=66,
+        hi in -1i64..=66,
+    ) {
+        let mut writer = ColumnarWriter::default();
+        writer.record_column_type("score", ColumnType::I64, false);
+        for (doc_id, values) in docs.iter().enumerate() {
+            for &value in values {
+                // Leave gaps so query bounds need not be representable in the packed column.
+                writer.record_numerical(doc_id as u32, "score", value * 4);
+            }
+        }
+        let mut bytes = Vec::new();
+        writer.serialize(docs.len() as u32, None, &mut bytes).unwrap();
+        let reader = ColumnarReader::open(bytes).unwrap();
+        let DynamicColumn::I64(column) = reader.read_columns("score").unwrap()[0].open().unwrap() else {
+            panic!();
+        };
+
+        let a = a.index(docs.len() + 1) as u32;
+        let b = b.index(docs.len() + 1) as u32;
+        let selected = a.min(b)..a.max(b);
+        for range in [0..=3, lo.min(hi)..=lo.max(hi)] {
+            let expected: Vec<u32> = selected.clone()
+                .filter(|&doc| docs[doc as usize].iter().any(|&v| range.contains(&(v * 4))))
+                .collect();
+            let mut actual = Vec::new();
+            column.get_docids_for_value_range(range.clone(), selected.clone(), &mut actual);
+            prop_assert_eq!(actual, expected, "range {:?}, docs {:?}", range, selected);
+        }
+    }
+}
+
 #[test]
 fn test_dataframe_writer_ip_addr() {
     let mut dataframe_writer = ColumnarWriter::default();

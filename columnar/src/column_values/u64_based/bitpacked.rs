@@ -41,11 +41,11 @@ fn transform_range_before_linear_transformation(
     if range.is_empty() {
         return None;
     }
-    let shifted_range =
-        range.start().saturating_sub(stats.min_value)..=range.end().saturating_sub(stats.min_value);
-    let start_before_gcd_multiplication: u64 = div_ceil(*shifted_range.start(), stats.gcd);
-    let end_before_gcd_multiplication: u64 = *shifted_range.end() / stats.gcd;
-    Some(start_before_gcd_multiplication..=end_before_gcd_multiplication)
+    // Only the lower bound may be clamped. Clamping the upper bound to zero
+    // would match the minimum value for ranges entirely below the column.
+    let start = range.start().saturating_sub(stats.min_value);
+    let end = range.end().checked_sub(stats.min_value)?;
+    Some(div_ceil(start, stats.gcd)..=end / stats.gcd)
 }
 
 impl<const NUM_BITS: u8> BitpackedReader<NUM_BITS> {
