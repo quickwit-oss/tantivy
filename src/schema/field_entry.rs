@@ -46,6 +46,11 @@ impl FieldEntry {
         Self::new(field_name, FieldType::TieBreaker)
     }
 
+    /// Creates a generated dense UUID field entry.
+    pub fn new_dense_uuid(field_name: String) -> FieldEntry {
+        Self::new(field_name, FieldType::DenseUuid)
+    }
+
     /// Creates a new i64 field entry.
     pub fn new_i64(field_name: String, int_options: NumericOptions) -> FieldEntry {
         Self::new(field_name, FieldType::I64(int_options))
@@ -140,6 +145,7 @@ impl FieldEntry {
             FieldType::Bytes(ref options) => options.is_stored(),
             FieldType::JsonObject(ref options) => options.is_stored(),
             FieldType::IpAddr(ref options) => options.is_stored(),
+            FieldType::DenseUuid => true,
             FieldType::TieBreaker | FieldType::Custom(_) => false,
         }
     }

@@ -28,6 +28,8 @@ pub enum SegmentComponent {
     /// Bitset describing which document of the segment is alive.
     /// (It was representing deleted docs but changed to represent alive docs from v0.17)
     Delete,
+    /// Dense 128-bit UUID ranges for generated `DenseUuid` fields.
+    DenseUuid,
     /// A custom component defined by a [`SegmentPlugin`](crate::SegmentPlugin).
     /// The string is the file extension for this component.
     Custom(String),
@@ -46,6 +48,7 @@ impl TryFrom<&str> for SegmentComponent {
             "fast" => Ok(SegmentComponent::FastFields),
             "fieldnorm" => Ok(SegmentComponent::FieldNorms),
             "del" => Ok(SegmentComponent::Delete),
+            "uuid" => Ok(SegmentComponent::DenseUuid),
             other => Ok(SegmentComponent::Custom(other.to_string())),
         }
     }
@@ -62,6 +65,7 @@ impl Display for SegmentComponent {
             SegmentComponent::Store => write!(f, "store"),
             SegmentComponent::TempStore => write!(f, "temp"),
             SegmentComponent::Delete => write!(f, "del"),
+            SegmentComponent::DenseUuid => write!(f, "uuid"),
             SegmentComponent::Custom(ext) => write!(f, "{ext}"),
         }
     }

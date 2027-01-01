@@ -7,6 +7,7 @@ use common::{ByteCount, HasLen};
 use fnv::FnvHashMap;
 use itertools::Itertools;
 
+use crate::dense_uuid::{deserialize_dense_uuids, DenseUuidRanges};
 use crate::directory::error::OpenReadError;
 use crate::directory::{CompositeFile, Directory, FileSlice};
 use crate::error::DataCorruption;
@@ -48,6 +49,7 @@ pub struct SegmentReader {
     fieldnorm_readers: FieldNormReaders,
 
     store_file: FileSlice,
+    dense_uuids: Arc<[(Field, Arc<DenseUuidRanges>)]>,
     alive_bitset_opt: Option<AliveBitSet>,
     schema: Schema,
 }
@@ -144,7 +146,19 @@ impl SegmentReader {
     /// `cache_num_blocks` sets the number of decompressed blocks to be cached in an LRU.
     /// The size of blocks is configurable, this should be reflexted in the
     pub fn get_store_reader(&self, cache_num_blocks: usize) -> io::Result<StoreReader> {
-        StoreReader::open(self.store_file.clone(), cache_num_blocks)
+        StoreReader::open_with_dense_uuids(
+            self.store_file.clone(),
+            cache_num_blocks,
+            Arc::clone(&self.dense_uuids),
+        )
+    }
+
+    /// Returns the `DenseUuidRanges` for `field`, if present in this segment.
+    pub fn dense_uuid_ranges(&self, field: Field) -> Option<&Arc<DenseUuidRanges>> {
+        self.dense_uuids
+            .iter()
+            .find(|(f, _)| *f == field)
+            .map(|(_, ranges)| ranges)
     }
 
     /// Open a new segment for reading.
@@ -175,8 +189,22 @@ impl SegmentReader {
 
         let schema = segment.schema();
 
+        let dense_uuids: Arc<[(Field, Arc<DenseUuidRanges>)]> =
+            match segment.open_read(SegmentComponent::DenseUuid) {
+                Ok(file) => {
+                    let bytes = file.read_bytes()?;
+                    Arc::from(deserialize_dense_uuids(&mut bytes.as_slice())?)
+                }
+                Err(OpenReadError::FileDoesNotExist(_)) => Arc::from([]),
+                Err(open_read_error) => return Err(open_read_error.into()),
+            };
+
         let fast_fields_data = segment.open_read(SegmentComponent::FastFields)?;
-        let fast_fields_readers = FastFieldReaders::open(fast_fields_data, schema.clone())?;
+        let fast_fields_readers = FastFieldReaders::open_with_dense_uuids(
+            fast_fields_data,
+            schema.clone(),
+            Arc::clone(&dense_uuids),
+        )?;
         let fieldnorm_data = segment.open_read(SegmentComponent::FieldNorms)?;
         let fieldnorm_readers = FieldNormReaders::open(fieldnorm_data)?;
 
@@ -208,6 +236,7 @@ impl SegmentReader {
             segment_id: segment.id(),
             delete_opstamp: segment.meta().delete_opstamp(),
             store_file,
+            dense_uuids,
             alive_bitset_opt,
             positions_composite,
             schema,
@@ -497,6 +526,7 @@ impl SegmentReader {
             SegmentComponent::FastFields => ".fast".to_string(),
             SegmentComponent::FieldNorms => ".fieldnorm".to_string(),
             SegmentComponent::Delete => format!(".{}.del", self.delete_opstamp().unwrap_or(0)),
+            SegmentComponent::DenseUuid => ".uuid".to_string(),
             SegmentComponent::Custom(ext) => format!(".{ext}"),
         });
         PathBuf::from(path)

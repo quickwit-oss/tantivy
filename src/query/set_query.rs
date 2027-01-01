@@ -3,10 +3,14 @@ use std::collections::HashMap;
 use tantivy_fst::raw::CompiledAddr;
 use tantivy_fst::{Automaton, Map};
 
+use crate::query::explanation::does_not_match;
 use crate::query::score_combiner::DoNothingCombiner;
-use crate::query::{AutomatonWeight, BooleanWeight, EnableScoring, Occur, Query, Weight};
-use crate::schema::{Field, Schema};
-use crate::Term;
+use crate::query::{
+    AutomatonWeight, BooleanWeight, ConstScorer, EmptyScorer, EnableScoring, Explanation, Occur,
+    Query, Scorer, VecDocSet, Weight,
+};
+use crate::schema::{Field, FieldType, Schema};
+use crate::{DocId, DocSet, Score, SegmentReader, Term};
 
 /// A Term Set Query matches all of the documents containing any of the Term provided
 #[derive(Debug, Clone)]
@@ -42,6 +46,15 @@ impl TermSetQuery {
             if !field_type.is_indexed() {
                 let error_msg = format!("Field {:?} is not indexed.", field_entry.name());
                 return Err(crate::TantivyError::SchemaError(error_msg));
+            }
+
+            if matches!(field_type, FieldType::DenseUuid) {
+                let ids: Vec<u128> = sorted_terms
+                    .iter()
+                    .filter_map(|term| term.value().as_dense_uuid())
+                    .collect();
+                sub_queries.push((Occur::Should, Box::new(DenseUuidSetWeight { field, ids })));
+                continue;
             }
 
             // In practice this won't fail because:
@@ -109,6 +122,38 @@ impl Automaton for SetDfaWrapper {
 
     fn can_match(&self, state: &Self::State) -> bool {
         state.is_some()
+    }
+}
+
+struct DenseUuidSetWeight {
+    field: Field,
+    ids: Vec<u128>,
+}
+
+impl Weight for DenseUuidSetWeight {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
+        let Some(ranges) = reader.dense_uuid_ranges(self.field) else {
+            return Ok(Box::new(EmptyScorer));
+        };
+        let mut docs: Vec<DocId> = self
+            .ids
+            .iter()
+            .filter_map(|&id| ranges.find_doc_id(id))
+            .collect();
+        if docs.is_empty() {
+            return Ok(Box::new(EmptyScorer));
+        }
+        docs.sort_unstable();
+        docs.dedup();
+        Ok(Box::new(ConstScorer::new(VecDocSet::from(docs), boost)))
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> crate::Result<Explanation> {
+        let mut scorer = self.scorer(reader, 1.0)?;
+        if scorer.doc() > doc || scorer.seek(doc) != doc {
+            return Err(does_not_match(doc));
+        }
+        Ok(Explanation::new("DenseUuidSet", scorer.score()))
     }
 }
 

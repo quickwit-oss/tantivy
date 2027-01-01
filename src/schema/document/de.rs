@@ -123,6 +123,12 @@ pub trait ValueDeserializer<'de> {
     /// Attempts to deserialize an IP address value from the deserializer.
     fn deserialize_ip_address(self) -> Result<Ipv6Addr, DeserializeError>;
 
+    /// Attempts to deserialize a dense UUID (`u128`) value from the deserializer.
+    fn deserialize_dense_uuid(self) -> Result<u128, DeserializeError>
+    where Self: Sized {
+        Err(DeserializeError::UnsupportedType(ValueType::DenseUuid))
+    }
+
     /// Attempts to deserialize a bool value from the deserializer.
     fn deserialize_bool(self) -> Result<bool, DeserializeError>;
 
@@ -155,6 +161,8 @@ pub enum ValueType {
     Bytes,
     /// A IP address value.
     IpAddr,
+    /// A dense 128-bit UUID value.
+    DenseUuid,
     /// A boolean value.
     Bool,
     /// A pre-tokenized string value.
@@ -223,6 +231,12 @@ pub trait ValueVisitor {
     /// Called when the deserializer visits an IP address value.
     fn visit_ip_address(&self, _val: Ipv6Addr) -> Result<Self::Value, DeserializeError> {
         Err(DeserializeError::UnsupportedType(ValueType::IpAddr))
+    }
+
+    #[inline]
+    /// Called when the deserializer visits a dense UUID (`u128`) value.
+    fn visit_dense_uuid(&self, _val: u128) -> Result<Self::Value, DeserializeError> {
+        Err(DeserializeError::UnsupportedType(ValueType::DenseUuid))
     }
 
     #[inline]
@@ -359,6 +373,18 @@ pub struct BinaryValueDeserializer<'de, R> {
 impl<'de, R> BinaryValueDeserializer<'de, R>
 where R: Read
 {
+    pub(crate) fn from_value_type(
+        value_type: ValueType,
+        reader: &'de mut R,
+        doc_store_version: DocStoreVersion,
+    ) -> Self {
+        Self {
+            value_type,
+            reader,
+            doc_store_version,
+        }
+    }
+
     /// Attempts to create a new value deserializer from a given reader.
     fn from_reader(
         reader: &'de mut R,
@@ -484,6 +510,11 @@ where R: Read
             .map_err(DeserializeError::from)
     }
 
+    fn deserialize_dense_uuid(self) -> Result<u128, DeserializeError> {
+        self.validate_type(ValueType::DenseUuid)?;
+        <u128 as BinarySerializable>::deserialize(self.reader).map_err(DeserializeError::from)
+    }
+
     fn deserialize_bool(self) -> Result<bool, DeserializeError> {
         self.validate_type(ValueType::Bool)?;
         <bool as BinarySerializable>::deserialize(self.reader).map_err(DeserializeError::from)
@@ -530,6 +561,10 @@ where R: Read
             ValueType::IpAddr => {
                 let val = self.deserialize_ip_address()?;
                 visitor.visit_ip_address(val)
+            }
+            ValueType::DenseUuid => {
+                let val = self.deserialize_dense_uuid()?;
+                visitor.visit_dense_uuid(val)
             }
             ValueType::Bool => {
                 let val = self.deserialize_bool()?;

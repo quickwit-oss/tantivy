@@ -133,11 +133,33 @@ impl Weight for FastFieldRangeWeight {
                 | Type::Bytes
                 | Type::Json
                 | Type::IpAddr
+                | Type::DenseUuid
                 | Type::Custom => Err(crate::TantivyError::InvalidArgument(format!(
                     "unsupported value bytes type in json term value_bytes {:?}",
                     term_value.typ()
                 ))),
             }
+        } else if matches!(field_type, crate::schema::FieldType::DenseUuid) {
+            let parse_id = |term: &Term| {
+                term.value().as_dense_uuid().ok_or_else(|| {
+                    crate::TantivyError::InvalidArgument("Expected dense_uuid".to_string())
+                })
+            };
+            let bounds: BoundsRange<u128> = self.bounds.map_bound_res(parse_id)?;
+
+            let Some(column) = reader.fast_fields().dense_uuid_opt(&field_name)? else {
+                return Ok(Box::new(EmptyScorer));
+            };
+            let Some(value_range) = bound_range_inclusive_u128(
+                &bounds.lower_bound,
+                &bounds.upper_bound,
+                column.min_value(),
+                column.max_value(),
+            ) else {
+                return Ok(Box::new(EmptyScorer));
+            };
+            let docset = RangeDocSet::new(value_range, column);
+            Ok(Box::new(ConstScorer::new(docset, boost)))
         } else if field_type.is_ip_addr() {
             let parse_ip_from_bytes = |term: &Term| {
                 term.value().as_ip_addr().ok_or_else(|| {
@@ -459,9 +481,28 @@ fn search_on_u64_ff(
 pub(crate) fn maps_to_u64_fastfield(typ: Type) -> bool {
     match typ {
         Type::U64 | Type::I64 | Type::F64 | Type::Bool | Type::Date => true,
-        Type::IpAddr => false,
+        Type::IpAddr | Type::DenseUuid => false,
         Type::Str | Type::Facet | Type::Bytes | Type::Json | Type::Custom => false,
     }
+}
+
+fn bound_range_inclusive_u128(
+    lower_bound: &Bound<u128>,
+    upper_bound: &Bound<u128>,
+    min_value: u128,
+    max_value: u128,
+) -> Option<RangeInclusive<u128>> {
+    let start_value = match lower_bound {
+        Bound::Included(val) => *val,
+        Bound::Excluded(val) => val.checked_add(1)?,
+        Bound::Unbounded => min_value,
+    };
+    let end_value = match upper_bound {
+        Bound::Included(val) => *val,
+        Bound::Excluded(val) => val.checked_sub(1)?,
+        Bound::Unbounded => max_value,
+    };
+    (start_value <= end_value).then_some(start_value..=end_value)
 }
 
 fn bound_range_inclusive_ip(

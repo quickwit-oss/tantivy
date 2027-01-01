@@ -64,6 +64,12 @@ pub trait Value<'a>: Send + Sync + Debug {
     }
 
     #[inline]
+    /// If the Value is a DenseUuid, returns the associated `u128`. Returns None otherwise.
+    fn as_dense_uuid(&self) -> Option<u128> {
+        self.as_leaf().and_then(|leaf| leaf.as_dense_uuid())
+    }
+
+    #[inline]
     /// If the Value is a bool, returns the associated bool. Returns None otherwise.
     fn as_bool(&self) -> Option<bool> {
         self.as_leaf().and_then(|leaf| leaf.as_bool())
@@ -138,6 +144,8 @@ pub enum ReferenceValueLeaf<'a> {
     Bytes(&'a [u8]),
     /// IpV6 Address. Internally there is no IpV4, it needs to be converted to `Ipv6Addr`.
     IpAddr(Ipv6Addr),
+    /// Generated dense 128-bit UUID.
+    DenseUuid(u128),
     /// Bool value
     Bool(bool),
     /// Pre-tokenized str type,
@@ -225,6 +233,9 @@ impl<'a, T: Value<'a> + ?Sized> From<ReferenceValueLeaf<'a>> for ReferenceValue<
             ReferenceValueLeaf::IpAddr(val) => {
                 ReferenceValue::Leaf(ReferenceValueLeaf::IpAddr(val))
             }
+            ReferenceValueLeaf::DenseUuid(val) => {
+                ReferenceValue::Leaf(ReferenceValueLeaf::DenseUuid(val))
+            }
             ReferenceValueLeaf::Bool(val) => ReferenceValue::Leaf(ReferenceValueLeaf::Bool(val)),
             ReferenceValueLeaf::PreTokStr(val) => {
                 ReferenceValue::Leaf(ReferenceValueLeaf::PreTokStr(val))
@@ -297,6 +308,16 @@ impl<'a> ReferenceValueLeaf<'a> {
     /// If the Value is a IP address, returns the associated IP. Returns None otherwise.
     pub fn as_ip_addr(&self) -> Option<Ipv6Addr> {
         if let Self::IpAddr(val) = self {
+            Some(*val)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    /// If the Value is a DenseUuid, returns the associated `u128`. Returns None otherwise.
+    pub fn as_dense_uuid(&self) -> Option<u128> {
+        if let Self::DenseUuid(val) = self {
             Some(*val)
         } else {
             None
