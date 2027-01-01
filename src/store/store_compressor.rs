@@ -1,16 +1,16 @@
 use std::io::Write;
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::{io, thread};
 
 use common::{BinarySerializable, CountingWriter, TerminatingWrite};
 
-use super::DOC_STORE_VERSION;
+use crate::DocId;
 use crate::directory::WritePtr;
 use crate::store::footer::DocStoreFooter;
 use crate::store::index::{Checkpoint, SkipIndexBuilder};
+use crate::store::reader::DocStoreVersion;
 use crate::store::{Compressor, Decompressor, StoreReader};
-use crate::DocId;
 
 pub struct BlockCompressor(BlockCompressorVariants);
 
@@ -66,6 +66,18 @@ impl BlockCompressor {
         Ok(())
     }
 
+    pub fn register_empty_checkpoint(&mut self, num_docs: u32) -> io::Result<()> {
+        match &mut self.0 {
+            BlockCompressorVariants::SameThread(block_compressor) => {
+                block_compressor.register_empty_checkpoint(num_docs);
+            }
+            BlockCompressorVariants::DedicatedThread(different_thread_block_compressor) => {
+                different_thread_block_compressor.register_empty_checkpoint(num_docs)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn close(self) -> io::Result<()> {
         let imp = self.0;
         match imp {
@@ -83,6 +95,8 @@ struct BlockCompressorImpl {
     offset_index_writer: SkipIndexBuilder,
     intermediary_buffer: Vec<u8>,
     writer: CountingWriter<WritePtr>,
+    wrote_empty_checkpoint: bool,
+    open_empty_checkpoint: Option<Checkpoint>,
 }
 
 impl BlockCompressorImpl {
@@ -93,7 +107,19 @@ impl BlockCompressorImpl {
             offset_index_writer: SkipIndexBuilder::new(),
             intermediary_buffer: Vec::new(),
             writer: CountingWriter::wrap(writer),
+            wrote_empty_checkpoint: false,
+            open_empty_checkpoint: None,
         }
+    }
+
+    fn register_empty_checkpoint(&mut self, num_docs: u32) {
+        assert!(num_docs > 0);
+        self.wrote_empty_checkpoint = true;
+        let offset = self.writer.written_bytes() as usize;
+        self.register_checkpoint(Checkpoint {
+            doc_range: self.first_doc_in_block..self.first_doc_in_block + num_docs,
+            byte_range: offset..offset,
+        });
     }
 
     fn compress_block_and_write(&mut self, data: &[u8], num_docs_in_block: u32) -> io::Result<()> {
@@ -113,7 +139,28 @@ impl BlockCompressorImpl {
         Ok(())
     }
 
+    fn flush_open_empty_checkpoint(&mut self) {
+        if let Some(checkpoint) = self.open_empty_checkpoint.take() {
+            self.offset_index_writer.insert(checkpoint);
+        }
+    }
+
     fn register_checkpoint(&mut self, checkpoint: Checkpoint) {
+        if checkpoint.byte_range.is_empty() {
+            self.wrote_empty_checkpoint = true;
+            if let Some(open) = &mut self.open_empty_checkpoint {
+                if open.doc_range.end == checkpoint.doc_range.start {
+                    open.doc_range.end = checkpoint.doc_range.end;
+                    self.first_doc_in_block = checkpoint.doc_range.end;
+                    return;
+                }
+            }
+            self.flush_open_empty_checkpoint();
+            self.first_doc_in_block = checkpoint.doc_range.end;
+            self.open_empty_checkpoint = Some(checkpoint);
+            return;
+        }
+        self.flush_open_empty_checkpoint();
         self.offset_index_writer.insert(checkpoint.clone());
         self.first_doc_in_block = checkpoint.doc_range.end;
     }
@@ -133,6 +180,9 @@ impl BlockCompressorImpl {
         // concatenate the index of the `store_reader`, after translating
         // its start doc id and its start file offset.
         for mut checkpoint in store_reader.block_checkpoints() {
+            if checkpoint.byte_range.is_empty() {
+                self.wrote_empty_checkpoint = true;
+            }
             checkpoint.doc_range.start += doc_shift;
             checkpoint.doc_range.end += doc_shift;
             checkpoint.byte_range.start += start_shift;
@@ -143,11 +193,17 @@ impl BlockCompressorImpl {
     }
 
     fn close(mut self) -> io::Result<()> {
+        self.flush_open_empty_checkpoint();
         let header_offset: u64 = self.writer.written_bytes();
+        let doc_store_version = if self.wrote_empty_checkpoint {
+            DocStoreVersion::V3
+        } else {
+            DocStoreVersion::V2
+        };
         let docstore_footer = DocStoreFooter::new(
             header_offset,
             Decompressor::from(self.compressor),
-            DOC_STORE_VERSION,
+            doc_store_version,
         );
         self.offset_index_writer.serialize_into(&mut self.writer)?;
         docstore_footer.serialize(&mut self.writer)?;
@@ -162,6 +218,9 @@ enum BlockCompressorMessage {
         num_docs_in_block: u32,
     },
     Stack(StoreReader),
+    EmptyCheckpoint {
+        num_docs: u32,
+    },
 }
 
 struct DedicatedThreadBlockCompressorImpl {
@@ -190,6 +249,9 @@ impl DedicatedThreadBlockCompressorImpl {
                         BlockCompressorMessage::Stack(store_reader) => {
                             block_compressor.stack(store_reader)?;
                         }
+                        BlockCompressorMessage::EmptyCheckpoint { num_docs } => {
+                            block_compressor.register_empty_checkpoint(num_docs);
+                        }
                     }
                 }
                 block_compressor.close()?;
@@ -210,6 +272,10 @@ impl DedicatedThreadBlockCompressorImpl {
 
     fn stack_reader(&mut self, store_reader: StoreReader) -> io::Result<()> {
         self.send(BlockCompressorMessage::Stack(store_reader))
+    }
+
+    fn register_empty_checkpoint(&mut self, num_docs: u32) -> io::Result<()> {
+        self.send(BlockCompressorMessage::EmptyCheckpoint { num_docs })
     }
 
     fn send(&mut self, msg: BlockCompressorMessage) -> io::Result<()> {
@@ -242,10 +308,10 @@ mod tests {
     use std::io;
     use std::path::Path;
 
-    use crate::directory::RamDirectory;
-    use crate::store::store_compressor::BlockCompressor;
-    use crate::store::Compressor;
     use crate::Directory;
+    use crate::directory::RamDirectory;
+    use crate::store::Compressor;
+    use crate::store::store_compressor::BlockCompressor;
 
     fn populate_block_compressor(mut block_compressor: BlockCompressor) -> io::Result<()> {
         block_compressor.compress_block_and_write(b"hello", 1)?;

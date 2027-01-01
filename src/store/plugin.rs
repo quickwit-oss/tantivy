@@ -8,15 +8,15 @@ use std::collections::BTreeMap;
 
 use measure_time::debug_time;
 
+use crate::Segment;
 use crate::directory::Directory;
 use crate::index::{SegmentComponent, SegmentReader};
 use crate::indexer::doc_id_mapping::DocIdMapping;
 use crate::plugin::{PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin};
-use crate::schema::document::Document;
 use crate::schema::Schema;
+use crate::schema::document::Document;
 use crate::space_usage::{ComponentSpaceUsage, STORE};
 use crate::store::{StoreReader, StoreWriter};
-use crate::Segment;
 
 /// Built-in segment plugin that stores and merges stored documents.
 pub struct StorePlugin;
@@ -76,12 +76,16 @@ impl SegmentPlugin for StorePlugin {
             debug!("trivial-doc-id-mapping");
             for reader in ctx.readers {
                 let store_reader = reader.get_store_reader(1)?;
+                let only_empty = store_reader.has_only_empty_checkpoints();
                 if reader.has_deletes()
                     // If there is not enough data in the store, we avoid stacking in order to
                     // avoid creating many small blocks in the doc store. Once we have 5 full blocks,
                     // we start stacking. In the worst case 2/7 of the blocks would be very small.
-                    || store_reader.block_checkpoints().take(7).count() < 6
-                    || store_reader.decompressor() != store_writer.compressor().into()
+                    // Empty-only stores are a single (or few) zero-byte checkpoint(s) and should
+                    // still stack so merge stays O(1).
+                    || (!only_empty && store_reader.block_checkpoints().take(7).count() < 6)
+                    || (!only_empty
+                        && store_reader.decompressor() != store_writer.compressor().into())
                 {
                     for doc_bytes_res in store_reader.iter_raw(reader.alive_bitset()) {
                         let doc_bytes = doc_bytes_res?;

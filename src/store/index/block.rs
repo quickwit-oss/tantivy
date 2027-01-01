@@ -1,10 +1,10 @@
 use std::io;
 use std::ops::Range;
 
-use common::{read_u32_vint, VInt};
+use common::{VInt, read_u32_vint};
 
-use crate::store::index::{Checkpoint, CHECKPOINT_PERIOD};
 use crate::DocId;
+use crate::store::index::{CHECKPOINT_PERIOD, Checkpoint};
 
 /// Represents a block of checkpoints.
 ///
@@ -109,9 +109,9 @@ impl CheckpointBlock {
 mod tests {
     use std::io;
 
-    use crate::store::index::block::CheckpointBlock;
-    use crate::store::index::Checkpoint;
     use crate::DocId;
+    use crate::store::index::Checkpoint;
+    use crate::store::index::block::CheckpointBlock;
 
     fn test_aux_ser_deser(checkpoints: &[Checkpoint]) -> io::Result<()> {
         let mut block = CheckpointBlock::default();
@@ -144,6 +144,21 @@ mod tests {
             doc_range: 10..12,
             byte_range: 100..120,
         }];
+        test_aux_ser_deser(&checkpoints)
+    }
+
+    #[test]
+    fn test_block_serialize_empty_byte_range() -> io::Result<()> {
+        let checkpoints = vec![
+            Checkpoint {
+                doc_range: 0..10_000,
+                byte_range: 0..0,
+            },
+            Checkpoint {
+                doc_range: 10_000..10_002,
+                byte_range: 0..12,
+            },
+        ];
         test_aux_ser_deser(&checkpoints)
     }
 
