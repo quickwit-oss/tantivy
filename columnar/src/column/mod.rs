@@ -9,7 +9,7 @@ use std::io::Write;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
-use common::BinarySerializable;
+use common::{BinarySerializable, StrictlySortedU32Slice};
 pub use dictionary_encoded::{DictionaryEncodedBytesColumn, DictionaryEncodedStrColumn};
 #[cfg(feature = "plain_codec")]
 pub(crate) use plain::PlainColumnSerializer;
@@ -26,7 +26,7 @@ pub use serialize::{
 };
 pub use str_and_bytes::{BytesColumn, StrColumn};
 
-use crate::column_index::{ColumnIndex, Set};
+use crate::column_index::ColumnIndex;
 use crate::column_values::monotonic_mapping::StrictlyMonotonicMappingToInternal;
 use crate::column_values::{ColumnValues, monotonic_map_column};
 use crate::{Cardinality, DocId, EmptyColumnValues, MonotonicallyMappableToU64, RowId};
@@ -93,18 +93,26 @@ impl<T: PartialOrd + Copy + Debug + Send + Sync + 'static> Column<T> {
         self.values_for_doc(doc_id).next()
     }
 
-    /// Load the first value for each docid in the provided slice.
+    /// Loads the first value of each doc of `docids`: `output[i]` is the first value of
+    /// `docids[i]`.
+    ///
+    /// Precondition: `output.len() == docids.len()`.
     #[inline]
-    pub fn first_vals(&self, docids: &[DocId], output: &mut [Option<T>]) {
+    pub fn first_vals(&self, docids: StrictlySortedU32Slice<'_>, output: &mut [Option<T>]) {
         match &self.index {
             ColumnIndex::Empty { .. } => {}
-            ColumnIndex::Full => self.values.get_vals_opt(docids, output),
+            ColumnIndex::Full => self.values.get_vals_opt(docids.as_slice(), output),
             ColumnIndex::Optional(optional_index) => {
-                for (i, docid) in docids.iter().enumerate() {
-                    output[i] = optional_index
-                        .rank_if_exists(*docid)
-                        .map(|rowid| self.values.get_val(rowid));
-                }
+                output[..docids.len()].fill(None);
+                // `doc_id` comes from `docids` in order: a forward cursor finds its position in
+                // amortized O(1).
+                let mut pos = 0;
+                optional_index.for_each_rank_if_exists(docids, |doc_id, row_id| {
+                    while docids[pos] != doc_id {
+                        pos += 1;
+                    }
+                    output[pos] = Some(self.values.get_val(row_id));
+                });
             }
             ColumnIndex::Multivalued(multivalued_index) => {
                 for (i, docid) in docids.iter().enumerate() {
@@ -128,7 +136,7 @@ impl<T: PartialOrd + Copy + Debug + Send + Sync + 'static> Column<T> {
     #[inline]
     pub fn row_ids_for_docs(
         &self,
-        doc_ids: &[DocId],
+        doc_ids: StrictlySortedU32Slice<'_>,
         doc_ids_out: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
     ) {
@@ -213,5 +221,33 @@ impl<T: PartialOrd + Debug + Send + Sync + Copy + 'static> ColumnValues<T>
             ColumnIndex::Optional(optional_idx) => optional_idx.num_docs(),
             ColumnIndex::Multivalued(multivalue_idx) => multivalue_idx.num_docs(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::column_index::OptionalIndex;
+    use crate::column_values::VecColumn;
+
+    #[test]
+    fn test_first_vals_optional_clears_reused_output_buffer() {
+        let column = Column {
+            index: ColumnIndex::Optional(OptionalIndex::for_test(6, &[1, 3, 5])),
+            values: Arc::new(VecColumn::from(vec![10u64, 30, 50])),
+        };
+        let mut output = vec![Some(999u64); 3];
+        column.first_vals(
+            StrictlySortedU32Slice::try_new(&[1, 3, 5]).unwrap(),
+            &mut output,
+        );
+        assert_eq!(output, vec![Some(10), Some(30), Some(50)]);
+
+        // Reusing `output` without clearing must overwrite missing docs with `None`.
+        column.first_vals(
+            StrictlySortedU32Slice::try_new(&[0, 1, 4]).unwrap(),
+            &mut output,
+        );
+        assert_eq!(output, vec![None, Some(10), None]);
     }
 }

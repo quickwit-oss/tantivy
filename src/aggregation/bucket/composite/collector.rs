@@ -7,6 +7,7 @@ use columnar::{
     Column, ColumnType, Dictionary, DictionaryEncodedStrColumn, MonotonicallyMappableToU128,
     MonotonicallyMappableToU64, NumericalValue,
 };
+use common::StrictlySortedU32Slice;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -26,12 +27,15 @@ use crate::aggregation::intermediate_agg_result::{
 };
 use crate::aggregation::segment_agg_result::{BucketIdProvider, SegmentAggregationCollector};
 use crate::aggregation::BucketId;
-use crate::TantivyError;
+use crate::{TantivyError, TERMINATED};
 
 #[derive(Clone, Debug)]
 struct CompositeBucketCollector {
     count: u32,
     bucket_id: BucketId,
+    /// The last doc recorded in this bucket, or `TERMINATED` if there is none yet.
+    /// `TERMINATED` is never a valid doc id, so it cannot match a collected doc.
+    last_doc: crate::DocId,
 }
 
 /// Compact sortable representation of a single source value within a composite key.
@@ -144,7 +148,7 @@ impl SegmentAggregationCollector for SegmentCompositeCollector {
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let mem_pre = self.get_memory_consumption(parent_bucket_id);
@@ -328,6 +332,13 @@ fn collect_bucket_with_limit(
     bucket_id_provider: &mut BucketIdProvider,
 ) {
     let mut record_in_bucket = |bucket: &mut CompositeBucketCollector| {
+        // A multivalued doc can yield the same key several times. It must be counted once, and
+        // sub-aggregations require strictly increasing doc ids. Docs are collected in increasing
+        // order, so comparing with the last one is sufficient.
+        if bucket.last_doc == doc_id {
+            return;
+        }
+        bucket.last_doc = doc_id;
         bucket.count += 1;
         if let Some(sub_agg) = sub_agg {
             sub_agg.push(bucket.bucket_id, doc_id);
@@ -339,6 +350,7 @@ fn collect_bucket_with_limit(
         let bucket = buckets.get_or_insert_with(key, || CompositeBucketCollector {
             count: 0,
             bucket_id: bucket_id_provider.next_bucket_id(),
+            last_doc: TERMINATED, //< we use TERMINATED as a sentinel value that is never reached.
         });
         record_in_bucket(bucket);
         return;
@@ -357,6 +369,7 @@ fn collect_bucket_with_limit(
             let bucket = buckets.get_or_insert_with(key, || CompositeBucketCollector {
                 count: 0,
                 bucket_id: bucket_id_provider.next_bucket_id(),
+                last_doc: TERMINATED,
             });
             record_in_bucket(bucket);
         }

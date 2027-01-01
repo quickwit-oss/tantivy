@@ -12,6 +12,7 @@ use std::fmt::Debug;
 use std::io;
 
 use columnar::ColumnType;
+use common::StrictlySortedU32Slice;
 use datasketches::hll::Coupon;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
@@ -28,31 +29,18 @@ use crate::aggregation::*;
 /// The idea is that we do not want to fetch terms associated to several term ordinals,
 /// several times due to the fact that we have several buckets.
 enum CouponCache {
-    Dense {
-        coupon_map: Vec<Coupon>,
-        missing_coupon_opt: Option<Coupon>,
-    },
-    Sparse {
-        coupon_map: FxHashMap<u64, Coupon>,
-        missing_coupon_opt: Option<Coupon>,
-    },
+    Dense(Vec<Coupon>),
+    Sparse(FxHashMap<u64, Coupon>),
 }
 
 impl CouponCache {
-    fn new(
-        term_ords: Vec<u64>,
-        coupons: Vec<Coupon>,
-        missing_coupon_opt: Option<Coupon>,
-    ) -> CouponCache {
+    /// Precondition: `term_ords` is sorted, and aligned with `coupons`.
+    fn new(term_ords: Vec<u64>, coupons: Vec<Coupon>) -> CouponCache {
         let num_terms = term_ords.len();
         assert_eq!(num_terms, coupons.len());
-        if term_ords.is_empty() {
-            return CouponCache::Dense {
-                coupon_map: Vec::new(),
-                missing_coupon_opt,
-            };
-        }
-        let highest_term_ord = term_ords.last().copied().unwrap_or(0u64);
+        let Some(&highest_term_ord) = term_ords.last() else {
+            return CouponCache::Dense(Vec::new());
+        };
         // We prefer the dense implementation, if it is not too wasteful.
         // There are two cases for which we can use it.
         // 1- if the data is small.
@@ -61,27 +49,17 @@ impl CouponCache {
         // metadata ~ x2.25)
         let should_use_dense =
             highest_term_ord < 1_000_000u64 || highest_term_ord < num_terms as u64 * 3u64;
-        if should_use_dense {
-            // We don't really care about the value here. We will populate all the values we will
-            // read anyway.
-            let uninitialized_coupon = Coupon::from_value(0);
-            let mut coupon_map: Vec<Coupon> =
-                vec![uninitialized_coupon; highest_term_ord as usize + 1];
-
-            for (term_ord, coupon) in term_ords.into_iter().zip(coupons) {
-                coupon_map[term_ord as usize] = coupon;
-            }
-            CouponCache::Dense {
-                coupon_map,
-                missing_coupon_opt,
-            }
-        } else {
-            let coupon_map: FxHashMap<u64, Coupon> = term_ords.into_iter().zip(coupons).collect();
-            CouponCache::Sparse {
-                coupon_map,
-                missing_coupon_opt,
-            }
+        if !should_use_dense {
+            return CouponCache::Sparse(term_ords.into_iter().zip(coupons).collect());
         }
+        // We don't really care about the value here. We will populate all the values we will
+        // read anyway.
+        let uninitialized_coupon = Coupon::from_value(0);
+        let mut coupon_map: Vec<Coupon> = vec![uninitialized_coupon; highest_term_ord as usize + 1];
+        for (term_ord, coupon) in term_ords.into_iter().zip(coupons) {
+            coupon_map[term_ord as usize] = coupon;
+        }
+        CouponCache::Dense(coupon_map)
     }
 }
 
@@ -89,14 +67,19 @@ impl CouponCache {
 ///
 /// Hidden contract: the column passed at construction must be a str column
 /// whose values are term ordinals of the associated dictionary, and
-/// `max_term_ord_inclusive` must be `accessor.max_value()`. The missing
-/// sentinel `accessor.max_value() + 1` may additionally be inserted when
-/// `missing_value_for_accessor` is set, hence accumulators size for
-/// `max_term_ord_inclusive + 1`.
+/// `max_term_ord_inclusive` must be an upper bound of these term ordinals. The
+/// missing value is not a term ordinal: it is tracked separately, in
+/// `has_missing_value`.
 pub(crate) struct SegmentStrCardinalityCollector<S: TermOrdAccumulator> {
     /// Buckets are Some(_) until they get consumed by
     /// `add_intermediate_aggregation_result`.
     buckets: Vec<Option<S>>,
+    /// Whether at least one doc of each bucket has no value, and has to be counted as the missing
+    /// value.
+    ///
+    /// Empty if the request has no `missing` parameter. It is not stored in `buckets` to keep them
+    /// small: there can be one bucket per doc.
+    has_missing_value: Vec<bool>,
     /// The request data. Its accessor gives access to the term ordinals.
     req_data: CardinalityAggReqData,
     /// Lazily built at finalization time, shared by every bucket.
@@ -118,12 +101,11 @@ impl<S: TermOrdAccumulator> Debug for SegmentStrCardinalityCollector<S> {
     }
 }
 
-/// Builds a coupon cache from the given buckets, dictionary, and optional missing value.
+/// Builds a coupon cache from the given buckets and dictionary.
 /// Returns a mapping from term_ord to the hash (coupon) of the associated term.
 fn build_coupon_cache<S: TermOrdAccumulator>(
     buckets: &[Option<S>],
     dictionary: &dyn ValueSourceDictionary,
-    missing_value_opt: Option<&Key>,
 ) -> io::Result<CouponCache> {
     // Pass 1 computes the capacity hint, pass 2 inserts.
     let mut max_bucket_len = 0usize;
@@ -137,8 +119,6 @@ fn build_coupon_cache<S: TermOrdAccumulator>(
     let mut term_ords: Vec<u64> = term_ords_set.into_iter().collect();
     term_ords.sort_unstable();
 
-    term_ords.pop_if(|highest_term_ord| *highest_term_ord >= dictionary.num_terms());
-
     let mut coupons: Vec<Coupon> = Vec::with_capacity(term_ords.len());
     let all_term_ords_found: bool =
         dictionary.sorted_ords_to_term_cb(&term_ords, &mut |term_bytes| {
@@ -147,21 +127,20 @@ fn build_coupon_cache<S: TermOrdAccumulator>(
         })?;
     assert!(all_term_ords_found);
 
-    // Regardless of whether or not there is effectively a missing value in one of the buckets,
-    // we populate the cache with the missing key too (if any).
-    let missing_coupon_opt: Option<Coupon> = missing_value_opt.map(|missing_key| {
-        if let Key::Str(missing_value_str) = missing_key {
-            Coupon::from_value(missing_value_str.as_bytes())
-        } else {
-            // See https://github.com/quickwit-oss/tantivy/issues/2891
-            // A missing key with a type different from Str will not work as intended
-            // for the moment.
-            //
-            // Right now this is just a partial workaround.
-            Coupon::from_value("__tantivy_missing_non_str__".as_bytes())
-        }
-    });
-    Ok(CouponCache::new(term_ords, coupons, missing_coupon_opt))
+    Ok(CouponCache::new(term_ords, coupons))
+}
+
+/// The coupon of the `missing` parameter of the request.
+fn missing_value_coupon(missing_key: &Key) -> Coupon {
+    if let Key::Str(missing_value_str) = missing_key {
+        return Coupon::from_value(missing_value_str.as_bytes());
+    }
+    // See https://github.com/quickwit-oss/tantivy/issues/2891
+    // A missing key with a type different from Str will not work as intended
+    // for the moment.
+    //
+    // Right now this is just a partial workaround.
+    Coupon::from_value("__tantivy_missing_non_str__".as_bytes())
 }
 
 fn append_to_sketch(
@@ -170,34 +149,14 @@ fn append_to_sketch(
     sketch: &mut CardinalityCollector,
 ) {
     match coupon_cache {
-        CouponCache::Dense {
-            coupon_map,
-            missing_coupon_opt,
-        } => {
-            if let Some(missing_coupon) = missing_coupon_opt {
-                for term_ord in term_ords.iter_ords() {
-                    let coupon: Coupon = coupon_map
-                        .get(term_ord as usize)
-                        .copied()
-                        .unwrap_or(*missing_coupon);
-                    sketch.insert_coupon(coupon);
-                }
-            } else {
-                for term_ord in term_ords.iter_ords() {
-                    if let Some(coupon) = coupon_map.get(term_ord as usize).copied() {
-                        sketch.insert_coupon(coupon);
-                    }
-                }
+        CouponCache::Dense(coupon_map) => {
+            for term_ord in term_ords.iter_ords() {
+                sketch.insert_coupon(coupon_map[term_ord as usize]);
             }
         }
-        CouponCache::Sparse {
-            coupon_map,
-            missing_coupon_opt,
-        } => {
+        CouponCache::Sparse(coupon_map) => {
             for term_ord in term_ords.iter_ords() {
-                if let Some(coupon) = coupon_map.get(&term_ord).copied().or(*missing_coupon_opt) {
-                    sketch.insert_coupon(coupon);
-                }
+                sketch.insert_coupon(coupon_map[&term_ord]);
             }
         }
     }
@@ -207,10 +166,19 @@ impl<S: TermOrdAccumulator> SegmentStrCardinalityCollector<S> {
     pub(crate) fn from_req(req_data: CardinalityAggReqData, max_term_ord_inclusive: u64) -> Self {
         Self {
             buckets: Vec::new(),
+            has_missing_value: Vec::new(),
             req_data,
             coupon_cache: None,
             max_term_ord_inclusive,
         }
+    }
+
+    /// Whether the missing value has to be counted in the bucket.
+    fn has_missing_value(&self, bucket_id: BucketId) -> bool {
+        self.has_missing_value
+            .get(bucket_id as usize)
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -235,14 +203,9 @@ impl<S: TermOrdAccumulator + 'static> SegmentAggregationCollector
         // is expensive. For this reason, we do that once for all buckets and cache the results
         // here.
         //
-        // The cache maps a term_ord to the hash of the associated term. The missing value
-        // sentinel will be associated to the hash of the missing value if any.
+        // The cache maps a term_ord to the hash of the associated term.
         if self.coupon_cache.is_none() {
-            self.coupon_cache = Some(build_coupon_cache(
-                &self.buckets,
-                term_dictionary,
-                req_data.req.missing.as_ref(),
-            )?);
+            self.coupon_cache = Some(build_coupon_cache(&self.buckets, term_dictionary)?);
         }
         let name = req_data.name.to_string();
         // take the bucket in buckets and replace it with a new empty one
@@ -254,6 +217,11 @@ impl<S: TermOrdAccumulator + 'static> SegmentAggregationCollector
         let mut cardinality = CardinalityCollector::new(ColumnType::Str as u8);
         if let Some(coupon_cache) = self.coupon_cache.as_ref() {
             append_to_sketch(&term_ords, coupon_cache, &mut cardinality);
+        }
+        if self.has_missing_value(bucket_id) {
+            if let Some(missing_key) = req_data.req.missing.as_ref() {
+                cardinality.insert_coupon(missing_value_coupon(missing_key));
+            }
         }
         results.push(
             name,
@@ -268,14 +236,13 @@ impl<S: TermOrdAccumulator + 'static> SegmentAggregationCollector
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
-        agg_data.column_block_accessor.fetch_block_with_missing(
-            docs,
-            &mut *self.req_data.accessor,
-            self.req_data.missing_value_for_accessor,
-        );
+        let loaded: LoadedValues = self
+            .req_data
+            .accessor
+            .load_values(docs, &mut agg_data.value_source_buffers);
         let Some(term_ords) = self.buckets[parent_bucket_id as usize].as_mut() else {
             return Err(crate::TantivyError::InternalError(
                 "collection should not happen after finalization".to_string(),
@@ -288,7 +255,10 @@ impl<S: TermOrdAccumulator + 'static> SegmentAggregationCollector
         // for adaptive variants and inlines to a tight loop for the
         // BitSet path.
         term_ords.maybe_compact();
-        term_ords.extend_from_iter(agg_data.column_block_accessor.iter_vals());
+        term_ords.extend_from_iter(loaded.values.iter().copied());
+        if self.req_data.missing_value_for_accessor.is_some() {
+            self.has_missing_value[parent_bucket_id as usize] |= loaded.num_docs_without_value > 0;
+        }
         Ok(())
     }
 
@@ -302,6 +272,9 @@ impl<S: TermOrdAccumulator + 'static> SegmentAggregationCollector
             self.buckets.resize_with(max_bucket as usize + 1, || {
                 Some(S::new(max_term_ord_inclusive))
             });
+            if self.req_data.missing_value_for_accessor.is_some() {
+                self.has_missing_value.resize(self.buckets.len(), false);
+            }
         }
         Ok(())
     }
@@ -317,9 +290,12 @@ impl<S: TermOrdAccumulator + 'static> SegmentAggregationCollector
             return None;
         }
         // The sketch isn't built until finalization; the term_ord set's len is
-        // the exact distinct count.
+        // the exact distinct count of the terms. The missing value counts for one more, even if it
+        // is equal to one of the terms.
         let term_ords = self.buckets.get(bucket_id as usize)?.as_ref()?;
-        Some(term_ords.len() as f64)
+        let num_distinct_values: usize =
+            term_ords.len() + usize::from(self.has_missing_value(bucket_id));
+        Some(num_distinct_values as f64)
     }
 }
 
@@ -352,10 +328,9 @@ mod tests {
         Ok(())
     }
 
-    /// `BitSet` path with a `missing` parameter: the column-level missing
-    /// sentinel (`column.max_value() + 1`) flows into the bitset, the
-    /// dict lookup filter at finalization drops it, and the missing
-    /// coupon is applied separately.
+    /// `BitSet` path with a `missing` parameter: a doc without a value does
+    /// not insert anything in the bitset, and the missing coupon is applied
+    /// separately at finalization.
     #[test]
     fn cardinality_aggregation_test_str_bitset_with_missing() {
         let mut schema_builder = Schema::builder();
@@ -366,7 +341,7 @@ mod tests {
             let term = format!("t{i:02}");
             writer.add_document(doc!(name_field => term)).unwrap();
         }
-        // One empty doc, exercising the missing sentinel.
+        // One empty doc, counted as the missing value.
         writer.add_document(doc!()).unwrap();
         writer.commit().unwrap();
 
@@ -383,5 +358,71 @@ mod tests {
         let res = exec_request(agg_req, &index).unwrap();
         // 16 distinct real terms + 1 distinct "missing" value = 17.
         assert_eq!(res["cardinality"]["value"], 17.0);
+    }
+
+    /// The missing value is only counted in the buckets that have a doc without a value, both in
+    /// the final result and in the value used to order the parent buckets.
+    #[test]
+    fn cardinality_with_missing_orders_parent_buckets() {
+        let mut schema_builder = Schema::builder();
+        let group_field = schema_builder.add_text_field("group", STRING | FAST);
+        let name_field = schema_builder.add_text_field("name", STRING | FAST);
+        let number_field = schema_builder.add_u64_field("number", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        // "a" has two distinct values. "b" has two too, plus several docs without a value.
+        for (group, value_opt) in [
+            ("a", Some(1u64)),
+            ("a", Some(2)),
+            ("a", Some(2)),
+            ("b", Some(1)),
+            ("b", None),
+            ("b", Some(3)),
+            ("b", None),
+            ("c", None),
+        ] {
+            let mut document = doc!(group_field => group);
+            if let Some(value) = value_opt {
+                document.add_text(name_field, format!("name_{value}"));
+                document.add_u64(number_field, value);
+            }
+            writer.add_document(document).unwrap();
+        }
+        writer.commit().unwrap();
+
+        for (field, missing) in [("name", json!("other")), ("number", json!(42))] {
+            for (missing_opt, expected) in [
+                (Some(missing), [("b", 3.0), ("a", 2.0), ("c", 1.0)]),
+                (None, [("a", 2.0), ("b", 2.0), ("c", 0.0)]),
+            ] {
+                let mut cardinality_req = json!({ "field": field });
+                if let Some(missing) = missing_opt {
+                    cardinality_req["missing"] = missing;
+                }
+                let agg_req: Aggregations = serde_json::from_value(json!({
+                    "groups": {
+                        "terms": { "field": "group", "order": { "card": "desc" } },
+                        "aggs": { "card": { "cardinality": cardinality_req } }
+                    }
+                }))
+                .unwrap();
+                let res = exec_request(agg_req, &index).unwrap();
+                let mut buckets: Vec<(&str, f64)> = res["groups"]["buckets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|bucket| {
+                        (
+                            bucket["key"].as_str().unwrap(),
+                            bucket["card"]["value"].as_f64().unwrap(),
+                        )
+                    })
+                    .collect();
+                // The order of ties is unspecified.
+                assert!(buckets.is_sorted_by(|left, right| left.1 >= right.1));
+                buckets.sort_by(|left, right| right.1.total_cmp(&left.1).then(left.0.cmp(right.0)));
+                assert_eq!(buckets, expected, "{field}");
+            }
+        }
     }
 }

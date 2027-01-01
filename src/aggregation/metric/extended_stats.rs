@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 use std::mem;
 
+use common::StrictlySortedU32Slice;
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -328,6 +329,24 @@ impl IntermediateExtendedStats {
         self.update_variance(value);
     }
 
+    /// Same as calling [`Self::collect`] `num_values` times with `value`, up to rounding, in
+    /// constant time.
+    #[inline]
+    fn collect_repeated(&mut self, value: f64, num_values: u64) {
+        if num_values == 0 {
+            return;
+        }
+        let mut repeated = Self::with_sigma(Some(self.sigma));
+        repeated
+            .intermediate_stats
+            .collect_repeated(value, num_values);
+        // All of the values are equal: they do not deviate from their mean, so
+        // `repeated.sum_of_squares` stays 0.
+        repeated.mean = value;
+        repeated.sum_of_squares_elastic = value * value * num_values as f64;
+        self.merge_fruits(repeated);
+    }
+
     /// Collects a block of values into `LANES` independent accumulators combined with
     /// [`Self::merge_fruits`], breaking the serial dependency chain of [`Self::collect`].
     #[inline]
@@ -364,7 +383,7 @@ impl IntermediateExtendedStats {
 #[derive(Debug)]
 pub(crate) struct SegmentExtendedStatsCollector {
     name: String,
-    missing: Option<u64>,
+    missing_opt: Option<f64>,
     accessor: Box<dyn ValueSource>,
     buckets: Vec<IntermediateExtendedStats>,
     sigma: Option<f64>,
@@ -372,13 +391,10 @@ pub(crate) struct SegmentExtendedStatsCollector {
 
 impl SegmentExtendedStatsCollector {
     pub(crate) fn from_req(req: MetricAggReqData, sigma: Option<f64>) -> Self {
-        let missing = req
-            .missing
-            .and_then(|val| f64_to_fastfield_u64(val, &req.accessor.column_type()));
         Self {
             name: req.name,
             accessor: req.accessor,
-            missing,
+            missing_opt: req.missing_opt,
             buckets: vec![IntermediateExtendedStats::with_sigma(sigma); 16],
             sigma,
         }
@@ -410,18 +426,19 @@ impl SegmentAggregationCollector for SegmentExtendedStatsCollector {
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         let mut extended_stats = self.buckets[parent_bucket_id as usize].clone();
 
-        agg_data.column_block_accessor.fetch_block_with_missing(
-            docs,
-            &mut *self.accessor,
-            self.missing,
-        );
         let field_type = self.accessor.column_type();
-        extended_stats.collect_block(agg_data.column_block_accessor.values(), field_type);
+        let loaded: LoadedValues = self
+            .accessor
+            .load_values(docs, &mut agg_data.value_source_buffers);
+        extended_stats.collect_block(loaded.values, field_type);
+        if let Some(missing) = self.missing_opt {
+            extended_stats.collect_repeated(missing, loaded.num_docs_without_value as u64);
+        }
 
         // store back
         self.buckets[parent_bucket_id as usize] = extended_stats;
@@ -475,6 +492,71 @@ mod tests {
     use crate::query::AllQuery;
 
     const EPSILON_FOR_TEST: f64 = 0.000000000002;
+
+    #[test]
+    fn test_collect_repeated() {
+        for initial_values in [&[][..], &[2.0, 5.0][..]] {
+            for num_values in [0, 1, 7, 64] {
+                for value in [-1.5, 0.0, 3.0, 0.1] {
+                    let mut expected = IntermediateExtendedStats::with_sigma(Some(3.0));
+                    for &initial_value in initial_values {
+                        expected.collect(initial_value);
+                    }
+                    let mut stats = expected.clone();
+                    for _ in 0..num_values {
+                        expected.collect(value);
+                    }
+                    stats.collect_repeated(value, num_values);
+                    assert_eq!(stats.sigma, 3.0);
+                    assert_eq!(
+                        stats.intermediate_stats.count,
+                        expected.intermediate_stats.count
+                    );
+                    for (actual, expected) in [
+                        (
+                            stats.intermediate_stats.sum,
+                            expected.intermediate_stats.sum,
+                        ),
+                        (stats.mean, expected.mean),
+                        (stats.sum_of_squares, expected.sum_of_squares),
+                        (
+                            stats.sum_of_squares_elastic,
+                            expected.sum_of_squares_elastic,
+                        ),
+                    ] {
+                        assert!((actual - expected).abs() < 1e-9, "{actual} {expected}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_extended_stats_missing() {
+        use crate::schema::{Schema, FAST};
+        let mut schema_builder = Schema::builder();
+        let score_field = schema_builder.add_f64_field("score", FAST);
+        let index = crate::Index::create_in_ram(schema_builder.build());
+        let mut writer: crate::IndexWriter = index.writer_for_tests().unwrap();
+        writer.add_document(doc!(score_field => 1.0)).unwrap();
+        writer.add_document(doc!()).unwrap();
+        writer.add_document(doc!(score_field => 6.0)).unwrap();
+        writer.add_document(doc!()).unwrap();
+        writer.commit().unwrap();
+        let agg_req: Aggregations = serde_json::from_value(json!({
+            "my_stats": { "extended_stats": { "field": "score", "missing": 3.0 } }
+        }))
+        .unwrap();
+        let result = crate::aggregation::tests::exec_request(agg_req, &index).unwrap();
+        // Same as the stats of [1, 3, 6, 3].
+        let stats = &result["my_stats"];
+        assert_eq!(stats["count"], 4);
+        assert_eq!(stats["sum"], 13.0);
+        assert_eq!(stats["min"], 1.0);
+        assert_eq!(stats["max"], 6.0);
+        assert_eq!(stats["sum_of_squares"], 55.0);
+        assert_eq!(stats["variance"], 3.1875);
+    }
 
     #[test]
     fn test_aggregation_extended_stats_no_variance() -> crate::Result<()> {

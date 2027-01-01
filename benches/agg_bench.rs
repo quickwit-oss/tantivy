@@ -128,10 +128,15 @@ fn bench_agg(runner: &mut BenchRunner, searcher: &Searcher, execute_filtered: Ag
             benchmark_config!(average_f64),
             benchmark_config!(average_f64_u64),
             benchmark_config!(stats_f64),
+            benchmark_config!(stats_f64_with_missing),
             benchmark_config!(extendedstats_f64),
+            benchmark_config!(extendedstats_f64_with_missing),
             benchmark_config!(percentiles_f64),
+            benchmark_config!(percentiles_f64_with_missing),
             benchmark_config!(cardinality_agg_low_card),
+            benchmark_config!(cardinality_agg_low_card_with_missing),
             benchmark_config!(cardinality_agg),
+            benchmark_config!(cardinality_agg_with_missing),
             benchmark_config!(cardinality_agg_high_card),
             benchmark_config!(terms_status_with_cardinality_agg),
             benchmark_config!(terms_100_buckets_with_cardinality_agg),
@@ -160,6 +165,8 @@ fn bench_agg(runner: &mut BenchRunner, searcher: &Searcher, execute_filtered: Ag
             benchmark_config!(terms_many_with_top_hits),
             benchmark_config!(terms_status_with_histogram),
             benchmark_config!(terms_zipf_1000_with_histogram),
+            benchmark_config!(nested_terms_status_and_zipf_1000_with_histogram),
+            benchmark_config!(nested_terms_zipf_1000_and_status_with_histogram),
             benchmark_config!(terms_status_with_date_histogram),
             benchmark_config!(terms_status_with_date_histogram_26_bits),
             benchmark_config!(terms_status_with_date_histogram_single_bucket),
@@ -246,6 +253,47 @@ fn stats_f64() -> AggregationRequest {
 fn extendedstats_f64() -> AggregationRequest {
     json!({
         "extendedstats_f64": { "extended_stats": { "field": "score_f64", } }
+    })
+}
+fn stats_f64_with_missing() -> AggregationRequest {
+    json!({
+        "average_f64": { "stats": { "field": "score_f64", "missing": 1.5 } }
+    })
+}
+fn extendedstats_f64_with_missing() -> AggregationRequest {
+    json!({
+        "extendedstats_f64": { "extended_stats": { "field": "score_f64", "missing": 1.5 } }
+    })
+}
+fn percentiles_f64_with_missing() -> AggregationRequest {
+    json!({
+        "mypercentiles": {
+            "percentiles": {
+                "field": "score_f64",
+                "percents": [ 95, 99, 99.9 ],
+                "missing": 1.5
+            }
+        }
+    })
+}
+fn cardinality_agg_with_missing() -> AggregationRequest {
+    json!({
+        "cardinality": {
+            "cardinality": {
+                "field": "text_many_terms",
+                "missing": "MISSING"
+            },
+        }
+    })
+}
+fn cardinality_agg_low_card_with_missing() -> AggregationRequest {
+    json!({
+        "cardinality": {
+            "cardinality": {
+                "field": "text_few_terms_status",
+                "missing": "MISSING_STATUS"
+            },
+        }
     })
 }
 fn percentiles_f64() -> AggregationRequest {
@@ -636,6 +684,30 @@ fn terms_status_with_date_histogram_and_sibling_terms() -> AggregationRequest {
         },
         "other_texts": { "terms": { "field": "text_few_terms" } }
     })
+}
+
+fn nested_terms_with_histogram(outer: &str, inner: &str) -> AggregationRequest {
+    json!({
+        "outer_terms": {
+            "terms": { "field": outer },
+            "aggs": {
+                "inner_terms": {
+                    "terms": { "field": inner },
+                    "aggs": {
+                        "histo": {"histogram": { "field": "score_f64", "interval": 10 }}
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn nested_terms_status_and_zipf_1000_with_histogram() -> AggregationRequest {
+    nested_terms_with_histogram("text_few_terms_status", "text_1000_terms_zipf")
+}
+
+fn nested_terms_zipf_1000_and_status_with_histogram() -> AggregationRequest {
+    nested_terms_with_histogram("text_1000_terms_zipf", "text_few_terms_status")
 }
 
 fn terms_zipf_1000_with_histogram() -> AggregationRequest {

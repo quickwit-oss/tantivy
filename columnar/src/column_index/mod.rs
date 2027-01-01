@@ -10,6 +10,7 @@ mod serialize;
 
 use std::ops::Range;
 
+use common::StrictlySortedU32Slice;
 pub use merge::merge_column_index;
 pub use multivalued_index::MultiValueIndex;
 pub(crate) use multivalued_index::SerializableMultivalueIndex;
@@ -109,15 +110,15 @@ impl ColumnIndex {
     #[inline]
     pub fn docids_to_rowids(
         &self,
-        doc_ids: &[DocId],
+        doc_ids: StrictlySortedU32Slice<'_>,
         doc_ids_out: &mut Vec<DocId>,
         row_ids: &mut Vec<RowId>,
     ) {
         match self {
             ColumnIndex::Empty { .. } => {}
             ColumnIndex::Full => {
-                doc_ids_out.extend_from_slice(doc_ids);
-                row_ids.extend_from_slice(doc_ids);
+                doc_ids_out.extend_from_slice(&doc_ids);
+                row_ids.extend_from_slice(&doc_ids);
             }
             ColumnIndex::Optional(optional_index) => {
                 optional_index.rank_if_exists_batch(doc_ids, doc_ids_out, row_ids);
@@ -129,6 +130,41 @@ impl ColumnIndex {
                         row_ids.push(row_id);
                     }
                 }
+            }
+        }
+    }
+
+    /// Appends the row ids of all of the values of `doc_ids` to `row_ids`.
+    ///
+    /// Returns the number of docs of `doc_ids` that have at least one value.
+    ///
+    /// Cheaper than [`Self::docids_to_rowids`], for callers that do not need the doc of each row.
+    pub fn append_rowids(
+        &self,
+        doc_ids: StrictlySortedU32Slice<'_>,
+        row_ids: &mut Vec<RowId>,
+    ) -> usize {
+        match self {
+            ColumnIndex::Empty { .. } => 0,
+            ColumnIndex::Full => {
+                row_ids.extend_from_slice(&doc_ids);
+                doc_ids.len()
+            }
+            ColumnIndex::Optional(optional_index) => {
+                let previous_len: usize = row_ids.len();
+                row_ids.reserve(doc_ids.len());
+                optional_index
+                    .for_each_rank_if_exists(doc_ids, |_doc_id, row_id| row_ids.push(row_id));
+                row_ids.len() - previous_len
+            }
+            ColumnIndex::Multivalued(multivalued_index) => {
+                let mut num_docs_with_value = 0;
+                for &doc_id in doc_ids {
+                    let row_id_range: Range<RowId> = multivalued_index.range(doc_id);
+                    num_docs_with_value += usize::from(!row_id_range.is_empty());
+                    row_ids.extend(row_id_range);
+                }
+                num_docs_with_value
             }
         }
     }
@@ -201,7 +237,10 @@ impl ColumnIndex {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Cardinality, ColumnIndex};
+    use common::StrictlySortedU32Slice;
+
+    use crate::column_index::{MultiValueIndex, OptionalIndex};
+    use crate::{Cardinality, ColumnIndex, DocId, RowId};
 
     #[test]
     fn test_column_index_get_cardinality() {
@@ -214,5 +253,37 @@ mod tests {
             ColumnIndex::Empty { num_docs: 1 }.get_cardinality(),
             Cardinality::Optional
         );
+    }
+
+    #[test]
+    fn test_append_rowids_matches_docids_to_rowids() {
+        let column_indexes: [ColumnIndex; 4] = [
+            ColumnIndex::Empty { num_docs: 6 },
+            ColumnIndex::Full,
+            OptionalIndex::for_test(6, &[1, 3, 4]).into(),
+            // Docs 1 and 4 have no value.
+            MultiValueIndex::for_test(&[0, 2, 2, 5, 6, 6, 7]).into(),
+        ];
+        let doc_id_blocks: [&[DocId]; 5] = [&[], &[1], &[0, 1, 2, 3, 4, 5], &[0, 2, 5], &[1, 4]];
+        for column_index in &column_indexes {
+            for doc_ids in doc_id_blocks {
+                let doc_ids: StrictlySortedU32Slice =
+                    StrictlySortedU32Slice::try_new(doc_ids).unwrap();
+                let mut expected_doc_ids: Vec<DocId> = Vec::new();
+                // The row ids are appended: the existing content is kept.
+                let mut expected_row_ids: Vec<RowId> = vec![42];
+                column_index.docids_to_rowids(
+                    doc_ids,
+                    &mut expected_doc_ids,
+                    &mut expected_row_ids,
+                );
+                expected_doc_ids.dedup();
+
+                let mut row_ids: Vec<RowId> = vec![42];
+                let num_docs_with_value: usize = column_index.append_rowids(doc_ids, &mut row_ids);
+                assert_eq!(row_ids, expected_row_ids);
+                assert_eq!(num_docs_with_value, expected_doc_ids.len());
+            }
+        }
     }
 }
