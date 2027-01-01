@@ -44,6 +44,84 @@ mod tests {
     }
 
     #[test]
+    fn test_pruning_in_range() -> crate::Result<()> {
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("body", TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_for_tests()?;
+        for i in 0..777 {
+            let body = format!(
+                "a {}{}{}",
+                "b ".repeat(i % 3),
+                "c ".repeat(i % 5),
+                "d ".repeat(usize::from(i < 300)),
+            );
+            writer.add_document(doc!(field => body))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let reader = searcher.segment_reader(0);
+        let parser = QueryParser::for_index(&index, vec![field]);
+        // Single term, unions, intersection, mixed boolean and default Weight.
+        for text in [
+            "a",
+            "d",
+            "a missing",
+            "a b",
+            "a b c d",
+            "+a +b",
+            "+a -c",
+            "*",
+        ] {
+            let query = parser.parse_query(text)?;
+            let weight = query.weight(EnableScoring::enabled_from_searcher(&searcher))?;
+            for range in [
+                0..0,
+                0..1,
+                127..128,
+                128..129,
+                129..260,
+                255..512,
+                511..776,
+                776..u32::MAX,
+                777..800,
+                0..u32::MAX,
+            ] {
+                for initial in [0.0, 0.1, Score::MAX] {
+                    for raise_threshold in [false, true] {
+                        let mut expected = Vec::new();
+                        weight.for_each_pruning(initial, reader, &mut |doc, score| {
+                            if range.contains(&doc) {
+                                expected.push((doc, score.to_bits()));
+                                if raise_threshold {
+                                    return score;
+                                }
+                            }
+                            initial
+                        })?;
+                        let mut actual = Vec::new();
+                        weight.for_each_pruning_in_range(
+                            initial,
+                            reader,
+                            range.clone(),
+                            &mut |doc, score| {
+                                actual.push((doc, score.to_bits()));
+                                if raise_threshold {
+                                    score
+                                } else {
+                                    initial
+                                }
+                            },
+                        )?;
+                        assert_eq!(actual, expected, "{text} {range:?} {initial}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     pub fn test_boolean_non_all_term_disjunction() -> crate::Result<()> {
         let (index, text_field) = aux_test_helper()?;
         let query_parser = QueryParser::for_index(&index, vec![text_field]);

@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use common::StrictlySortedU32Slice;
 
@@ -682,6 +683,20 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
         reader: &SegmentReader,
         callback: &mut dyn FnMut(DocId, Score) -> Score,
     ) -> crate::Result<()> {
+        self.for_each_pruning_in_range(threshold, reader, 0..reader.max_doc(), callback)
+    }
+
+    fn for_each_pruning_in_range(
+        &self,
+        threshold: Score,
+        reader: &SegmentReader,
+        range: Range<DocId>,
+        callback: &mut dyn FnMut(DocId, Score) -> Score,
+    ) -> crate::Result<()> {
+        let range = range.start..range.end.min(reader.max_doc());
+        if range.is_empty() {
+            return Ok(());
+        }
         let scorer = self.complex_scorer(reader, 1.0, &self.score_combiner_fn)?;
         let num_docs = reader.num_docs();
         match scorer {
@@ -690,11 +705,11 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
             // every matching term and falls back to the plain union.
             SpecializedScorer::TermUnion(term_scorers) => {
                 if TScoreCombiner::SUPPORTS_BLOCK_WAND {
-                    super::block_wand(term_scorers, threshold, callback);
+                    super::block_wand(term_scorers, threshold, range, callback);
                 } else {
                     let mut union_scorer =
                         BufferedUnionScorer::build(term_scorers, &self.score_combiner_fn, num_docs);
-                    for_each_pruning_scorer(&mut union_scorer, threshold, callback);
+                    for_each_pruning_scorer(&mut union_scorer, threshold, range, callback);
                 }
             }
             // An intersection sums its term scores whatever the combiner:
@@ -703,10 +718,10 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
             // shapes how *should* clauses combine. Block-WAND's summing
             // therefore matches the unpruned scorer here for every combiner.
             SpecializedScorer::TermIntersection(term_scorers) => {
-                super::block_wand_intersection(term_scorers, threshold, callback);
+                super::block_wand_intersection(term_scorers, threshold, range, callback);
             }
             SpecializedScorer::Other(mut scorer) => {
-                for_each_pruning_scorer(scorer.as_mut(), threshold, callback);
+                for_each_pruning_scorer(scorer.as_mut(), threshold, range, callback);
             }
         }
         Ok(())

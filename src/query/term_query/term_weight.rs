@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use common::StrictlySortedU32Slice;
 
 use super::term_scorer::TermScorer;
@@ -123,12 +125,27 @@ impl Weight for TermWeight {
         reader: &SegmentReader,
         callback: &mut dyn FnMut(DocId, Score) -> Score,
     ) -> crate::Result<()> {
+        self.for_each_pruning_in_range(threshold, reader, 0..reader.max_doc(), callback)
+    }
+
+    fn for_each_pruning_in_range(
+        &self,
+        threshold: Score,
+        reader: &SegmentReader,
+        range: Range<DocId>,
+        callback: &mut dyn FnMut(DocId, Score) -> Score,
+    ) -> crate::Result<()> {
+        let range = range.start..range.end.min(reader.max_doc());
+        if range.is_empty() {
+            return Ok(());
+        }
         let specialized_scorer = self.specialized_scorer(reader, 1.0)?;
         match specialized_scorer {
             TermOrEmptyOrAllScorer::TermScorer(term_scorer) => {
                 crate::query::boolean_query::block_wand_single_scorer(
                     *term_scorer,
                     threshold,
+                    range,
                     callback,
                 );
             }
