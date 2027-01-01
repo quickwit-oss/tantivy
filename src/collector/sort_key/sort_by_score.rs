@@ -2,6 +2,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
 use crate::collector::sort_key::NaturalComparator;
+use crate::collector::top_score_collector::MAX_INITIAL_CAPACITY;
 use crate::collector::{SegmentSortKeyComputer, SortKeyComputer};
 use crate::{DocAddress, DocId, Score};
 
@@ -127,7 +128,7 @@ struct TopNHeap {
 impl TopNHeap {
     fn new(top_n: usize) -> Self {
         TopNHeap {
-            heap: BinaryHeap::with_capacity(top_n),
+            heap: BinaryHeap::with_capacity(top_n.min(MAX_INITIAL_CAPACITY)),
             top_n,
             threshold: None,
         }

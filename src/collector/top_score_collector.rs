@@ -494,9 +494,11 @@ where
 
 /// Fast TopN Computation
 ///
-/// Capacity of the vec is 2 * top_n.
-/// The buffer is truncated to the top_n elements when it reaches the capacity of the Vec.
-/// That means capacity has special meaning and should be carried over when cloning or serializing.
+/// The buffer holds up to 2 * top_n elements. It starts smaller and grows on demand, so a large
+/// top_n costs memory only for the elements actually pushed.
+/// When the buffer is full, it grows, or, once it holds 2 * top_n elements, it is truncated to the
+/// top_n elements. That means capacity has special meaning and should be carried over when cloning
+/// or serializing.
 ///
 /// For TopN == 0, it will be relative expensive.
 ///
@@ -530,7 +532,7 @@ struct TopNComputerDeser<Score, D, C> {
 
 impl<Score, D, C> From<TopNComputerDeser<Score, D, C>> for TopNComputer<Score, D, C> {
     fn from(mut value: TopNComputerDeser<Score, D, C>) -> Self {
-        let expected_cap = value.top_n.max(1) * 2;
+        let expected_cap = value.buffer.len().max(initial_capacity(value.top_n));
         let current_cap = value.buffer.capacity();
         if current_cap < expected_cap {
             value.buffer.reserve_exact(expected_cap - current_cap);
@@ -581,10 +583,23 @@ where
     NaturalComparator: Comparator<TSortKey>,
 {
     /// Create a new `TopNComputer`.
-    /// Internally it will allocate a buffer of size `2 * top_n`.
+    /// Internally it will use a buffer of up to `2 * top_n` elements.
     pub fn new(top_n: usize) -> Self {
         TopNComputer::new_with_comparator(top_n, ReverseComparator)
     }
+}
+
+/// Number of elements the buffer holds before it is truncated to the top n.
+fn max_buffer_len(top_n: usize) -> usize {
+    top_n.max(1).saturating_mul(2)
+}
+
+/// Upper bound on the initial capacity of top-n buffers. Larger buffers grow as elements are
+/// pushed, so a large limit does not allocate memory up front.
+pub(crate) const MAX_INITIAL_CAPACITY: usize = 1024;
+
+fn initial_capacity(top_n: usize) -> usize {
+    max_buffer_len(top_n).min(MAX_INITIAL_CAPACITY)
 }
 
 #[inline(always)]
@@ -606,11 +621,10 @@ where
     C: Comparator<TSortKey>,
 {
     /// Create a new `TopNComputer`.
-    /// Internally it will allocate a buffer of size `2 * top_n`.
+    /// Internally it will use a buffer of up to `2 * top_n` elements.
     pub fn new_with_comparator(top_n: usize, comparator: C) -> Self {
-        let vec_cap = top_n.max(1) * 2;
         TopNComputer {
-            buffer: Vec::with_capacity(vec_cap),
+            buffer: Vec::with_capacity(initial_capacity(top_n)),
             top_n,
             threshold: None,
             comparator,
@@ -638,13 +652,25 @@ where
     #[inline(always)]
     pub(crate) fn append_doc(&mut self, doc: D, sort_key: TSortKey) {
         if self.buffer.len() == self.buffer.capacity() {
+            self.grow_or_truncate();
+        }
+        // This cannot panic: growing adds capacity, and truncating removes at least one element,
+        // since the buffer is only truncated once it holds 2 * max(top_n, 1) elements.
+        let comparable_doc = ComparableDoc { doc, sort_key };
+        push_assuming_capacity(comparable_doc, &mut self.buffer);
+    }
+
+    #[inline(never)]
+    fn grow_or_truncate(&mut self) {
+        let len = self.buffer.len();
+        let max_len = max_buffer_len(self.top_n);
+        if len < max_len {
+            // Double the capacity, without going past `max_len`.
+            self.buffer.reserve_exact(len.min(max_len - len));
+        } else {
             let median = self.truncate_top_n();
             self.threshold = Some(median);
         }
-        // This cannot panic, because we truncate_median will at least remove one element, since
-        // the min capacity is 2.
-        let comparable_doc = ComparableDoc { doc, sort_key };
-        push_assuming_capacity(comparable_doc, &mut self.buffer);
     }
 
     #[inline(never)]
@@ -702,7 +728,7 @@ fn push_assuming_capacity<T>(el: T, buf: &mut Vec<T>) {
 mod tests {
     use proptest::prelude::*;
 
-    use super::{TopDocs, TopNComputer};
+    use super::{TopDocs, TopNComputer, MAX_INITIAL_CAPACITY};
     use crate::collector::sort_key::{ComparatorEnum, NaturalComparator, ReverseComparator};
     use crate::collector::top_collector::ComparableDoc;
     use crate::collector::{Collector, DocSetCollector};
@@ -833,6 +859,58 @@ mod tests {
                 comparable_docs,
             );
         }
+    }
+
+    #[test]
+    fn test_top_n_computer_huge_top_n() {
+        for top_n in [usize::MAX / 2 + 1, i64::MAX as usize, usize::MAX] {
+            let mut computer: TopNComputer<u32, u32, _> =
+                TopNComputer::new_with_comparator(top_n, NaturalComparator);
+            assert!(computer.buffer.capacity() <= MAX_INITIAL_CAPACITY);
+            for doc in 0..3 {
+                computer.push(doc, doc);
+            }
+            let docs: Vec<u32> = computer
+                .into_sorted_vec()
+                .into_iter()
+                .map(|el| el.doc)
+                .collect();
+            assert_eq!(docs, vec![2, 1, 0]);
+        }
+    }
+
+    #[test]
+    fn test_top_n_computer_grows_past_initial_capacity() {
+        let top_n = 3 * MAX_INITIAL_CAPACITY;
+        let num_docs = 10 * top_n as u32;
+        let mut computer: TopNComputer<u32, u32, _> =
+            TopNComputer::new_with_comparator(top_n, NaturalComparator);
+        for doc in 0..num_docs {
+            // A permutation of `0..num_docs`, so scores are distinct and unordered.
+            computer.push(doc.wrapping_mul(7919) % num_docs, doc);
+        }
+        let scores: Vec<u32> = computer
+            .into_sorted_vec()
+            .into_iter()
+            .map(|el| el.sort_key)
+            .collect();
+        let expected: Vec<u32> = (0..num_docs).rev().take(top_n).collect();
+        assert_eq!(scores, expected);
+    }
+
+    #[test]
+    fn test_top_collector_huge_limit() -> crate::Result<()> {
+        let index = make_index()?;
+        let field = index.schema().get_field("text").unwrap();
+        let query_parser = QueryParser::for_index(&index, vec![field]);
+        let text_query = query_parser.parse_query("droopy tax")?;
+        let searcher = index.reader()?.searcher();
+        for limit in [usize::MAX / 2 + 1, i64::MAX as usize, usize::MAX] {
+            let score_docs: Vec<(Score, DocAddress)> =
+                searcher.search(&text_query, &TopDocs::with_limit(limit).order_by_score())?;
+            assert_eq!(score_docs.len(), 3);
+        }
+        Ok(())
     }
 
     #[test]
