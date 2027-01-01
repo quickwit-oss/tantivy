@@ -44,6 +44,175 @@ mod tests {
     }
 
     #[test]
+    fn test_pruning_in_range() -> crate::Result<()> {
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("body", TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_for_tests()?;
+        for i in 0..777 {
+            let body = format!(
+                "a {}{}{}",
+                "b ".repeat(i % 3),
+                "c ".repeat(i % 5),
+                "d ".repeat(usize::from(i < 300)),
+            );
+            writer.add_document(doc!(field => body))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let reader = searcher.segment_reader(0);
+        let parser = QueryParser::for_index(&index, vec![field]);
+        // Single term, unions, intersection, mixed boolean and default Weight.
+        for text in [
+            "a",
+            "d",
+            "a missing",
+            "a b",
+            "a b c d",
+            "+a +b",
+            "+a -c",
+            "*",
+        ] {
+            let query = parser.parse_query(text)?;
+            let weight = query.weight(EnableScoring::enabled_from_searcher(&searcher))?;
+            for range in [
+                0..0,
+                0..1,
+                127..128,
+                128..129,
+                129..260,
+                255..512,
+                511..776,
+                776..u32::MAX,
+                777..800,
+                0..u32::MAX,
+            ] {
+                for initial in [0.0, 0.1, Score::MAX] {
+                    for raise_threshold in [false, true] {
+                        let mut expected = Vec::new();
+                        weight.for_each_pruning(initial, reader, &mut |doc, score| {
+                            if range.contains(&doc) {
+                                expected.push((doc, score.to_bits()));
+                                if raise_threshold {
+                                    return score;
+                                }
+                            }
+                            initial
+                        })?;
+                        let mut actual = Vec::new();
+                        weight.for_each_pruning_in_range(
+                            initial,
+                            reader,
+                            range.clone(),
+                            &mut |doc, score| {
+                                actual.push((doc, score.to_bits()));
+                                if raise_threshold {
+                                    score
+                                } else {
+                                    initial
+                                }
+                            },
+                        )?;
+                        assert_eq!(actual, expected, "{text} {range:?} {initial}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pruning_in_ranges() -> crate::Result<()> {
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("body", TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_for_tests()?;
+        for i in 0..2053 {
+            let text = format!(
+                "a {}{}{}{}",
+                "b ".repeat(i % 3),
+                "c ".repeat(i % 5),
+                "d ".repeat((i % 7) * usize::from(i < 900)),
+                "e ".repeat(usize::from(i % 257 == 0)),
+            );
+            writer.add_document(doc!(field => text))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let reader = searcher.segment_reader(0);
+        let parser = QueryParser::for_index(&index, vec![field]);
+        let cases = [
+            vec![],
+            vec![0..0, 10..10, 2053..u32::MAX],
+            vec![0..1, 127..128, 128..129, 129..130, 256..257, 2048..u32::MAX],
+            vec![1..2, 7..17, 29..29, 256..259, 1111..1115, 2052..2053],
+            vec![23..124, 190..199, 701..940, 1591..2034],
+            (0..2053).step_by(13).map(|i| i..i + 3).collect(),
+        ];
+        for text in [
+            "a",
+            "b",
+            "d",
+            "e",
+            "missing",
+            "a missing",
+            "b c",
+            "b c d e",
+            "a b c d",
+            "+a +c",
+            "+b +d",
+            "+a -c",
+            "*",
+        ] {
+            let query = parser.parse_query(text)?;
+            let weight = query.weight(EnableScoring::enabled_from_searcher(&searcher))?;
+            for ranges in &cases {
+                for (initial, update) in
+                    [(0.0, false), (0.0, true), (0.1, true), (Score::MAX, false)]
+                {
+                    let mut expected = Vec::new();
+                    let mut threshold = initial;
+                    weight.for_each_pruning(initial, reader, &mut |doc, score| {
+                        if ranges.iter().any(|range| range.contains(&doc)) {
+                            expected.push((doc, score.to_bits()));
+                            if update {
+                                threshold = score;
+                            }
+                        }
+                        threshold
+                    })?;
+                    let mut actual = Vec::new();
+                    weight.for_each_pruning_in_ranges(
+                        initial,
+                        reader,
+                        ranges,
+                        &mut |doc, score| {
+                            actual.push((doc, score.to_bits()));
+                            if update {
+                                score
+                            } else {
+                                initial
+                            }
+                        },
+                    )?;
+                    assert_eq!(actual, expected, "{text} {ranges:?} {initial} {update}");
+                }
+            }
+            for invalid in [[1..3, 2..5], [5..6, 0..2]] {
+                let result =
+                    weight.for_each_pruning_in_ranges(0.0, reader, &invalid, &mut |_, _| {
+                        panic!("unexpected callback")
+                    });
+                assert!(matches!(
+                    result,
+                    Err(crate::TantivyError::InvalidArgument(_))
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     pub fn test_boolean_non_all_term_disjunction() -> crate::Result<()> {
         let (index, text_field) = aux_test_helper()?;
         let query_parser = QueryParser::for_index(&index, vec![text_field]);
