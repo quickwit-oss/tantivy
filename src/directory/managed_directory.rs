@@ -151,6 +151,10 @@ impl ManagedDirectory {
             }
         }
 
+        if !files_to_delete.is_empty() {
+            self.directory.sync_directory()?;
+        }
+
         let mut failed_to_delete_files = vec![];
         let mut deleted_files = vec![];
 
