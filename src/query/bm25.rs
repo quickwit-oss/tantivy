@@ -72,9 +72,9 @@ fn compute_tf_cache(average_fieldnorm: Score) -> Arc<[Score; 256]> {
 #[derive(Clone)]
 pub struct Bm25Weight {
     idf_explain: Option<Explanation>,
-    weight: Score,
+    pub(super) weight: Score,
     cache: Arc<[Score; 256]>,
-    average_fieldnorm: Score,
+    pub(super) average_fieldnorm: Score,
 }
 
 impl Bm25Weight {

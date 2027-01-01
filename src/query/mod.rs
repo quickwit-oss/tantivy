@@ -2,6 +2,7 @@ mod all_query;
 mod automaton_weight;
 mod bitset;
 mod bm25;
+pub(crate) mod bm25_block_maxima;
 mod boolean_query;
 mod boost_query;
 mod const_score_query;

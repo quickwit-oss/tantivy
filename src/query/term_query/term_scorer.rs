@@ -1,7 +1,9 @@
 use crate::docset::DocSet;
 use crate::fieldnorm::FieldNormReader;
+use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::postings::{BlockSegmentPostings, FreqReadingOption, Postings, SegmentPostings};
 use crate::query::bm25::Bm25Weight;
+use crate::query::bm25_block_maxima::Bounds;
 use crate::query::{Explanation, Scorer};
 use crate::{DocId, Score};
 
@@ -10,6 +12,7 @@ pub struct TermScorer {
     postings: SegmentPostings,
     fieldnorm_reader: FieldNormReader,
     similarity_weight: Bm25Weight,
+    pub(super) bounds: Bounds,
 }
 
 impl TermScorer {
@@ -22,6 +25,7 @@ impl TermScorer {
             postings,
             fieldnorm_reader,
             similarity_weight,
+            bounds: Bounds::Standard,
         }
     }
 
@@ -57,6 +61,9 @@ impl TermScorer {
 
     /// Returns the maximum score for the current block.
     ///
+    /// With [crate::Searcher::with_bm25_block_maxima], the bound uses the searcher's
+    /// global average field length. The following limitation applies without that cache.
+    ///
     /// In some rare case, the result may not be exact. In this case a lower value is returned,
     /// (and may lead us to return a lesser document).
     ///
@@ -69,9 +76,20 @@ impl TermScorer {
     ///
     /// (The result is on the other hand guaranteed to be correct if there is only one segment).
     pub fn block_max_score(&mut self) -> Score {
-        self.postings
-            .block_cursor
-            .block_max_score(&self.fieldnorm_reader, &self.similarity_weight)
+        match &self.bounds {
+            Bounds::Standard | Bounds::Short => self
+                .postings
+                .block_cursor
+                .block_max_score(&self.fieldnorm_reader, &self.similarity_weight),
+            Bounds::Conservative => self.similarity_weight.weight,
+            Bounds::Exact(factors) => {
+                // Shallow seeks move the skip reader ahead of the decoded docs.
+                let cursor = &self.postings.block_cursor;
+                let consumed = cursor.doc_freq() - cursor.skip_reader().remaining_docs();
+                let block = consumed as usize / COMPRESSION_BLOCK_SIZE;
+                self.similarity_weight.weight * factors.get(block).copied().unwrap_or(1.0)
+            }
+        }
     }
 
     pub fn term_freq(&self) -> u32 {
@@ -89,7 +107,11 @@ impl TermScorer {
     }
 
     pub fn max_score(&self) -> Score {
-        self.similarity_weight.max_score()
+        match self.bounds {
+            Bounds::Standard => self.similarity_weight.max_score(),
+            // tf / (tf + norm) is at most one, including after f32 rounding.
+            _ => self.similarity_weight.weight,
+        }
     }
 
     pub fn last_doc_in_block(&self) -> DocId {

@@ -68,6 +68,7 @@ impl SearcherGeneration {
 #[derive(Clone)]
 pub struct Searcher {
     inner: Arc<SearcherInner>,
+    pub(crate) block_maxima: Option<Arc<crate::query::bm25_block_maxima::BlockMaxima>>,
 }
 
 impl Searcher {
@@ -248,7 +249,10 @@ impl Searcher {
 
 impl From<Arc<SearcherInner>> for Searcher {
     fn from(inner: Arc<SearcherInner>) -> Self {
-        Searcher { inner }
+        Searcher {
+            inner,
+            block_maxima: None,
+        }
     }
 }
 
