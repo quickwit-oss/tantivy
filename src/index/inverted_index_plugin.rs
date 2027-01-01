@@ -30,7 +30,7 @@ use crate::postings::{
     InvertedIndexSerializer, PerFieldPostingsWriter, Postings, PostingsMerger, PostingsWriter,
     SegmentPostings,
 };
-use crate::schema::document::{Document, Value};
+use crate::schema::document::{Document, ReferenceValue, Value};
 use crate::schema::{Field, FieldType, Schema, DATE_TIME_PRECISION_INDEXED};
 use crate::space_usage::{ComponentSpaceUsage, FIELDNORMS, POSITIONS, POSTINGS, TERMDICT};
 use crate::termdict::{TermMerger, TermOrdinal};
@@ -229,9 +229,7 @@ impl InvertedIndexPluginWriter {
             match field_entry.field_type() {
                 FieldType::Facet(_) => {
                     let mut facet_tokenizer = FacetTokenizer::default(); // this can be global
-                    for value in values {
-                        let value = value.as_value();
-
+                    visit_values(values, &mut |value| {
                         let facet_str = value.as_facet().ok_or_else(make_schema_error)?;
                         let mut facet_tokenizer = facet_tokenizer.token_stream(facet_str);
                         let mut indexing_position = IndexingPosition::default();
@@ -242,21 +240,20 @@ impl InvertedIndexPluginWriter {
                             ctx,
                             &mut indexing_position,
                         );
-                    }
+                        Ok(())
+                    })?;
                 }
                 FieldType::Str(_) => {
                     let mut indexing_position = IndexingPosition::default();
-                    for value in values {
-                        let value = value.as_value();
-
+                    let text_analyzer =
+                        &mut self.per_field_text_analyzers[field.field_id() as usize];
+                    visit_values(values, &mut |value| {
                         let mut token_stream = if let Some(text) = value.as_str() {
-                            let text_analyzer =
-                                &mut self.per_field_text_analyzers[field.field_id() as usize];
                             text_analyzer.token_stream(text)
                         } else if let Some(tok_str) = value.into_pre_tokenized_text() {
                             BoxTokenStream::new(PreTokenizedStream::from(*tok_str.clone()))
                         } else {
-                            continue;
+                            return Ok(());
                         };
 
                         assert!(term_buffer.is_empty());
@@ -267,7 +264,8 @@ impl InvertedIndexPluginWriter {
                             ctx,
                             &mut indexing_position,
                         );
-                    }
+                        Ok(())
+                    })?;
                     if field_entry.has_fieldnorms() {
                         self.fieldnorms_writer
                             .record(doc_id, field, indexing_position.num_tokens);
@@ -275,82 +273,79 @@ impl InvertedIndexPluginWriter {
                 }
                 FieldType::U64(_) => {
                     let mut num_vals = 0;
-                    for value in values {
-                        let value = value.as_value();
-
+                    visit_values(values, &mut |value| {
                         num_vals += 1;
                         let u64_val = value.as_u64().ok_or_else(make_schema_error)?;
                         term_buffer.set_u64(u64_val);
                         postings_writer.subscribe(doc_id, 0u32, term_buffer, ctx);
-                    }
+                        Ok(())
+                    })?;
                     if field_entry.has_fieldnorms() {
                         self.fieldnorms_writer.record(doc_id, field, num_vals);
                     }
                 }
                 FieldType::Date(_) => {
                     let mut num_vals = 0;
-                    for value in values {
-                        let value = value.as_value();
-
+                    visit_values(values, &mut |value| {
                         num_vals += 1;
                         let date_val = value.as_datetime().ok_or_else(make_schema_error)?;
                         term_buffer
                             .set_u64(date_val.truncate(DATE_TIME_PRECISION_INDEXED).to_u64());
                         postings_writer.subscribe(doc_id, 0u32, term_buffer, ctx);
-                    }
+                        Ok(())
+                    })?;
                     if field_entry.has_fieldnorms() {
                         self.fieldnorms_writer.record(doc_id, field, num_vals);
                     }
                 }
                 FieldType::I64(_) => {
                     let mut num_vals = 0;
-                    for value in values {
-                        let value = value.as_value();
-
+                    visit_values(values, &mut |value| {
                         num_vals += 1;
                         let i64_val = value.as_i64().ok_or_else(make_schema_error)?;
                         term_buffer.set_i64(i64_val);
                         postings_writer.subscribe(doc_id, 0u32, term_buffer, ctx);
-                    }
+                        Ok(())
+                    })?;
                     if field_entry.has_fieldnorms() {
                         self.fieldnorms_writer.record(doc_id, field, num_vals);
                     }
                 }
                 FieldType::F64(_) => {
                     let mut num_vals = 0;
-                    for value in values {
-                        let value = value.as_value();
+                    visit_values(values, &mut |value| {
                         num_vals += 1;
                         let f64_val = value.as_f64().ok_or_else(make_schema_error)?;
                         term_buffer.set_f64(f64_val);
                         postings_writer.subscribe(doc_id, 0u32, term_buffer, ctx);
-                    }
+                        Ok(())
+                    })?;
                     if field_entry.has_fieldnorms() {
                         self.fieldnorms_writer.record(doc_id, field, num_vals);
                     }
                 }
                 FieldType::Bool(_) => {
                     let mut num_vals = 0;
-                    for value in values {
-                        let value = value.as_value();
+                    visit_values(values, &mut |value| {
                         num_vals += 1;
                         let bool_val = value.as_bool().ok_or_else(make_schema_error)?;
                         term_buffer.set_bool(bool_val);
                         postings_writer.subscribe(doc_id, 0u32, term_buffer, ctx);
-                    }
+                        Ok(())
+                    })?;
                     if field_entry.has_fieldnorms() {
                         self.fieldnorms_writer.record(doc_id, field, num_vals);
                     }
                 }
                 FieldType::Bytes(_) => {
                     let mut num_vals = 0;
-                    for value in values {
-                        let value = value.as_value();
+                    visit_values(values, &mut |value| {
                         num_vals += 1;
                         let bytes = value.as_bytes().ok_or_else(make_schema_error)?;
                         term_buffer.set_bytes(bytes);
                         postings_writer.subscribe(doc_id, 0u32, term_buffer, ctx);
-                    }
+                        Ok(())
+                    })?;
                     if field_entry.has_fieldnorms() {
                         self.fieldnorms_writer.record(doc_id, field, num_vals);
                     }
@@ -379,14 +374,13 @@ impl InvertedIndexPluginWriter {
                 }
                 FieldType::IpAddr(_) => {
                     let mut num_vals = 0;
-                    for value in values {
-                        let value = value.as_value();
-
+                    visit_values(values, &mut |value| {
                         num_vals += 1;
                         let ip_addr = value.as_ip_addr().ok_or_else(make_schema_error)?;
                         term_buffer.set_ip_addr(ip_addr);
                         postings_writer.subscribe(doc_id, 0u32, term_buffer, ctx);
-                    }
+                        Ok(())
+                    })?;
                     if field_entry.has_fieldnorms() {
                         self.fieldnorms_writer.record(doc_id, field, num_vals);
                     }
@@ -399,6 +393,32 @@ impl InvertedIndexPluginWriter {
         }
         self.max_doc = doc_id + 1;
         Ok(())
+    }
+}
+
+/// Visits each non-array value in `values`, recursively flattening any `ReferenceValue::Array`.
+fn visit_values<'a, V: Value<'a>>(
+    values: impl Iterator<Item = V>,
+    f: &mut impl FnMut(ReferenceValue<'a, V>) -> crate::Result<()>,
+) -> crate::Result<()> {
+    for value in values {
+        visit_value(value, f)?;
+    }
+    Ok(())
+}
+
+fn visit_value<'a, V: Value<'a>>(
+    value: V,
+    f: &mut impl FnMut(ReferenceValue<'a, V>) -> crate::Result<()>,
+) -> crate::Result<()> {
+    match value.as_value() {
+        ReferenceValue::Array(elements) => {
+            for elem in elements {
+                visit_value(elem, f)?;
+            }
+            Ok(())
+        }
+        other => f(other),
     }
 }
 
@@ -707,6 +727,18 @@ fn write_postings_merge(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::net::Ipv6Addr;
+
+    use crate::collector::Count;
+    use crate::query::{PhraseQuery, TermQuery};
+    use crate::schema::{
+        Facet, IndexRecordOption, NumericOptions, OwnedValue, Schema, FAST, INDEXED, STORED, TEXT,
+    };
+    use crate::tokenizer::{PreTokenizedString, Token};
+    use crate::{
+        DateTime, Index, IndexWriter, SingleSegmentIndexWriter, TantivyDocument, TantivyError, Term,
+    };
 
     #[cfg(not(feature = "compare_hash_only"))]
     #[test]
@@ -718,5 +750,300 @@ mod tests {
         assert_eq!(compute_initial_table_size(15_000_000).unwrap(), 1 << 19);
         assert_eq!(compute_initial_table_size(1_000_000_000).unwrap(), 1 << 19);
         assert_eq!(compute_initial_table_size(4_000_000_000).unwrap(), 1 << 19);
+    }
+
+    #[test]
+    fn test_index_array_values_for_all_regular_field_types() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let text_field = schema_builder.add_text_field("text", TEXT | FAST | STORED);
+        let facet_field = schema_builder.add_facet_field("facet", INDEXED);
+        let u64_field = schema_builder.add_u64_field(
+            "u64",
+            NumericOptions::default()
+                .set_indexed()
+                .set_fast()
+                .set_fieldnorm(),
+        );
+        let i64_field = schema_builder.add_i64_field("i64", INDEXED | FAST);
+        let f64_field = schema_builder.add_f64_field("f64", INDEXED | FAST);
+        let bool_field = schema_builder.add_bool_field("bool", INDEXED | FAST);
+        let date_field = schema_builder.add_date_field("date", INDEXED | FAST);
+        let bytes_field = schema_builder.add_bytes_field("bytes", INDEXED | FAST);
+        let ip_field = schema_builder.add_ip_addr_field("ip", INDEXED | FAST);
+        let schema = schema_builder.build();
+
+        let dt1 = DateTime::from_timestamp_secs(1_700_000_000);
+        let dt2 = DateTime::from_timestamp_secs(1_700_000_100);
+        let ip1: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let ip2: Ipv6Addr = "2001:db8::2".parse().unwrap();
+
+        let index = Index::create_in_ram(schema);
+        let mut writer: IndexWriter<BTreeMap<_, _>> = index.writer_for_tests()?;
+
+        let mut doc = BTreeMap::new();
+        doc.insert(
+            text_field,
+            OwnedValue::Array(vec![
+                OwnedValue::Str("quick brown fox".to_string()),
+                OwnedValue::Str("lazy dog".to_string()),
+            ]),
+        );
+        doc.insert(
+            facet_field,
+            OwnedValue::Array(vec![
+                OwnedValue::Facet(Facet::from("/lang/rust")),
+                OwnedValue::Facet(Facet::from("/topic/search")),
+            ]),
+        );
+        doc.insert(
+            u64_field,
+            OwnedValue::Array(vec![OwnedValue::U64(10), OwnedValue::U64(20)]),
+        );
+        doc.insert(
+            i64_field,
+            OwnedValue::Array(vec![OwnedValue::I64(-5), OwnedValue::I64(42)]),
+        );
+        doc.insert(
+            f64_field,
+            OwnedValue::Array(vec![OwnedValue::F64(1.5), OwnedValue::F64(-2.25)]),
+        );
+        doc.insert(
+            bool_field,
+            OwnedValue::Array(vec![OwnedValue::Bool(true), OwnedValue::Bool(false)]),
+        );
+        doc.insert(
+            date_field,
+            OwnedValue::Array(vec![OwnedValue::Date(dt1), OwnedValue::Date(dt2)]),
+        );
+        doc.insert(
+            bytes_field,
+            OwnedValue::Array(vec![
+                OwnedValue::Bytes(b"abc".to_vec()),
+                OwnedValue::Bytes(b"xyz".to_vec()),
+            ]),
+        );
+        doc.insert(
+            ip_field,
+            OwnedValue::Array(vec![OwnedValue::IpAddr(ip1), OwnedValue::IpAddr(ip2)]),
+        );
+
+        writer.add_document(doc)?;
+        writer.commit()?;
+
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+
+        let assert_term_matches = |term: Term, expected: usize| -> crate::Result<()> {
+            let query = TermQuery::new(term, IndexRecordOption::Basic);
+            assert_eq!(searcher.search(&query, &Count)?, expected);
+            Ok(())
+        };
+
+        assert_term_matches(Term::from_field_text(text_field, "quick"), 1)?;
+        assert_term_matches(Term::from_field_text(text_field, "dog"), 1)?;
+
+        // Phrase inside one element matches, but across array elements does not due to
+        // POSITION_GAP.
+        let within_elem_phrase = PhraseQuery::new(vec![
+            Term::from_field_text(text_field, "quick"),
+            Term::from_field_text(text_field, "brown"),
+        ]);
+        assert_eq!(searcher.search(&within_elem_phrase, &Count)?, 1);
+
+        let across_elem_phrase = PhraseQuery::new(vec![
+            Term::from_field_text(text_field, "fox"),
+            Term::from_field_text(text_field, "lazy"),
+        ]);
+        assert_eq!(searcher.search(&across_elem_phrase, &Count)?, 0);
+
+        // Fieldnorms reflect all indexed tokens/values across array elements.
+        let seg_reader = searcher.segment_reader(0);
+        assert_eq!(
+            seg_reader.get_fieldnorms_reader(text_field)?.fieldnorm(0),
+            5
+        );
+        assert_eq!(seg_reader.get_fieldnorms_reader(u64_field)?.fieldnorm(0), 2);
+
+        assert_term_matches(Term::from_facet(facet_field, &Facet::from("/lang/rust")), 1)?;
+        assert_term_matches(Term::from_facet(facet_field, &Facet::from("/topic")), 1)?;
+        assert_term_matches(Term::from_field_u64(u64_field, 10), 1)?;
+        assert_term_matches(Term::from_field_u64(u64_field, 20), 1)?;
+        assert_term_matches(Term::from_field_i64(i64_field, -5), 1)?;
+        assert_term_matches(Term::from_field_i64(i64_field, 42), 1)?;
+        assert_term_matches(Term::from_field_f64(f64_field, 1.5), 1)?;
+        assert_term_matches(Term::from_field_f64(f64_field, -2.25), 1)?;
+        assert_term_matches(Term::from_field_bool(bool_field, true), 1)?;
+        assert_term_matches(Term::from_field_bool(bool_field, false), 1)?;
+        assert_term_matches(Term::from_field_date(date_field, dt1), 1)?;
+        assert_term_matches(Term::from_field_date(date_field, dt2), 1)?;
+        assert_term_matches(Term::from_field_bytes(bytes_field, b"abc"), 1)?;
+        assert_term_matches(Term::from_field_bytes(bytes_field, b"xyz"), 1)?;
+        assert_term_matches(Term::from_field_ip_addr(ip_field, ip1), 1)?;
+        assert_term_matches(Term::from_field_ip_addr(ip_field, ip2), 1)?;
+
+        // Fast fields stay consistent with inverted index.
+        let u64_col = seg_reader.fast_fields().u64("u64")?;
+        assert_eq!(u64_col.values_for_doc(0).collect::<Vec<_>>(), vec![10, 20]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_index_array_with_pre_tokenized_text_and_tantivy_document() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let text_field = schema_builder.add_text_field("text", TEXT);
+        let schema = schema_builder.build();
+
+        let pre_tok = PreTokenizedString {
+            text: "CustomToken".to_string(),
+            tokens: vec![Token {
+                offset_from: 0,
+                offset_to: 11,
+                position: 0,
+                text: "custom_tok".to_string(),
+                position_length: 1,
+            }],
+        };
+
+        let index = Index::create_in_ram(schema);
+        let mut writer = index.writer_for_tests()?;
+        let mut doc = TantivyDocument::new();
+        doc.add_field_value(
+            text_field,
+            &OwnedValue::Array(vec![
+                OwnedValue::Str("hello".to_string()),
+                OwnedValue::Null,
+                OwnedValue::PreTokStr(pre_tok),
+            ]),
+        );
+        writer.add_document(doc)?;
+        writer.commit()?;
+
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+        assert_eq!(
+            searcher.search(
+                &TermQuery::new(
+                    Term::from_field_text(text_field, "hello"),
+                    IndexRecordOption::Basic
+                ),
+                &Count
+            )?,
+            1
+        );
+        assert_eq!(
+            searcher.search(
+                &TermQuery::new(
+                    Term::from_field_text(text_field, "custom_tok"),
+                    IndexRecordOption::Basic
+                ),
+                &Count
+            )?,
+            1
+        );
+        assert_eq!(
+            searcher
+                .segment_reader(0)
+                .get_fieldnorms_reader(text_field)?
+                .fieldnorm(0),
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_index_nested_and_empty_arrays() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let text_field = schema_builder.add_text_field("text", TEXT);
+        let u64_field = schema_builder.add_u64_field("u64", INDEXED);
+        let schema = schema_builder.build();
+
+        let index = Index::create_in_ram(schema);
+        let mut writer: IndexWriter<BTreeMap<_, _>> = index.writer_for_tests()?;
+
+        let mut nested_doc = BTreeMap::new();
+        nested_doc.insert(
+            text_field,
+            OwnedValue::Array(vec![
+                OwnedValue::Array(vec![OwnedValue::Str("alpha".to_string())]),
+                OwnedValue::Str("beta".to_string()),
+            ]),
+        );
+        nested_doc.insert(
+            u64_field,
+            OwnedValue::Array(vec![
+                OwnedValue::Array(vec![OwnedValue::U64(1), OwnedValue::U64(2)]),
+                OwnedValue::U64(3),
+            ]),
+        );
+        writer.add_document(nested_doc)?;
+
+        let mut empty_doc = BTreeMap::new();
+        empty_doc.insert(text_field, OwnedValue::Array(vec![]));
+        empty_doc.insert(u64_field, OwnedValue::Array(vec![]));
+        writer.add_document(empty_doc)?;
+
+        writer.commit()?;
+
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+        assert_eq!(
+            searcher.search(
+                &TermQuery::new(
+                    Term::from_field_text(text_field, "alpha"),
+                    IndexRecordOption::Basic
+                ),
+                &Count
+            )?,
+            1
+        );
+        assert_eq!(
+            searcher.search(
+                &TermQuery::new(
+                    Term::from_field_text(text_field, "beta"),
+                    IndexRecordOption::Basic
+                ),
+                &Count
+            )?,
+            1
+        );
+        for v in [1u64, 2, 3] {
+            assert_eq!(
+                searcher.search(
+                    &TermQuery::new(Term::from_field_u64(u64_field, v), IndexRecordOption::Basic),
+                    &Count
+                )?,
+                1
+            );
+        }
+
+        let seg_reader = searcher.segment_reader(0);
+        let text_norms = seg_reader.get_fieldnorms_reader(text_field)?;
+        assert_eq!(text_norms.fieldnorm(0), 2);
+        assert_eq!(text_norms.fieldnorm(1), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_index_array_type_mismatch_returns_schema_error() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let u64_field = schema_builder.add_u64_field("u64", INDEXED);
+        let schema = schema_builder.build();
+
+        let index = Index::create_in_ram(schema);
+        let mut writer: SingleSegmentIndexWriter<BTreeMap<_, _>> =
+            SingleSegmentIndexWriter::new(index, 15_000_000)?;
+
+        let mut doc = BTreeMap::new();
+        doc.insert(
+            u64_field,
+            OwnedValue::Array(vec![OwnedValue::U64(1), OwnedValue::Str("bad".to_string())]),
+        );
+        let err = writer.add_document(doc).unwrap_err();
+        assert!(
+            matches!(err, TantivyError::SchemaError(_)),
+            "expected SchemaError, got {err:?}"
+        );
+        Ok(())
     }
 }
