@@ -201,11 +201,6 @@ impl CompiledFnCtx {
         unsafe { self.compiled_fn.call(args, &mut self.eval_context) }
     }
 
-    /// Returns the shared compiled expression owned by this context.
-    pub fn compiled_fn(&self) -> &Arc<CompiledFn> {
-        &self.compiled_fn
-    }
-
     #[cfg(test)]
     pub(crate) fn string_arena(&self) -> &StringArena {
         &self.eval_context.string_arena

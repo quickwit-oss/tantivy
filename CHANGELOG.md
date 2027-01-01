@@ -4,6 +4,16 @@ Tantivy Upcoming Release
 ## Breaking change
 - MSRV is now 1.91, required by the `onpair` crate [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
 - `DynamicColumn` has new `PlainStr` and `PlainBytes` variants; exhaustive matches on `DynamicColumn` need new arms [#3179](https://github.com/quickwit-oss/tantivy/pull/3179)(@fulmicoton-dd)
+- `SegmentCollector::collect_block`, `ValueSource::load_block` and the callback of `Weight::for_each_no_score` take a `StrictlySortedU32Slice` instead of a `&[DocId]`. It dereferences to a slice, so usually only the signature has to change. Use `StrictlySortedU32Slice::try_new` or `StrictlySortedU32Slice::assume_sorted` to build one from a slice. This type and its owned version, `StrictlySortedU32Vec`, are exported by `tantivy` [#3394](https://github.com/quickwit-oss/tantivy/pull/3394)(@fulmicoton)
+- `ValueSource::load_block` takes a single `ValueSourceBuffers` instead of three buffers, and returns a `DocValueBlock`, which states whether each doc has exactly one value, at most one value, or any number of values. [#3402](https://github.com/quickwit-oss/tantivy/pull/3402)(@fulmicoton)
+- `Column::row_ids_for_docs`, `ColumnIndex::docids_to_rowids` and `OptionalIndex::rank_if_exists_batch` of `tantivy-columnar` take a `StrictlySortedU32Slice` instead of a `&[DocId]`. Unsorted doc ids are not supported anymore [#3394](https://github.com/quickwit-oss/tantivy/pull/3394)(@fulmicoton)
+- `Column::first_vals` of `tantivy-columnar` takes a `StrictlySortedU32Slice` instead of a `&[DocId]`. Unsorted doc ids are not supported anymore [#3411](https://github.com/quickwit-oss/tantivy/pull/3411)(@fulmicoton)
+- The `DocSet` documentation now states that doc ids must be strictly increasing. Custom implementations returning the same doc twice were already incorrect, and can now panic in debug builds [#3394](https://github.com/quickwit-oss/tantivy/pull/3394)(@fulmicoton)
+
+## Bugfixes
+- **Aggregation**
+    - Fix composite aggregation counting a document several times when it yields the same key several times, because of a repeated value or of several values in the same histogram interval. `doc_count` is now the number of documents, like in Elasticsearch, so it can be lower than before on multivalued fields. Sub-aggregations also received these documents several times, and could read the values of documents outside of the bucket [#3394](https://github.com/quickwit-oss/tantivy/pull/3394)(@fulmicoton)
+    - Fix `value_count` ignoring `missing` on text and IP fields. Documents without a value are now counted, like for the other field types [#3402](https://github.com/quickwit-oss/tantivy/pull/3402)(@fulmicoton)
 
 
 Tantivy 0.27.0

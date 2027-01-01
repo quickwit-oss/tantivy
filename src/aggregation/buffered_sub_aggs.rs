@@ -1,5 +1,7 @@
 use std::fmt::Debug;
 
+use common::StrictlySortedU32Vec;
+
 use super::segment_agg_result::SegmentAggregationCollector;
 use crate::aggregation::agg_data::AggregationsSegmentCtx;
 use crate::aggregation::BucketId;
@@ -182,7 +184,7 @@ pub(crate) struct LowCardSubAggBuffer {
     /// Buffer doc ids per bucket for sub-aggregations.
     ///
     /// The outer Vec is indexed by BucketId.
-    per_bucket_docs: Vec<Vec<DocId>>,
+    per_bucket_docs: Vec<StrictlySortedU32Vec>,
 }
 
 impl LowCardSubAggBuffer {
@@ -205,7 +207,8 @@ impl SubAggBuffer for LowCardSubAggBuffer {
     fn push(&mut self, bucket_id: BucketId, doc_id: DocId) {
         let idx = bucket_id as usize;
         if self.per_bucket_docs.len() <= idx {
-            self.per_bucket_docs.resize_with(idx + 1, Vec::new);
+            self.per_bucket_docs
+                .resize_with(idx + 1, StrictlySortedU32Vec::default);
         }
         self.per_bucket_docs[idx].push(doc_id);
     }
@@ -219,7 +222,7 @@ impl SubAggBuffer for LowCardSubAggBuffer {
         let max_bucket = (self.per_bucket_docs.len() as BucketId).saturating_sub(1);
         sub_agg.prepare_max_bucket(max_bucket, agg_data)?;
         for (bucket_id, docs) in self.per_bucket_docs.iter().enumerate() {
-            sub_agg.collect(bucket_id as BucketId, docs, agg_data)?;
+            sub_agg.collect(bucket_id as BucketId, docs.as_sorted_ref(), agg_data)?;
         }
 
         self.clear();
