@@ -19,7 +19,7 @@ use crate::aggregation::intermediate_agg_result::{
     IntermediateAggregationResult, IntermediateAggregationResults, IntermediateMetricResult,
 };
 use crate::aggregation::segment_agg_result::SegmentAggregationCollector;
-use crate::aggregation::value_source::ValueSource;
+use crate::aggregation::value_source::{LoadedValues, ValueSource};
 use crate::aggregation::*;
 use crate::TantivyError;
 
@@ -135,11 +135,14 @@ impl SegmentAggregationCollector for SegmentNumericCardinalityCollector {
         docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
-        agg_data.column_block_accessor.fetch_block_with_missing(
-            docs,
-            &mut *self.accessor,
-            self.missing_value_for_accessor,
-        );
+        let loaded: LoadedValues = self
+            .accessor
+            .load_values(docs, &mut agg_data.value_source_buffers);
+        // Inserting the missing value once is enough, regardless of the number of docs.
+        let missing_opt: Option<u64> = self
+            .missing_value_for_accessor
+            .filter(|_| loaded.num_docs_without_value > 0);
+        let values = loaded.values.iter().copied().chain(missing_opt);
         let cardinality = self.buckets[parent_bucket_id as usize]
             .as_mut()
             .ok_or_else(|| {
@@ -147,14 +150,13 @@ impl SegmentAggregationCollector for SegmentNumericCardinalityCollector {
                     "collection should not happen after finalization".to_string(),
                 )
             })?;
-        let col_block_accessor = &agg_data.column_block_accessor;
         if let Some(compact_space_accessor) = self.compact_space_accessor.as_ref() {
-            for val in col_block_accessor.iter_vals() {
+            for val in values {
                 let val: u128 = compact_space_accessor.compact_to_u128(val as u32);
                 cardinality.insert(val);
             }
         } else {
-            for val in col_block_accessor.iter_vals() {
+            for val in values {
                 cardinality.insert(val);
             }
         }

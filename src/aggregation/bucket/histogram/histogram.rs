@@ -578,24 +578,22 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         let offset = self.req_data.offset;
         let get_bucket_pos = |val| get_bucket_pos_f64(val, interval, offset) as i64;
 
-        let accessor = &mut agg_data.column_block_accessor;
-        accessor.fetch_block_with_missing_unique_per_doc(
-            docs,
-            &mut *self.req_data.accessor,
-            None,
-            false,
-        );
+        let block: DocValues = self
+            .req_data
+            .accessor
+            .load_block(docs, &mut agg_data.value_source_buffers)
+            .into_distinct_doc_values(None);
         // Known single-valued sources compile out deduplication; otherwise check the loaded batch.
-        let multivalued = SOURCE_CONTAINS_MULTIVALUES && accessor.is_batch_multivalued();
+        let multivalued = SOURCE_CONTAINS_MULTIVALUES && block.is_multivalued();
         // Document IDs are needed for child collection and multivalued deduplication.
         if self.sub_agg.is_some() || multivalued {
             let mut previous = None;
-            for (doc, val) in accessor.iter_docid_vals(&docs) {
+            for (doc, val) in block.iter() {
                 let val = f64_from_fastfield_u64(val, self.column_type);
                 if bounds.contains(val) {
                     let bucket_pos = get_bucket_pos(val);
                     if multivalued {
-                        // The fetcher makes equal bucket hits consecutive within each document.
+                        // `DocValues` makes equal bucket hits consecutive within each document.
                         if previous == Some((doc, bucket_pos)) {
                             continue;
                         }
@@ -612,7 +610,7 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
                 }
             }
         } else {
-            for val in accessor.iter_vals() {
+            for &val in block.values() {
                 let val = f64_from_fastfield_u64(val, self.column_type);
                 if bounds.contains(val) {
                     let bucket = store.get_or_create(
@@ -714,35 +712,25 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool>
         let interval = self.req_data.req.interval;
         let offset = self.req_data.offset;
         let dense_range = self.dense_range;
-        let accessor = &mut agg_data.column_block_accessor;
-        accessor.fetch_block_with_missing_unique_per_doc(
-            docs,
-            &mut *self.req_data.accessor,
-            None,
-            false,
-        );
-        let multivalued = SOURCE_CONTAINS_MULTIVALUES && accessor.is_batch_multivalued();
+        let block: DocValues = self
+            .req_data
+            .accessor
+            .load_block(docs, &mut agg_data.value_source_buffers)
+            .into_distinct_doc_values(None);
+        let multivalued = SOURCE_CONTAINS_MULTIVALUES && block.is_multivalued();
         let mut previous = None;
         let mut mem_delta_total: u64 = 0;
-        // Index in `docs` of the current doc.
-        let mut doc_idx = 0usize;
-        let mut pairs = accessor.iter_docid_vals(&docs).peekable();
-        while let Some(&(first_doc, _)) = pairs.peek() {
-            while docs[doc_idx] < first_doc {
-                doc_idx += 1;
-            }
-            let parent_bucket_id = bucket_ids[doc_idx];
-            let store = &mut self.parent_buckets[parent_bucket_id as usize];
+        let mut pairs = block.iter().peekable();
+        let mut run_end = 0usize;
+        // Docs are strictly increasing, so the last doc of a run of docs of the same bucket is
+        // enough to delimit its values.
+        for bucket_run in bucket_ids.chunk_by(|left, right| left == right) {
+            run_end += bucket_run.len();
+            let last_doc: DocId = docs[run_end - 1];
+            let store = &mut self.parent_buckets[bucket_run[0] as usize];
             let mem_pre = store.memory_consumption();
             store.maybe_densify(dense_range);
-            while let Some(&(doc, val)) = pairs.peek() {
-                while docs[doc_idx] < doc {
-                    doc_idx += 1;
-                }
-                if bucket_ids[doc_idx] != parent_bucket_id {
-                    break;
-                }
-                pairs.next();
+            while let Some((doc, val)) = pairs.next_if(|(doc, _)| *doc <= last_doc) {
                 let val = f64_from_fastfield_u64(val, self.column_type);
                 if !bounds.contains(val) {
                     continue;
@@ -1415,8 +1403,9 @@ mod tests {
 
     /// Exercises the switch from sparse hash map to dense `Vec` storage. The switch happens at a
     /// block boundary (a block is `COLLECT_BLOCK_BUFFER_LEN` = 64 docs), so we need many docs in a
-    /// single segment, densely covering the bucket range. `with_sub_agg` toggles the `iter_vals`
-    /// fast path vs. the `iter_docid_vals` path used when there is a sub aggregation.
+    /// single segment, densely covering the bucket range. `with_sub_agg` toggles the
+    /// `DocValues::values` fast path vs. the `DocValues::iter` path used when there is a sub
+    /// aggregation.
     fn histogram_dense_storage_test_with_opt(with_sub_agg: bool) -> crate::Result<()> {
         let num_buckets = 50usize;
         let docs_per_bucket = 10usize;

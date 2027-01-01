@@ -305,18 +305,16 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
-        let accessor = &mut agg_data.column_block_accessor;
-        accessor.fetch_block_with_missing_unique_per_doc(
-            docs,
-            &mut *self.req_data.accessor,
-            None,
-            false,
-        );
+        let block = self
+            .req_data
+            .accessor
+            .load_block(docs, &mut agg_data.value_source_buffers)
+            .into_distinct_doc_values(None);
 
         let buckets = &mut self.parent_buckets[parent_bucket_id as usize];
 
         // Known single-valued sources compile out deduplication; otherwise check the loaded batch.
-        let multivalued = SOURCE_CONTAINS_MULTIVALUES && accessor.is_batch_multivalued();
+        let multivalued = SOURCE_CONTAINS_MULTIVALUES && block.is_multivalued();
         let mut record = |entry: &mut SegmentRangeAndBucketEntry, doc| {
             entry.bucket.doc_count += 1;
             if let Some(sub_agg) = self.sub_agg.as_mut() {
@@ -326,7 +324,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         if self.prefix_max_ends.is_empty() {
             // Disjoint ranges need only one lookup per value.
             let mut previous = None;
-            for (doc, val) in accessor.iter_docid_vals(&docs) {
+            for (doc, val) in block.iter() {
                 let pos = get_bucket_pos(val, buckets);
                 if multivalued {
                     if previous == Some((doc, pos)) {
@@ -338,7 +336,7 @@ impl<B: SubAggBuffer, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
             }
         } else {
             let mut previous = None;
-            for (doc, val) in accessor.iter_docid_vals(&docs) {
+            for (doc, val) in block.iter() {
                 // Skip the prefix that has already ended, and stop at the first
                 // range that has not started yet. Nested ranges can end in any order.
                 // MAX may be open. Check exact membership below.

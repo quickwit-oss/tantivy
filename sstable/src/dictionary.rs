@@ -476,6 +476,9 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
     /// Returns the terms for a _sorted_ list of term ordinals.
     ///
     /// Returns true if and only if all terms have been found.
+    // Decoding the terms is ~20% slower when the compiler does not inline this function in its
+    // caller.
+    #[inline]
     pub fn sorted_ords_to_term_cb(
         &self,
         ords: &[TermOrdinal],
