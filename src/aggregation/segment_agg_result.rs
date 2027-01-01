@@ -5,6 +5,8 @@
 
 use std::fmt::Debug;
 
+use common::StrictlySortedU32Slice;
+
 pub(crate) use super::agg_limits::AggregationLimitsGuard;
 use super::intermediate_agg_result::IntermediateAggregationResults;
 use crate::aggregation::agg_data::AggregationsSegmentCtx;
@@ -32,10 +34,8 @@ impl BucketIdProvider {
 /// to different buckets do not need to be ordered relative to each other.
 ///
 /// Bucket collectors may buffer submissions across calls and combine them into
-/// one child collector call without sorting or deduplicating. Downstream value
-/// loading requires ascending, duplicate-free document IDs for contiguous-range
-/// decoding and ordered missing-value handling. Ordering only within each call
-/// is therefore insufficient.
+/// one child collector call without sorting or deduplicating. Ordering only within
+/// each call is therefore insufficient.
 pub trait SegmentAggregationCollector: Debug {
     fn add_intermediate_aggregation_result(
         &mut self,
@@ -46,16 +46,16 @@ pub trait SegmentAggregationCollector: Debug {
 
     /// Collect docs for one bucket.
     ///
-    /// `docs` must be strictly increasing. Its first document ID, if any, must be
-    /// greater than every document ID previously submitted to `parent_bucket_id`
-    /// through either collection method. See the trait's document ordering contract.
+    /// The first document ID of `docs`, if any, must be greater than every document ID
+    /// previously submitted to `parent_bucket_id` through either collection method. See
+    /// the trait's document ordering contract.
     ///
     /// The caller must call `prepare_max_bucket` for at least `parent_bucket_id`
     /// before collecting.
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()>;
 
@@ -85,7 +85,12 @@ pub trait SegmentAggregationCollector: Debug {
             while end < bucket_ids.len() && bucket_ids[end] == bucket_id {
                 end += 1;
             }
-            self.collect(bucket_id, &docs[start..end], agg_data)?;
+            // All of these docs were submitted to the same bucket, so they are strictly increasing.
+            self.collect(
+                bucket_id,
+                StrictlySortedU32Slice::assume_sorted(&docs[start..end]),
+                agg_data,
+            )?;
             start = end;
         }
         Ok(())
@@ -164,7 +169,7 @@ impl SegmentAggregationCollector for GenericSegmentAggregationResultsCollector {
     fn collect(
         &mut self,
         parent_bucket_id: BucketId,
-        docs: &[crate::DocId],
+        docs: StrictlySortedU32Slice<'_>,
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
         for collector in &mut self.aggs {

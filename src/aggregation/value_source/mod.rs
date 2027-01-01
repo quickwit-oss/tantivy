@@ -1,4 +1,5 @@
-mod block_accessor;
+mod clear_on_borrow;
+mod doc_value_block;
 #[cfg(feature = "jitexpr")]
 pub(crate) mod jitexpr_value_source;
 mod value_source_registry;
@@ -9,17 +10,42 @@ pub(crate) mod tests;
 use std::borrow::Borrow;
 use std::io;
 
-pub(crate) use block_accessor::ColumnBlockAccessor;
+pub use clear_on_borrow::ClearOnBorrow;
 use columnar::{
-    Cardinality, Column, ColumnType, ColumnValues, Dictionary, DictionaryEncodedStrColumn,
-    MonotonicallyMappableToU64, RowId,
+    Cardinality, Column, ColumnType, ColumnValues, Dictionary, DictionaryEncodedStrColumn, RowId,
 };
+use common::StrictlySortedU32Slice;
+pub use doc_value_block::DocValueBlock;
+pub(crate) use doc_value_block::DocValues;
 #[cfg(feature = "jitexpr")]
 pub use jitexpr_value_source::JitExprValueSourceProvider;
 pub use value_source_registry::{ValueSourceProvider, ValueSourceRegistry};
 
-use crate::aggregation::f64_from_fastfield_u64;
 use crate::DocId;
+
+/// Buffers a [`ValueSource`] loads its values into, reused across blocks to avoid allocations.
+///
+/// A source is free to use a buffer it does not return as scratch.
+#[derive(Clone, Debug, Default)]
+pub struct ValueSourceBuffers {
+    /// The values, in their monotonic `u64` representation.
+    pub values: ClearOnBorrow<u64>,
+    /// The doc of each value. Not needed for a full block.
+    pub doc_ids: ClearOnBorrow<DocId>,
+    /// Scratch buffer, to translate doc ids into the row ids of their values.
+    pub row_ids: ClearOnBorrow<RowId>,
+}
+
+/// The values of a block of docs without their docs, returned by [`ValueSource::load_values`] and
+/// [`ValueSource::load_distinct_values`].
+#[derive(Debug)]
+pub struct LoadedValues<'a> {
+    /// The values of the docs, in an unspecified order.
+    pub values: &'a [u64],
+    /// Number of requested docs that do not have any value. 0 if the caller did not ask for it,
+    /// see [`ValueSource::load_distinct_values`].
+    pub num_docs_without_value: usize,
+}
 
 /// A source of values for a block of documents.
 pub trait ValueSource: std::fmt::Debug {
@@ -29,40 +55,57 @@ pub trait ValueSource: std::fmt::Debug {
     /// values are dictionary ordinals and IP addresses use the compact space ord.
     fn column_type(&self) -> ColumnType;
 
-    /// Loads the values for `docs` into `values`.
-    ///
-    /// Precondition: `docs` has to be strictly increasing.
-    ///
-    /// The output buffers are reused across blocks: on entry, `values` and `docids`
-    /// hold stale data from a previous call. Implementations must clear their
-    /// content (not append to it).
-    ///
-    /// On return, depending on the returned `Cardinality`:
-    /// - `Full`: `values.len() == docs.len()` and `values[i]` is the value of `docs[i]`. `docids`
-    ///   is left unspecified and must not be read by the caller.
-    /// - `Optional` / `Multivalued`: `docids.len() == values.len()` and `values[i]` is a value of
-    ///   `docids[i]`. `docids` only contains docs from `docs`. A doc is repeated once per value.
-    ///
-    /// `row_ids` is scratch the implementation may use freely.
+    /// Loads the values of `docs`. The returned block borrows `buffers`.
     ///
     /// Takes `&mut self` so that implementations can keep per-segment state (caches, scratch
     /// buffers) across blocks. Each source is owned by a single collector.
-    fn load_block(
+    fn load_block<'a>(
         &mut self,
-        docs: &[DocId],
-        values: &mut Vec<u64>,
-        docids: &mut Vec<DocId>,
-        row_ids: &mut Vec<RowId>,
-    ) -> Cardinality;
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> DocValueBlock<'a>;
 
-    /// Returns a source with the same docs, and the values converted to `f64`.
+    /// Loads all of the values of `docs`, duplicates included, for callers that do not need to know
+    /// which doc a value belongs to.
     ///
-    /// Only changes `U64` and `I64` sources: the other types are returned unchanged. `u64` and
-    /// `i64` values above 2^53 are rounded.
+    /// The default implementation relies on `load_block`. Sources that can skip the doc ids should
+    /// override it.
+    fn load_values<'a>(
+        &mut self,
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> LoadedValues<'a> {
+        self.load_block(docs, buffers).into_loaded_values()
+    }
+
+    /// Loads the values of `docs` to count docs: a value repeated within one doc is returned once.
     ///
-    /// Used by the metric aggregations, which collect `f64` values anyway, so that a `missing`
-    /// value the column type cannot represent (e.g. `-1` for a `u64` column) is not corrupted.
-    fn to_f64(self: Box<Self>) -> Box<dyn ValueSource>;
+    /// If `count_missing` is false, `num_docs_without_value` is 0. Counting the docs without a
+    /// value has a cost for multivalued sources.
+    fn load_distinct_values<'a>(
+        &mut self,
+        docs: StrictlySortedU32Slice<'a>,
+        count_missing: bool,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> LoadedValues<'a> {
+        let at_most_one_value: bool = if let Some(column) = self.as_physical_column() {
+            !column.index.get_cardinality().is_multivalue()
+        } else {
+            // A computed source can return several values per doc.
+            false
+        };
+        if !at_most_one_value {
+            return self
+                .load_block(docs, buffers)
+                .into_distinct_values(count_missing);
+        }
+        // There is no duplicate to remove, so we do not need the doc of each value.
+        let mut loaded: LoadedValues = self.load_values(docs, buffers);
+        if !count_missing {
+            loaded.num_docs_without_value = 0;
+        }
+        loaded
+    }
 
     /// Returns the physical column, if this source is backed by one.
     fn as_physical_column(&self) -> Option<&Column<u64>> {
@@ -145,32 +188,61 @@ impl<ColumnRef: Borrow<Column<u64>> + std::fmt::Debug> ValueSource for (ColumnRe
     }
 
     #[inline]
-    fn load_block(
+    fn load_block<'a>(
         &mut self,
-        docs: &[DocId],
-        values: &mut Vec<u64>,
-        docids: &mut Vec<DocId>,
-        row_ids: &mut Vec<RowId>,
-    ) -> Cardinality {
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> DocValueBlock<'a> {
         let column = self.0.borrow();
-        let cardinality = column.index.get_cardinality();
+        let cardinality: Cardinality = column.index.get_cardinality();
         if cardinality.is_full() {
-            load_full_column_values(docs, &*column.values, values);
-        } else {
-            docids.clear();
-            row_ids.clear();
-            column.row_ids_for_docs(docs, docids, row_ids);
-            values.resize(row_ids.len(), 0u64);
-            column.values.get_vals(row_ids, values);
+            let values: &'a mut Vec<u64> =
+                load_full_column_values(docs, &*column.values, &mut buffers.values);
+            return DocValueBlock::Full { docs, values };
         }
-        cardinality
+        let doc_ids: &'a mut Vec<DocId> = buffers.doc_ids.borrow_cleared();
+        let row_ids: &'a mut Vec<RowId> = buffers.row_ids.borrow_cleared();
+        column.row_ids_for_docs(docs, doc_ids, row_ids);
+        let values: &'a mut Vec<u64> = buffers.values.borrow_uncleared(row_ids.len());
+        column.values.get_vals(row_ids, values);
+        if cardinality.is_multivalue() {
+            DocValueBlock::Multivalued {
+                requested_docs: docs,
+                docs: doc_ids,
+                values,
+            }
+        } else {
+            DocValueBlock::Optional {
+                requested_docs: docs,
+                docs: doc_ids,
+                values,
+            }
+        }
     }
 
-    fn to_f64(self: Box<Self>) -> Box<dyn ValueSource> {
-        // We clone the column (cheap: `Arc`s), as `ColumnRef` may be a reference.
-        let (column_ref, column_type) = *self;
-        let column: Column<u64> = column_ref.borrow().clone();
-        coerce_to_f64(Box::new((column, column_type)))
+    // Always inlined in `load_distinct_values`: a nested `terms` gets blocks of one or two docs, so
+    // an additional call per block is measurable.
+    #[inline(always)]
+    fn load_values<'a>(
+        &mut self,
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> LoadedValues<'a> {
+        let column = self.0.borrow();
+        if column.index.get_cardinality().is_full() {
+            return LoadedValues {
+                values: load_full_column_values(docs, &*column.values, &mut buffers.values),
+                num_docs_without_value: 0,
+            };
+        }
+        let row_ids: &'a mut Vec<RowId> = buffers.row_ids.borrow_cleared();
+        let num_docs_with_value: usize = column.index.append_rowids(docs, row_ids);
+        let values: &'a mut Vec<u64> = buffers.values.borrow_uncleared(row_ids.len());
+        column.values.get_vals(row_ids, values);
+        LoadedValues {
+            values,
+            num_docs_without_value: docs.len() - num_docs_with_value,
+        }
     }
 
     #[inline]
@@ -187,18 +259,21 @@ impl ValueSource for DictionaryEncodedStrColumn {
     }
 
     #[inline]
-    fn load_block(
+    fn load_block<'a>(
         &mut self,
-        docs: &[DocId],
-        values: &mut Vec<u64>,
-        docids: &mut Vec<DocId>,
-        row_ids: &mut Vec<RowId>,
-    ) -> Cardinality {
-        (self.ords(), ColumnType::Str).load_block(docs, values, docids, row_ids)
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> DocValueBlock<'a> {
+        (self.ords(), ColumnType::Str).load_block(docs, buffers)
     }
 
-    fn to_f64(self: Box<Self>) -> Box<dyn ValueSource> {
-        self
+    #[inline(always)]
+    fn load_values<'a>(
+        &mut self,
+        docs: StrictlySortedU32Slice<'a>,
+        buffers: &'a mut ValueSourceBuffers,
+    ) -> LoadedValues<'a> {
+        (self.ords(), ColumnType::Str).load_values(docs, buffers)
     }
 
     #[inline]
@@ -215,89 +290,32 @@ impl ValueSource for DictionaryEncodedStrColumn {
     }
 }
 
-/// Wraps a `U64` or `I64` source in an `F64CoercedValueSource`. Returns the other sources
-/// unchanged.
+/// Loads the value of each doc into `buffer`, and returns them: `values[i]` is the value of
+/// `docs[i]`.
 ///
-/// For the `ValueSource::to_f64` implementations that have no cheaper way to produce `f64`.
-pub(crate) fn coerce_to_f64(source: Box<dyn ValueSource>) -> Box<dyn ValueSource> {
-    let inner_type = source.column_type();
-    if !matches!(inner_type, ColumnType::U64 | ColumnType::I64) {
-        return source;
-    }
-    Box::new(F64CoercedValueSource {
-        inner: source,
-        inner_type,
-    })
-}
-
-/// A `U64` or `I64` source, with its values converted to `f64`. See `ValueSource::to_f64`.
-///
-/// The values are converted in place after each `load_block` of the inner source. This keeps the
-/// batched path of the inner source, for one more virtual call per block. (Mapping the column
-/// values with `monotonic_map_column` would add a virtual call per value instead.)
-#[derive(Debug)]
-pub(crate) struct F64CoercedValueSource {
-    inner: Box<dyn ValueSource>,
-    /// Invariant: `U64` or `I64`, the column type of `inner`.
-    inner_type: ColumnType,
-}
-
-impl ValueSource for F64CoercedValueSource {
-    fn column_type(&self) -> ColumnType {
-        ColumnType::F64
-    }
-
-    fn load_block(
-        &mut self,
-        docs: &[DocId],
-        values: &mut Vec<u64>,
-        docids: &mut Vec<DocId>,
-        row_ids: &mut Vec<RowId>,
-    ) -> Cardinality {
-        let cardinality = self.inner.load_block(docs, values, docids, row_ids);
-        let inner_type = self.inner_type;
-        for value in values.iter_mut() {
-            *value = f64_from_fastfield_u64(*value, inner_type).to_u64();
-        }
-        cardinality
-    }
-
-    fn to_f64(self: Box<Self>) -> Box<dyn ValueSource> {
-        self
-    }
-}
-
-/// `docs` has to be sorted ascending and free of duplicates.
+/// Precondition: `column_values` belongs to a full column, so that doc ids are also row ids.
 #[inline]
-fn load_full_column_values(
-    docs: &[DocId],
+pub(crate) fn load_full_column_values<'a>(
+    docs: StrictlySortedU32Slice<'_>,
     column_values: &dyn ColumnValues<u64>,
-    values: &mut Vec<u64>,
-) {
-    // Skip the resize when already the right length (common case: fixed-size blocks).
-    if values.len() != docs.len() {
-        values.resize(docs.len(), 0u64);
-    }
+    buffer: &'a mut ClearOnBorrow<u64>,
+) -> &'a mut Vec<u64> {
+    let values: &'a mut Vec<u64> = buffer.borrow_uncleared(docs.len());
     // When the docs form a contiguous ascending run we can fetch the values as a single range.
     // This lets codecs (e.g. bitpacked) bulk-decode the slice instead of gathering value-by-value.
     if is_contiguous(docs) {
         column_values.get_range(docs[0] as u64, values);
     } else {
-        column_values.get_vals(docs, values);
+        column_values.get_vals(&docs, values);
     }
+    values
 }
 
 /// Returns true if `docs` is a contiguous ascending run `[d, d + 1, ..., d + n - 1]`.
-///
-/// `docs` has to be sorted ascending and free of duplicates.
 #[inline]
-fn is_contiguous(docs: &[u32]) -> bool {
+fn is_contiguous(docs: StrictlySortedU32Slice<'_>) -> bool {
     let (Some(&first), Some(&last)) = (docs.first(), docs.last()) else {
         return false;
     };
-    debug_assert!(
-        docs.windows(2).all(|w| w[0] < w[1]),
-        "fetch_block requires docs sorted ascending without duplicates"
-    );
     (last - first) as usize + 1 == docs.len()
 }

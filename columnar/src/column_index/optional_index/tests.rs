@@ -168,6 +168,7 @@ fn test_optional_index_translate() {
 }
 
 fn assert_rank_if_exists_batch_matches_scalar(optional_index: &OptionalIndex, doc_ids: &[DocId]) {
+    let doc_ids: StrictlySortedU32Slice = StrictlySortedU32Slice::try_new(doc_ids).unwrap();
     let mut expected_doc_ids = vec![u32::MAX];
     let mut expected_row_ids = vec![u32::MAX];
     for &doc_id in doc_ids {
@@ -215,7 +216,6 @@ fn test_optional_index_rank_if_exists_batch_sparse_blocks() {
         1,
         2,
         3,
-        3,
         49,
         50,
         ELEMENTS_PER_BLOCK - 1,
@@ -226,20 +226,9 @@ fn test_optional_index_rank_if_exists_batch_sparse_blocks() {
         2 * ELEMENTS_PER_BLOCK + 199,
         2 * ELEMENTS_PER_BLOCK + 200,
         3 * ELEMENTS_PER_BLOCK,
+        u32::MAX,
     ];
     assert_rank_if_exists_batch_matches_scalar(&optional_index, &sorted_doc_ids);
-
-    // Arbitrary input order and duplicate doc ids retain the scalar lookup semantics.
-    let unsorted_doc_ids = [
-        2 * ELEMENTS_PER_BLOCK + 200,
-        3,
-        ELEMENTS_PER_BLOCK,
-        1,
-        3,
-        u32::MAX,
-        50,
-    ];
-    assert_rank_if_exists_batch_matches_scalar(&optional_index, &unsorted_doc_ids);
 }
 
 #[test]
