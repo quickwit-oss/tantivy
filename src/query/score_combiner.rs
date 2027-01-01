@@ -104,3 +104,37 @@ impl ScoreCombiner for DisjunctionMaxCombiner {
         self.max + (self.sum - self.max) * self.tie_breaker
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{DisjunctionMaxCombiner, ScoreCombiner};
+    use crate::query::{ConstScorer, VecDocSet};
+
+    #[test]
+    fn test_dismax_counts_only_one_maximum_at_full_weight() {
+        let mut max_only = DisjunctionMaxCombiner::default();
+        let mut dismax = DisjunctionMaxCombiner::with_tie_breaker(0.25);
+
+        for score in [1.0, 4.0, 2.0, 4.0] {
+            let mut scorer = ConstScorer::new(VecDocSet::from(vec![0]), score);
+            max_only.update(&mut scorer);
+            dismax.update(&mut scorer);
+        }
+
+        assert_eq!(max_only.score(), 4.0);
+        // The other 4.0 contributes to the tie breaker, just like the smaller scores.
+        assert_eq!(dismax.score(), 4.0 + 0.25 * (1.0 + 2.0 + 4.0));
+    }
+
+    #[test]
+    fn test_dismax_clear_preserves_tie_breaker() {
+        let mut dismax = DisjunctionMaxCombiner::with_tie_breaker(0.5);
+        dismax.update(&mut ConstScorer::new(VecDocSet::from(vec![0]), 8.0));
+        dismax.clear();
+        assert_eq!(dismax.score(), 0.0);
+
+        dismax.update(&mut ConstScorer::new(VecDocSet::from(vec![1]), 2.0));
+        dismax.update(&mut ConstScorer::new(VecDocSet::from(vec![1]), 1.0));
+        assert_eq!(dismax.score(), 2.5);
+    }
+}
