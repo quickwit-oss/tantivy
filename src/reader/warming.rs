@@ -148,16 +148,18 @@ impl WarmingStateInner {
     /// [`std::panic::catch_unwind`].
     fn gc_loop(inner: Weak<Mutex<WarmingStateInner>>) {
         for _ in crossbeam_channel::tick(GC_INTERVAL) {
-            if let Some(inner) = inner.upgrade() {
-                // rely on deterministic gc in tests
-                #[cfg(not(test))]
-                if let Err(err) = std::panic::catch_unwind(|| inner.lock().unwrap().gc_maybe()) {
-                    error!("Panic in Warmer GC {err:?}");
-                }
-                // avoid unused var warning in tests
-                #[cfg(test)]
-                drop(inner);
+            let Some(inner) = inner.upgrade() else {
+                // The reader is gone, so there is nothing left to collect.
+                return;
+            };
+            // rely on deterministic gc in tests
+            #[cfg(not(test))]
+            if let Err(err) = std::panic::catch_unwind(|| inner.lock().unwrap().gc_maybe()) {
+                error!("Panic in Warmer GC {err:?}");
             }
+            // avoid unused var warning in tests
+            #[cfg(test)]
+            drop(inner);
         }
     }
 }
@@ -176,7 +178,7 @@ mod tests {
     use std::sync::atomic::{self, AtomicUsize};
     use std::sync::{Arc, RwLock, Weak};
 
-    use super::Warmer;
+    use super::{Warmer, WarmingStateInner};
     use crate::core::searcher::SearcherGeneration;
     use crate::directory::RamDirectory;
     use crate::index::SegmentId;
@@ -341,5 +343,24 @@ mod tests {
     #[test]
     fn warming_four_threads() -> crate::Result<()> {
         test_warming(4)
+    }
+
+    #[test]
+    fn test_gc_loop_exits_when_state_is_dropped() {
+        let inner = Arc::new(std::sync::Mutex::new(WarmingStateInner {
+            num_warming_threads: 1,
+            warmers: Vec::new(),
+            gc_thread: None,
+            warmed_generation_ids: Default::default(),
+            searcher_generation_inventory: Default::default(),
+        }));
+        let weak_inner = Arc::downgrade(&inner);
+        drop(inner);
+        let handle = std::thread::spawn(move || WarmingStateInner::gc_loop(weak_inner));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !handle.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(handle.is_finished(), "GC thread outlived its warming state");
     }
 }
