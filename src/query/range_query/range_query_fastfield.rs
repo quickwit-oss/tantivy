@@ -301,7 +301,7 @@ fn search_on_json_numerical_field(
                         },
                     )
                 }
-                NumericalType::F64 => bounds.map_bound(|&term| (term as f64).to_u64()),
+                NumericalType::F64 => transform_int_to_f64_bounds(&bounds),
             }
         }
         NumericalType::U64 => {
@@ -313,7 +313,7 @@ fn search_on_json_numerical_field(
                         |&val| {
                             if val > i64::MAX as u64 {
                                 // Actual no hits case
-                                return TransformBound::NewBound(Bound::Excluded(i64::MAX as u64));
+                                return TransformBound::NewBound(Bound::Excluded(u64::MAX));
                             }
                             TransformBound::Existing((val as i64).to_u64())
                         },
@@ -325,7 +325,7 @@ fn search_on_json_numerical_field(
                         },
                     )
                 }
-                NumericalType::F64 => bounds.map_bound(|&term| (term as f64).to_u64()),
+                NumericalType::F64 => transform_int_to_f64_bounds(&bounds),
             }
         }
         NumericalType::F64 => {
@@ -333,7 +333,22 @@ fn search_on_json_numerical_field(
             match actual_column_type {
                 NumericalType::U64 => transform_from_f64_bounds::<u64>(&bounds),
                 NumericalType::I64 => transform_from_f64_bounds::<i64>(&bounds),
-                NumericalType::F64 => bounds.map_bound(|&term| term.to_u64()),
+                NumericalType::F64 => bounds.transform_inner(
+                    |&val| {
+                        if val.is_nan() {
+                            TransformBound::NewBound(Bound::Excluded(u64::MAX))
+                        } else {
+                            TransformBound::Existing(val.to_u64())
+                        }
+                    },
+                    |&val| {
+                        if val.is_nan() {
+                            TransformBound::NewBound(Bound::Excluded(0))
+                        } else {
+                            TransformBound::Existing(val.to_u64())
+                        }
+                    },
+                ),
             }
         }
     };
@@ -384,10 +399,16 @@ fn transform_from_f64_bounds<T: IntType + MonotonicallyMappableToU64>(
 ) -> BoundsRange<u64> {
     bounds.transform_inner(
         |&lower_bound| {
+            if lower_bound.is_nan() {
+                // no hits case
+                return TransformBound::NewBound(Bound::Excluded(u64::MAX));
+            }
             if lower_bound < T::min().to_f64() {
                 return TransformBound::NewBound(Bound::Unbounded);
             }
-            if lower_bound > T::max().to_f64() {
+            // i64::MAX and u64::MAX round up to 2^63 and 2^64 in f64, so any value >= max().to_f64()
+            // is strictly greater than every value representable by T.
+            if lower_bound >= T::max().to_f64() {
                 // no hits case
                 return TransformBound::NewBound(Bound::Excluded(u64::MAX));
             }
@@ -400,11 +421,15 @@ fn transform_from_f64_bounds<T: IntType + MonotonicallyMappableToU64>(
             }
         },
         |&upper_bound| {
-            if upper_bound < T::min().to_f64() {
-                return TransformBound::NewBound(Bound::Unbounded);
-            }
-            if upper_bound > T::max().to_f64() {
+            if upper_bound.is_nan() {
                 // no hits case
+                return TransformBound::NewBound(Bound::Excluded(0));
+            }
+            if upper_bound < T::min().to_f64() {
+                // no hits case
+                return TransformBound::NewBound(Bound::Excluded(0));
+            }
+            if upper_bound >= T::max().to_f64() {
                 return TransformBound::NewBound(Bound::Included(u64::MAX));
             }
             if upper_bound.fract() == 0.0 {
@@ -412,6 +437,43 @@ fn transform_from_f64_bounds<T: IntType + MonotonicallyMappableToU64>(
             } else {
                 // No integer equals a fractional bound: both < and <= end at its floor.
                 TransformBound::NewBound(Bound::Included(T::from_f64(upper_bound.floor()).to_u64()))
+            }
+        },
+    )
+}
+
+fn transform_int_to_f64_bounds<T: IntType + Ord + Copy>(
+    bounds: &BoundsRange<T>,
+) -> BoundsRange<u64> {
+    bounds.transform_inner(
+        |&val| {
+            let f = val.to_f64();
+            let cmp = if f >= <T as IntType>::max().to_f64() {
+                std::cmp::Ordering::Greater
+            } else {
+                T::from_f64(f).cmp(&val)
+            };
+            match cmp {
+                std::cmp::Ordering::Equal => TransformBound::Existing(f.to_u64()),
+                std::cmp::Ordering::Less => TransformBound::NewBound(Bound::Excluded(f.to_u64())),
+                std::cmp::Ordering::Greater => {
+                    TransformBound::NewBound(Bound::Included(f.to_u64()))
+                }
+            }
+        },
+        |&val| {
+            let f = val.to_f64();
+            let cmp = if f >= <T as IntType>::max().to_f64() {
+                std::cmp::Ordering::Greater
+            } else {
+                T::from_f64(f).cmp(&val)
+            };
+            match cmp {
+                std::cmp::Ordering::Equal => TransformBound::Existing(f.to_u64()),
+                std::cmp::Ordering::Less => TransformBound::NewBound(Bound::Included(f.to_u64())),
+                std::cmp::Ordering::Greater => {
+                    TransformBound::NewBound(Bound::Excluded(f.to_u64()))
+                }
             }
         },
     )
@@ -1005,6 +1067,42 @@ mod tests {
             )),
             0
         );
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Included(get_json_term(json_field, "id_i64", i64::MAX as u64 + 1)),
+                Bound::Unbounded,
+            )),
+            0
+        );
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Excluded(get_json_term(json_field, "id_i64", u64::MAX)),
+                Bound::Unbounded,
+            )),
+            0
+        );
+        // f64 below column minimum on u64 and i64 fields
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Unbounded,
+                Bound::Included(get_json_term(json_field, "id_u64", -1.0f64)),
+            )),
+            0
+        );
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Unbounded,
+                Bound::Excluded(get_json_term(json_field, "id_u64", -100.5f64)),
+            )),
+            0
+        );
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Unbounded,
+                Bound::Included(get_json_term(json_field, "id_i64", -1e25_f64)),
+            )),
+            0
+        );
         // f64 on i64 field
         assert_eq!(
             count(RangeQuery::new(
@@ -1116,6 +1214,143 @@ mod tests {
             Bound::Excluded(get_json_term(json_field, "date", dt4)),
         );
         assert_eq!(count(query), 1);
+    }
+
+    #[test]
+    fn test_json_range_f64_max_boundary_and_nan() {
+        let mut schema_builder = Schema::builder();
+        let json_field = schema_builder.add_json_field("json", FAST);
+        let schema = schema_builder.build();
+        let index = Index::create_in_ram(schema);
+        {
+            let mut index_writer = index.writer_with_num_threads(1, 50_000_000).unwrap();
+            index_writer
+                .add_document(doc!(json_field => json!({ "i": 0i64, "u": 0u64 })))
+                .unwrap();
+            index_writer
+                .add_document(doc!(json_field => json!({ "i": i64::MAX, "u": u64::MAX })))
+                .unwrap();
+            index_writer
+                .add_document(doc!(json_field => json!({ "i": i64::MIN })))
+                .unwrap();
+            index_writer
+                .add_document(doc!(json_field => json!({ "f": 1.5f64 })))
+                .unwrap();
+            index_writer
+                .add_document(doc!(json_field => json!({ "f": 9_007_199_254_740_992.0f64 })))
+                .unwrap();
+            index_writer
+                .add_document(doc!(json_field => json!({ "f": 9_007_199_254_740_996.0f64 })))
+                .unwrap();
+            index_writer
+                .add_document(doc!(json_field => json!({ "f": 9_223_372_036_854_775_808.0f64 })))
+                .unwrap();
+            index_writer
+                .add_document(doc!(json_field => json!({ "f": 18_446_744_073_709_551_616.0f64 })))
+                .unwrap();
+            index_writer.commit().unwrap();
+        }
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let count = |range_query: RangeQuery| searcher.search(&range_query, &Count).unwrap();
+
+        // i64::MAX as f64 == 2^63 > i64::MAX
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Included(get_json_term(json_field, "i", i64::MAX as f64)),
+                Bound::Unbounded,
+            )),
+            0
+        );
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Unbounded,
+                Bound::Excluded(get_json_term(json_field, "i", i64::MAX as f64)),
+            )),
+            3
+        );
+        // u64::MAX as f64 == 2^64 > u64::MAX
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Included(get_json_term(json_field, "u", u64::MAX as f64)),
+                Bound::Unbounded,
+            )),
+            0
+        );
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Unbounded,
+                Bound::Excluded(get_json_term(json_field, "u", u64::MAX as f64)),
+            )),
+            2
+        );
+        // NaN bounds must never match any documents across i64, u64, and f64 columns
+        for field_path in ["i", "u", "f"] {
+            assert_eq!(
+                count(RangeQuery::new(
+                    Bound::Unbounded,
+                    Bound::Included(get_json_term(json_field, field_path, f64::NAN)),
+                )),
+                0
+            );
+            assert_eq!(
+                count(RangeQuery::new(
+                    Bound::Included(get_json_term(json_field, field_path, f64::NAN)),
+                    Bound::Unbounded,
+                )),
+                0
+            );
+            assert_eq!(
+                count(RangeQuery::new(
+                    Bound::Included(get_json_term(json_field, field_path, f64::NAN)),
+                    Bound::Included(get_json_term(json_field, field_path, f64::NAN)),
+                )),
+                0
+            );
+        }
+        // i64/u64 bounds that cannot be represented exactly as f64 must adjust boundary inclusivity
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Included(get_json_term(json_field, "f", 9_007_199_254_740_993i64)),
+                Bound::Unbounded,
+            )),
+            3
+        );
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Included(get_json_term(json_field, "f", 9_007_199_254_740_993u64)),
+                Bound::Unbounded,
+            )),
+            3
+        );
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Excluded(get_json_term(json_field, "f", 9_007_199_254_740_995i64)),
+                Bound::Unbounded,
+            )),
+            3
+        );
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Excluded(get_json_term(json_field, "f", 9_007_199_254_740_995u64)),
+                Bound::Unbounded,
+            )),
+            3
+        );
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Unbounded,
+                Bound::Included(get_json_term(json_field, "f", i64::MAX)),
+            )),
+            3
+        );
+        assert_eq!(
+            count(RangeQuery::new(
+                Bound::Unbounded,
+                Bound::Included(get_json_term(json_field, "f", u64::MAX)),
+            )),
+            4
+        );
     }
 
     #[derive(Clone, Debug)]
