@@ -315,6 +315,75 @@ pub type Opstamp = u64;
 ///
 /// This is modelled internally as a `f32`. The larger the number, the more relevant
 /// the document to the search query.
+///
+/// # How a term is scored
+///
+/// [`TermQuery`](query::TermQuery) and [`PhraseQuery`](query::PhraseQuery) (including the
+/// ones built by the [`QueryParser`](query::QueryParser)) use
+/// [Okapi BM25](https://en.wikipedia.org/wiki/Okapi_BM25) with `k1 = 1.2` and `b = 0.75`:
+///
+/// ```text
+/// score = idf * (k1 + 1) * tf / (tf + k1 * (1 - b + b * dl / avgdl))
+/// idf   = ln(1 + (N - n + 0.5) / (n + 0.5))
+/// ```
+///
+/// - `tf`: number of occurrences of the term (or phrase) in the field of the document,
+/// - `dl`: number of tokens in the field of the document (stored approximately, in one byte),
+/// - `avgdl`: average number of tokens in the field,
+/// - `N`: number of documents, `n`: number of documents containing the term. For a phrase, `idf` is
+///   the sum of the `idf` of its terms.
+///
+/// `N`, `n` and `avgdl` are computed over all the segments of the [`Searcher`], so scores are
+/// only meaningful relative to each other, for the same query and the same searcher. A custom
+/// [`Bm25StatisticsProvider`](query::Bm25StatisticsProvider) can supply other statistics.
+///
+/// Some queries give the same constant score to every matching document instead, e.g.
+/// [`RangeQuery`](query::RangeQuery), [`RegexQuery`](query::RegexQuery),
+/// [`FuzzyTermQuery`](query::FuzzyTermQuery) and [`ConstScoreQuery`](query::ConstScoreQuery).
+///
+/// # Compound queries and boosts
+///
+/// - [`BooleanQuery`](query::BooleanQuery): the sum of the scores of its matching `Must` and
+///   `Should` clauses. `MustNot` clauses only exclude documents, they do not change the score.
+/// - [`DisjunctionMaxQuery`](query::DisjunctionMaxQuery): the highest score among its matching
+///   clauses, plus the scores of the other matching clauses multiplied by the tie breaker.
+/// - [`BoostQuery`](query::BoostQuery): the score of the wrapped query multiplied by the boost. The
+///   query parser supports boosts in the query string (`title:president^2.0`) and per field with
+///   [`QueryParser::set_field_boost`](query::QueryParser::set_field_boost). Both are multiplied
+///   together.
+///
+/// # Debugging a score
+///
+/// [`Query::explain`](query::Query::explain) returns an [`Explanation`](query::Explanation)
+/// that breaks down the score of a document into the values above.
+///
+/// ```rust
+/// use tantivy::collector::TopDocs;
+/// use tantivy::query::QueryParser;
+/// use tantivy::schema::{Schema, TEXT};
+/// use tantivy::{doc, Index, IndexWriter};
+/// # fn main() -> tantivy::Result<()> {
+/// let mut schema_builder = Schema::builder();
+/// let title = schema_builder.add_text_field("title", TEXT);
+/// let body = schema_builder.add_text_field("body", TEXT);
+/// let index = Index::create_in_ram(schema_builder.build());
+/// let mut index_writer: IndexWriter = index.writer(15_000_000)?;
+/// index_writer.add_document(doc!(title => "The president", body => "A short biography"))?;
+/// index_writer.add_document(doc!(title => "A biography", body => "The life of a president"))?;
+/// index_writer.commit()?;
+/// let searcher = index.reader()?.searcher();
+///
+/// let mut query_parser = QueryParser::for_index(&index, vec![title, body]);
+/// // Matches in `title` count twice as much as matches in `body`.
+/// query_parser.set_field_boost(title, 2.0);
+/// let query = query_parser.parse_query("president")?;
+/// for (score, doc_address) in searcher.search(&query, &TopDocs::with_limit(10).order_by_score())? {
+///     let explanation = query.explain(&searcher, doc_address)?;
+///     println!("{score}: {}", explanation.to_pretty_json());
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub type Score = f32;
 
 /// A `SegmentOrdinal` identifies a segment, within a `Searcher` or `Merger`.
