@@ -130,6 +130,43 @@ impl Searcher {
 
     /// Return the overall number of documents containing
     /// the given term.
+    ///
+    /// Deleted documents are still counted until the segment that holds them is merged.
+    /// To count only the documents that are not deleted, run a
+    /// [`TermQuery`](crate::query::TermQuery) with the
+    /// [`Count`](crate::collector::Count) collector.
+    ///
+    /// ```rust
+    /// use tantivy::collector::Count;
+    /// use tantivy::indexer::NoMergePolicy;
+    /// use tantivy::query::TermQuery;
+    /// use tantivy::schema::{IndexRecordOption, Schema, TEXT};
+    /// use tantivy::{doc, Index, IndexWriter, Term};
+    ///
+    /// # fn main() -> tantivy::Result<()> {
+    /// let mut schema_builder = Schema::builder();
+    /// let title = schema_builder.add_text_field("title", TEXT);
+    /// let index = Index::create_in_ram(schema_builder.build());
+    ///
+    /// // A single thread puts both documents in the same segment.
+    /// let mut index_writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
+    /// index_writer.set_merge_policy(Box::new(NoMergePolicy));
+    /// index_writer.add_document(doc!(title => "apple"))?;
+    /// index_writer.add_document(doc!(title => "banana"))?;
+    /// index_writer.commit()?;
+    ///
+    /// let term = Term::from_field_text(title, "apple");
+    /// index_writer.delete_term(term.clone());
+    /// index_writer.commit()?;
+    ///
+    /// let searcher = index.reader()?.searcher();
+    /// assert_eq!(searcher.doc_freq(&term)?, 1);
+    ///
+    /// let query = TermQuery::new(term, IndexRecordOption::Basic);
+    /// assert_eq!(searcher.search(&query, &Count)?, 0);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn doc_freq(&self, term: &Term) -> crate::Result<u64> {
         let mut total_doc_freq = 0;
         for segment_reader in &self.inner.segment_readers {
@@ -142,6 +179,9 @@ impl Searcher {
 
     /// Return the overall number of documents containing
     /// the given term in an asynchronous manner.
+    ///
+    /// Like [`Searcher::doc_freq`], this still counts deleted documents until their segment is
+    /// merged.
     #[cfg(feature = "quickwit")]
     pub async fn doc_freq_async(&self, term: &Term) -> crate::Result<u64> {
         let mut total_doc_freq = 0;

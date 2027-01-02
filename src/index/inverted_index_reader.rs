@@ -367,6 +367,8 @@ impl InvertedIndexReader {
     }
 
     /// Returns the number of documents containing the term.
+    ///
+    /// Deleted documents are still counted until the segment is merged.
     pub fn doc_freq(&self, term: &Term) -> io::Result<u32> {
         Ok(self
             .get_term_info(term)?
@@ -690,6 +692,8 @@ impl InvertedIndexReader {
     }
 
     /// Returns the number of documents containing the term asynchronously.
+    ///
+    /// Deleted documents are still counted until the segment is merged.
     pub async fn doc_freq_async(&self, term: &Term) -> io::Result<u32> {
         Ok(self
             .get_term_info_async(term)

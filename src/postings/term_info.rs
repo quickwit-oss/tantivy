@@ -7,7 +7,9 @@ use common::{BinarySerializable, FixedSize};
 /// It is segment-local.
 #[derive(Debug, Default, Eq, PartialEq, Clone)]
 pub struct TermInfo {
-    /// Number of documents in the segment containing the term
+    /// Number of documents in the segment containing the term.
+    ///
+    /// Deleted documents are still counted until the segment is merged.
     pub doc_freq: u32,
     /// Byte range of the posting list within the postings (`.idx`) file.
     pub postings_range: Range<usize>,

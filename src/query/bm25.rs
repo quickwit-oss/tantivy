@@ -21,6 +21,8 @@ pub trait Bm25StatisticsProvider {
     fn total_num_docs(&self) -> crate::Result<u64>;
 
     /// The number of documents containing the given term.
+    ///
+    /// The [`Searcher`] implementation still counts deleted documents, see [`Searcher::doc_freq`].
     fn doc_freq(&self, term: &Term) -> crate::Result<u64>;
 }
 
