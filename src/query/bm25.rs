@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crate::fieldnorm::FieldNormReader;
 use crate::query::Explanation;
@@ -7,6 +7,7 @@ use crate::{Score, Searcher, Term};
 
 const K1: Score = 1.2;
 const B: Score = 0.75;
+const AVERAGE_FIELDNORM_WITHOUT_SCORING: Score = 1.0;
 
 /// An interface to compute the statistics needed in BM25 scoring.
 ///
@@ -67,6 +68,9 @@ fn compute_tf_cache(average_fieldnorm: Score) -> Arc<[Score; 256]> {
     }
     Arc::new(cache)
 }
+
+static TF_CACHE_WITHOUT_SCORING: LazyLock<Arc<[Score; 256]>> =
+    LazyLock::new(|| compute_tf_cache(AVERAGE_FIELDNORM_WITHOUT_SCORING));
 
 /// A struct used for computing BM25 scores.
 #[derive(Clone)]
@@ -173,6 +177,16 @@ impl Bm25Weight {
             average_fieldnorm,
         }
     }
+    pub(crate) fn new_without_scoring() -> Bm25Weight {
+        let idf_explain = Explanation::new("<no score>", 1.0f32);
+        let weight = idf_explain.value() * (1.0 + K1);
+        Bm25Weight {
+            idf_explain: Some(idf_explain),
+            weight,
+            cache: TF_CACHE_WITHOUT_SCORING.clone(),
+            average_fieldnorm: AVERAGE_FIELDNORM_WITHOUT_SCORING,
+        }
+    }
 
     /// Compute the BM25 score of a single document.
     #[inline]
@@ -229,12 +243,21 @@ impl Bm25Weight {
 #[cfg(test)]
 mod tests {
 
-    use super::idf;
+    use std::sync::Arc;
+
+    use super::{idf, Bm25Weight};
     use crate::{assert_nearly_equals, Score};
 
     #[test]
     fn test_idf() {
         let score: Score = 2.0;
         assert_nearly_equals!(idf(1, 2), score.ln());
+    }
+
+    #[test]
+    fn test_weights_without_scoring_share_tf_cache() {
+        let left = Bm25Weight::new_without_scoring();
+        let right = Bm25Weight::new_without_scoring();
+        assert!(Arc::ptr_eq(&left.cache, &right.cache));
     }
 }
