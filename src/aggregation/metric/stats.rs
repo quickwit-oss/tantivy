@@ -181,10 +181,28 @@ impl IntermediateStats {
         if t.is_finite() {
             self.delta = (t - self.sum) - y;
             self.sum = t;
-        } else {
-            // The sum overflowed (or encountered NaN), leaving a non-finite correction term that
-            // would turn an infinite sum into NaN on the next finite value. Match `merge_fruits`.
+        } else if !self.delta.is_finite() {
+            // `self.delta` is invalid (from top-binade `t - self.sum` overflow or a legacy node):
+            // drop the correction and fall back to uncompensated addition.
             self.sum += value;
+            self.delta = 0.0;
+        } else if !y.is_finite() && value.is_finite() {
+            // `value - self.delta` overflowed on its own even though `self.sum + value` may
+            // cancel back into finite range (e.g. `[-f64::MAX + 2^971, 2^970, f64::MAX]`).
+            let (sum, err) = two_sum(value, self.sum);
+            if sum.is_finite() {
+                let (sum, residual) = two_sum(sum, err - self.delta);
+                self.sum = sum;
+                self.delta = if sum.is_finite() { -residual } else { 0.0 };
+            } else {
+                self.sum = sum;
+                self.delta = 0.0;
+            }
+        } else {
+            // The compensated sum overflowed (or encountered NaN), leaving a non-finite
+            // correction term that would turn an infinite sum into NaN on the next finite value.
+            // Preserve `t` so genuine compensated overflow is not discarded, and clear `delta`.
+            self.sum = t;
             self.delta = 0.0;
         }
 
@@ -585,6 +603,50 @@ mod tests {
         with_nan.collect(f64::NAN);
         with_nan.collect(1.0);
         assert!(with_nan.finalize().sum.is_nan());
+
+        // Pending Kahan correction pushes the sum into genuine overflow
+        // (`f64::MAX + 2^969 + 2^969`).
+        let mut compensated_overflow = super::IntermediateStats::default();
+        compensated_overflow.collect(f64::MAX);
+        compensated_overflow.collect(2.0_f64.powi(969));
+        compensated_overflow.collect(2.0_f64.powi(969));
+        compensated_overflow.collect(1.0);
+        assert_eq!(compensated_overflow.finalize().sum, f64::INFINITY);
+
+        // `value - delta` overflows on its own (`f64::MAX - (-2^970) = +inf`), while `sum + value`
+        // cancels cleanly back to a finite sum:
+        // `(-f64::MAX + 2^971) + 2^970 + f64::MAX = 3 * 2^970`.
+        let mut finite_cancel = super::IntermediateStats::default();
+        finite_cancel.collect(-f64::MAX + 2.0_f64.powi(971));
+        finite_cancel.collect(2.0_f64.powi(970));
+        finite_cancel.collect(f64::MAX);
+        assert_eq!(finite_cancel.finalize().sum, 3.0 * 2.0_f64.powi(970));
+
+        // `value - delta` overflows (`f64::MAX - (-2^970) = +inf`) with the same sign as `sum`,
+        // preserving +inf without NaN.
+        let mut same_sign_y_overflow = super::IntermediateStats::default();
+        same_sign_y_overflow.collect(2.0_f64.powi(1023));
+        same_sign_y_overflow.collect(2.0_f64.powi(970));
+        same_sign_y_overflow.collect(f64::MAX);
+        same_sign_y_overflow.collect(1.0);
+        assert_eq!(same_sign_y_overflow.finalize().sum, f64::INFINITY);
+
+        // Top-binade `t - self.sum` overflow leaves `delta = +inf` while `t` is finite; subsequent
+        // values must recover cleanly without corrupting the sum to `-inf` or `NaN`.
+        let mut top_binade_delta_overflow = super::IntermediateStats::default();
+        top_binade_delta_overflow.collect(-3.0 * 2.0_f64.powi(970));
+        top_binade_delta_overflow.collect(f64::MAX);
+        top_binade_delta_overflow.collect(1.0);
+        assert_eq!(
+            top_binade_delta_overflow.finalize().sum,
+            f64::MAX - 2.0_f64.powi(971)
+        );
+
+        let mut top_binade_then_inf = super::IntermediateStats::default();
+        top_binade_then_inf.collect(-3.0 * 2.0_f64.powi(970));
+        top_binade_then_inf.collect(f64::MAX);
+        top_binade_then_inf.collect(f64::INFINITY);
+        assert_eq!(top_binade_then_inf.finalize().sum, f64::INFINITY);
 
         // Same-lane cumulative overflow inside `collect_stats_slice`.
         const F64: u8 = columnar::ColumnType::F64 as u8;

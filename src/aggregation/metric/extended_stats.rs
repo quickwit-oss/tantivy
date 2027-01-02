@@ -328,10 +328,16 @@ impl IntermediateExtendedStats {
         if t.is_finite() {
             self.delta_sum_for_squares_elastic = (t - self.sum_of_squares_elastic) - y;
             self.sum_of_squares_elastic = t;
-        } else {
-            // The sum overflowed (or encountered NaN), leaving a non-finite correction term that
-            // would turn an infinite sum into NaN on the next finite value. Match `merge_fruits`.
+        } else if !self.delta_sum_for_squares_elastic.is_finite() {
+            // Drop an invalid correction (e.g. from a deserialized legacy state) and fall back to
+            // uncompensated addition.
             self.sum_of_squares_elastic += sq;
+            self.delta_sum_for_squares_elastic = 0.0;
+        } else {
+            // Since `sq >= 0.0` and `sum_of_squares_elastic >= 0.0`, a non-finite `t` reflects
+            // genuine overflow or NaN; preserve `t` while clearing the correction so subsequent
+            // finite values do not turn `+inf` into `NaN`.
+            self.sum_of_squares_elastic = t;
             self.delta_sum_for_squares_elastic = 0.0;
         }
         self.update_variance(value);
@@ -917,6 +923,24 @@ mod tests {
         cumulative_overflow.collect(1.0);
         assert_eq!(
             cumulative_overflow.finalize().sum_of_squares,
+            Some(f64::INFINITY)
+        );
+
+        // Pending Kahan correction pushes `sum_of_squares` into genuine overflow even though
+        // `f64::MAX + 2^968` alone rounds back to `f64::MAX`.
+        let mut compensated_sq_overflow = IntermediateExtendedStats::with_sigma(None);
+        let max_root = f64::MAX.sqrt();
+        assert_eq!(max_root * max_root, f64::MAX - 2.0_f64.powi(971));
+        // Reach `f64::MAX` exactly with `delta = 0.0`, then accumulate `4 * 2^968 = 2^970`.
+        compensated_sq_overflow.collect(max_root);
+        compensated_sq_overflow.collect(2.0_f64.powi(485));
+        compensated_sq_overflow.collect(2.0_f64.powi(485));
+        for _ in 0..4 {
+            compensated_sq_overflow.collect(2.0_f64.powi(484));
+        }
+        compensated_sq_overflow.collect(1.0);
+        assert_eq!(
+            compensated_sq_overflow.finalize().sum_of_squares,
             Some(f64::INFINITY)
         );
 
