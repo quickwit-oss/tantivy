@@ -9,6 +9,7 @@ use smallvec::smallvec;
 use super::operation::{AddOperation, UserOperation};
 use super::segment_updater::SegmentUpdater;
 use super::{AddBatch, AddBatchReceiver, AddBatchSender, PreparedCommit};
+use crate::directory::error::OpenWriteError;
 use crate::directory::{DirectoryLock, GarbageCollectionResult, TerminatingWrite};
 use crate::error::TantivyError;
 use crate::fastfield::write_alive_bitset;
@@ -170,9 +171,68 @@ pub fn advance_deletes(
     if num_deleted_docs > num_deleted_docs_before {
         // There are new deletes. We need to write a new delete file.
         segment = segment.with_delete_meta(num_deleted_docs, target_opstamp);
-        let mut alive_doc_file = segment.open_write(SegmentComponent::Delete)?;
-        write_alive_bitset(&alive_bitset, &mut alive_doc_file)?;
-        alive_doc_file.terminate()?;
+        match segment.open_write(SegmentComponent::Delete) {
+            Ok(mut alive_doc_file) => {
+                write_alive_bitset(&alive_bitset, &mut alive_doc_file)?;
+                alive_doc_file.terminate()?;
+            }
+            Err(OpenWriteError::FileAlreadyExists(path)) => {
+                // A delete file for this opstamp already exists. It may be
+                // referenced by the committed meta (a concurrent commit wrote
+                // it while this segment entry was stale), in which case it is
+                // live and must be kept as is. It may also be an orphan left
+                // by a commit that stopped after writing the delete file but
+                // before writing `meta.json` (crash, I/O error, rollback):
+                // repeating the same operations reaches the same opstamp and
+                // produces the same alive bitset, so the orphan can be
+                // adopted as is instead of failing forever.
+                //
+                // Never unlink the colliding file. It could belong to an
+                // in-flight merge of a replacement writer created after a
+                // rollback that did not join the previous merge threads:
+                // unlinking it and writing a different delete set at the
+                // same path would silently persist the wrong deletions.
+                // Only adopt the file when its content is exactly the alive
+                // bitset we were about to write; otherwise keep the
+                // original `FileAlreadyExists` error.
+                let committed_meta = segment
+                    .index()
+                    .load_metas()?
+                    .segments
+                    .into_iter()
+                    .find(|meta| {
+                        meta.id() == segment.id()
+                            && meta.delete_opstamp() == Some(target_opstamp)
+                    });
+                if let Some(committed_meta) = committed_meta {
+                    segment = segment.index().segment(committed_meta);
+                } else {
+                    let mut expected_content = Vec::new();
+                    write_alive_bitset(&alive_bitset, &mut expected_content)?;
+                    // Read through the footer-aware API: a properly
+                    // terminated delete file carries a footer appended by
+                    // `FooterProxy`, so its raw bytes never equal the alive
+                    // bitset, while a footerless file (interrupted before
+                    // `terminate()`) must be rejected even if its body
+                    // matches, as publishing it would leave the committed
+                    // index unreadable.
+                    let existing_content = segment
+                        .open_read(SegmentComponent::Delete)
+                        .ok()
+                        .and_then(|file_slice| file_slice.read_bytes().ok());
+                    let adoptable = matches!(
+                        existing_content,
+                        Some(content) if content.as_slice() == expected_content.as_slice()
+                    );
+                    if !adoptable {
+                        return Err(OpenWriteError::FileAlreadyExists(path).into());
+                    }
+                    // The existing file already holds exactly the delete
+                    // file we were about to write: adopt it.
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
 
     segment_entry.set_meta(segment.meta().clone());
@@ -920,6 +980,161 @@ mod tests {
 
         let after_delete_opstamp = index.load_metas().unwrap().segments[0].delete_opstamp();
         assert_eq!(after_delete_opstamp, previous_delete_opstamp);
+    }
+
+    #[test]
+    fn test_commit_recovers_from_orphan_delete_file() {
+        // A commit that stops after writing `<segment>.<opstamp>.del` but
+        // before writing `meta.json` (crash, I/O error, rollback) leaves an
+        // orphan delete file behind. The next writer reaches the same
+        // opstamp again, so committing the same delete must not fail with
+        // `FileAlreadyExists` forever.
+        use crate::directory::{Directory, TerminatingWrite};
+        use crate::index::SegmentComponent;
+
+        let mut schema_builder = schema::Schema::builder();
+        let text_field = schema_builder.add_text_field("text", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer
+            .add_document(doc!(text_field => "hello1"))
+            .unwrap();
+        index_writer
+            .add_document(doc!(text_field => "hello2"))
+            .unwrap();
+        assert!(index_writer.commit().is_ok());
+
+        let delete_opstamp =
+            index_writer.delete_term(Term::from_field_text(text_field, "hello1"));
+
+        // Simulate the orphan: the delete file for the upcoming commit
+        // opstamp (the next stamp after the delete operation) already
+        // exists, but no committed meta references it.
+        let segment_meta = index.load_metas().unwrap().segments[0].clone();
+        let orphan_path = segment_meta
+            .with_delete_meta(1, delete_opstamp + 1)
+            .relative_path(SegmentComponent::Delete);
+        // The interrupted commit had already written the complete delete
+        // file for this delete: doc 0 deleted, doc 1 alive.
+        let mut alive_bitset = common::BitSet::with_max_value_and_full(2);
+        alive_bitset.remove(0);
+        let mut orphan_file = index.directory().open_write(&orphan_path).unwrap();
+        crate::fastfield::write_alive_bitset(&alive_bitset, &mut orphan_file).unwrap();
+        orphan_file.terminate().unwrap();
+
+        assert!(index_writer.commit().is_ok());
+
+        let reader = index.reader().unwrap();
+        reader.reload().unwrap();
+        let searcher = reader.searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        assert_eq!(searcher.segment_reader(0u32).num_docs(), 1);
+    }
+
+    #[test]
+    fn test_commit_does_not_unlink_mismatched_delete_file() {
+        // A colliding delete file whose content is not the alive bitset we
+        // are about to write must never be unlinked or replaced: it could
+        // belong to an in-flight merge of a replacement writer (e.g. after
+        // a rollback that did not join the previous merge threads). The
+        // commit keeps failing with `FileAlreadyExists`, the file is left
+        // untouched, and a second commit at a new opstamp succeeds.
+        use std::io::Write;
+
+        use crate::directory::{Directory, TerminatingWrite};
+        use crate::index::SegmentComponent;
+
+        let mut schema_builder = schema::Schema::builder();
+        let text_field = schema_builder.add_text_field("text", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer
+            .add_document(doc!(text_field => "hello1"))
+            .unwrap();
+        index_writer
+            .add_document(doc!(text_field => "hello2"))
+            .unwrap();
+        assert!(index_writer.commit().is_ok());
+
+        let delete_opstamp =
+            index_writer.delete_term(Term::from_field_text(text_field, "hello1"));
+
+        let segment_meta = index.load_metas().unwrap().segments[0].clone();
+        let colliding_path = segment_meta
+            .with_delete_meta(1, delete_opstamp + 1)
+            .relative_path(SegmentComponent::Delete);
+        let mut colliding_file = index.directory().open_write(&colliding_path).unwrap();
+        colliding_file.write_all(b"not our delete file").unwrap();
+        colliding_file.terminate().unwrap();
+
+        assert!(index_writer.commit().is_err());
+        assert_eq!(
+            index
+                .directory()
+                .open_read(&colliding_path)
+                .unwrap()
+                .read_bytes()
+                .unwrap()
+                .as_slice(),
+            b"not our delete file"
+        );
+
+        // A second commit uses a new opstamp and succeeds.
+        assert!(index_writer.commit().is_ok());
+        let reader = index.reader().unwrap();
+        reader.reload().unwrap();
+        assert_eq!(reader.searcher().segment_reader(0u32).num_docs(), 1);
+    }
+
+    #[test]
+    fn test_commit_rejects_footerless_orphan_delete_file() {
+        // An orphan whose body is exactly the alive bitset but which was
+        // never terminated (no footer) must not be adopted: publishing it
+        // would leave the committed index unreadable, as `SegmentReader`
+        // extracts the footer on open.
+        use crate::directory::Directory;
+        use crate::index::SegmentComponent;
+
+        let mut schema_builder = schema::Schema::builder();
+        let text_field = schema_builder.add_text_field("text", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer
+            .add_document(doc!(text_field => "hello1"))
+            .unwrap();
+        index_writer
+            .add_document(doc!(text_field => "hello2"))
+            .unwrap();
+        assert!(index_writer.commit().is_ok());
+
+        let delete_opstamp =
+            index_writer.delete_term(Term::from_field_text(text_field, "hello1"));
+
+        let segment_meta = index.load_metas().unwrap().segments[0].clone();
+        let orphan_path = segment_meta
+            .with_delete_meta(1, delete_opstamp + 1)
+            .relative_path(SegmentComponent::Delete);
+        // Write the exact alive-bitset body with no footer, as a commit
+        // interrupted after flushing but before `terminate()` would leave.
+        let mut alive_bitset = common::BitSet::with_max_value_and_full(2);
+        alive_bitset.remove(0);
+        let mut orphan_content = Vec::new();
+        crate::fastfield::write_alive_bitset(&alive_bitset, &mut orphan_content).unwrap();
+        index
+            .directory()
+            .atomic_write(&orphan_path, &orphan_content)
+            .unwrap();
+
+        assert!(index_writer.commit().is_err());
+
+        // A second commit uses a new opstamp and succeeds.
+        assert!(index_writer.commit().is_ok());
+        let reader = index.reader().unwrap();
+        reader.reload().unwrap();
+        assert_eq!(reader.searcher().segment_reader(0u32).num_docs(), 1);
     }
 
     #[test]
