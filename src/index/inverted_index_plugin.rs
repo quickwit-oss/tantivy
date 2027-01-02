@@ -549,6 +549,7 @@ fn write_postings_for_field(
     serializer: &mut InvertedIndexSerializer,
     fieldnorm_reader: Option<FieldNormReader>,
     doc_id_mapping: &SegmentDocIdMapping,
+    merged_doc_id_map: &MergedDocIdMap,
 ) -> crate::Result<()> {
     debug_time!("write-postings-for-field");
     let mut positions_buffer: Vec<u32> = Vec::with_capacity(1_000);
@@ -570,18 +571,8 @@ fn write_postings_for_field(
 
     let mut merged_terms = TermMerger::new(field_term_streams);
 
-    let mut merged_doc_id_map: Vec<Vec<Option<DocId>>> = readers
-        .iter()
-        .map(|reader| {
-            let mut segment_local_map = vec![];
-            segment_local_map.resize(reader.max_doc() as usize, None);
-            segment_local_map
-        })
-        .collect();
-    for (new_doc_id, old_doc_addr) in doc_id_mapping.iter_old_doc_addrs().enumerate() {
-        let segment_map = &mut merged_doc_id_map[old_doc_addr.segment_ord as usize];
-        segment_map[old_doc_addr.doc_id as usize] = Some(new_doc_id as DocId);
-    }
+    debug_assert_eq!(merged_doc_id_map.per_segment.len(), readers.len());
+    let merged_doc_id_map = &merged_doc_id_map.per_segment;
 
     let total_num_tokens: u64 = estimate_total_num_tokens(readers, indexed_field)?;
 
@@ -596,7 +587,7 @@ fn write_postings_for_field(
     );
 
     let mut segment_postings_containing_the_term: Vec<(usize, SegmentPostings)> = vec![];
-    let mut merger = PostingsMerger::new(&merged_doc_id_map);
+    let mut merger = PostingsMerger::new(merged_doc_id_map);
 
     while merged_terms.advance() {
         segment_postings_containing_the_term.clear();
@@ -682,6 +673,80 @@ fn write_postings_for_field(
     Ok(())
 }
 
+/// The old-to-new doc id map of a merge, per source segment.
+///
+/// It depends only on the [`SegmentDocIdMapping`], so it is built once per merge in
+/// [`write_postings_merge`] and shared, read-only, by every indexed field (and by the
+/// shuffled path's [`PostingsMerger`]). Building it costs O(total docs) time and a
+/// `Vec<Option<DocId>>` of `max_doc` entries per source segment.
+struct MergedDocIdMap {
+    /// `per_segment[segment_ord][old_doc_id]` is the new doc id, or `None` if the doc is
+    /// dropped (deleted). Each inner vec has exactly `readers[segment_ord].max_doc()`
+    /// entries.
+    per_segment: Vec<Vec<Option<DocId>>>,
+}
+
+impl MergedDocIdMap {
+    fn new(readers: &[SegmentReader], doc_id_mapping: &SegmentDocIdMapping) -> Self {
+        debug_time!("build-merged-doc-id-map");
+        let mut per_segment: Vec<Vec<Option<DocId>>> = readers
+            .iter()
+            .map(|reader| vec![None; reader.max_doc() as usize])
+            .collect();
+        for (new_doc_id, old_doc_addr) in doc_id_mapping.iter_old_doc_addrs().enumerate() {
+            let segment_map = &mut per_segment[old_doc_addr.segment_ord as usize];
+            segment_map[old_doc_addr.doc_id as usize] = Some(new_doc_id as DocId);
+        }
+        MergedDocIdMap { per_segment }
+    }
+}
+
+/// Returns the merge's [`MergedDocIdMap`], building it on first use.
+///
+/// Under `cfg(test)`, `with_map_per_field` makes it rebuild the map for every field, as
+/// the merge did before the map was shared, to compare the outputs of both.
+fn merged_doc_id_map_for_field<'a>(
+    cached: &'a mut Option<MergedDocIdMap>,
+    readers: &[SegmentReader],
+    doc_id_mapping: &SegmentDocIdMapping,
+) -> &'a MergedDocIdMap {
+    #[cfg(test)]
+    if REBUILD_MAP_PER_FIELD.with(|flag| flag.get()) {
+        *cached = None;
+    }
+    #[cfg(test)]
+    if cached.is_none() {
+        MERGED_MAP_BUILDS.with(|builds| builds.set(builds.get() + 1));
+    }
+    cached.get_or_insert_with(|| MergedDocIdMap::new(readers, doc_id_mapping))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch rebuilding the merged doc id map per field (the former behavior).
+    static REBUILD_MAP_PER_FIELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only count of merged doc id map builds.
+    static MERGED_MAP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_merged_map_builds() -> usize {
+    MERGED_MAP_BUILDS.with(|builds| builds.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn with_map_per_field<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REBUILD_MAP_PER_FIELD.with(|flag| flag.set(false));
+        }
+    }
+    REBUILD_MAP_PER_FIELD.with(|flag| flag.set(true));
+    let _reset = Reset;
+    f()
+}
+
 fn write_postings_merge(
     readers: &[SegmentReader],
     schema: &Schema,
@@ -689,6 +754,8 @@ fn write_postings_merge(
     fieldnorm_readers: FieldNormReaders,
     doc_id_mapping: &SegmentDocIdMapping,
 ) -> crate::Result<()> {
+    // Built lazily: a schema without indexed fields does not pay for it.
+    let mut merged_doc_id_map: Option<MergedDocIdMap> = None;
     for (field, field_entry) in schema.fields() {
         let fieldnorm_reader = fieldnorm_readers.get_field(field)?;
         if field_entry.is_indexed() {
@@ -699,6 +766,7 @@ fn write_postings_merge(
                 serializer,
                 fieldnorm_reader,
                 doc_id_mapping,
+                merged_doc_id_map_for_field(&mut merged_doc_id_map, readers, doc_id_mapping),
             )?;
         }
     }
@@ -718,5 +786,294 @@ mod tests {
         assert_eq!(compute_initial_table_size(15_000_000).unwrap(), 1 << 19);
         assert_eq!(compute_initial_table_size(1_000_000_000).unwrap(), 1 << 19);
         assert_eq!(compute_initial_table_size(4_000_000_000).unwrap(), 1 << 19);
+    }
+}
+
+/// The merged doc id map built once per merge against the former per-field rebuild: same
+/// segments merged both ways, every file of the merged segment compared byte for byte.
+#[cfg(test)]
+mod merged_doc_id_map_tests {
+    use proptest::prelude::*;
+
+    use super::{take_merged_map_builds, with_map_per_field};
+    use crate::fastfield::AliveBitSet;
+    use crate::index::{Index, SegmentComponent};
+    use crate::indexer::merger::IndexMerger;
+    use crate::indexer::NoMergePolicy;
+    use crate::schema::{
+        IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED, TEXT,
+    };
+    use crate::{DocId, IndexSettings, IndexSortByField, IndexWriter, Order, Term};
+
+    const WORDS: [&str; 7] = ["a", "b", "c", "été", "日本", "straße", "z"];
+
+    /// Indexed fields of the test schema: `basic`, `freqs`, `positions`, `id`, `sort`.
+    const NUM_INDEXED_FIELDS: usize = 5;
+
+    #[derive(Debug, Clone)]
+    enum Filter {
+        /// Keep every doc.
+        None,
+        /// Delete (through the index writer) every doc whose id modulo `k` is 0.
+        Delete(u64),
+        /// Merge-time custom alive set dropping every doc whose local id modulo `k` is 0;
+        /// `k == 1` leaves the segment empty in the merge.
+        Custom(u32),
+    }
+
+    #[derive(Debug, Clone)]
+    struct SegmentSpec {
+        /// Per doc: indices into `WORDS`, and the sort key.
+        docs: Vec<(Vec<usize>, u64)>,
+        filter: Filter,
+    }
+
+    type ComponentBytes = Vec<(SegmentComponent, Vec<u8>)>;
+
+    /// Merges the segments with the map built once, then with the map rebuilt per field.
+    /// Returns the outputs and the number of map builds of each mode.
+    fn merge_both_ways(
+        segments_spec: &[SegmentSpec],
+        sorted: bool,
+    ) -> Vec<(&'static str, usize, ComponentBytes)> {
+        let mut schema_builder = Schema::builder();
+        let basic = schema_builder.add_text_field(
+            "basic",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default().set_index_option(IndexRecordOption::Basic),
+            ),
+        );
+        let freqs = schema_builder.add_text_field(
+            "freqs",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default().set_index_option(IndexRecordOption::WithFreqs),
+            ),
+        );
+        let positions = schema_builder.add_text_field("positions", TEXT | STORED);
+        let id = schema_builder.add_u64_field("id", INDEXED | STORED);
+        let sort = schema_builder.add_u64_field("sort", INDEXED | FAST);
+        // Not indexed: no postings, the map is not built for it.
+        let stored = schema_builder.add_text_field("stored", STORED);
+        let settings = IndexSettings {
+            sort_by_field: sorted.then(|| IndexSortByField {
+                field: "sort".to_string(),
+                order: Order::Asc,
+            }),
+            ..IndexSettings::default()
+        };
+        let index = Index::builder()
+            .schema(schema_builder.build())
+            .settings(settings)
+            .create_in_ram()
+            .unwrap();
+        let mut writer: IndexWriter = index.writer_for_tests().unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        let mut next_id = 0u64;
+        let mut custom_alive = Vec::new();
+        for segment_spec in segments_spec.iter().filter(|spec| !spec.docs.is_empty()) {
+            let first_id = next_id;
+            for (words, sort_key) in &segment_spec.docs {
+                let text = words
+                    .iter()
+                    .map(|&w| WORDS[w])
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                writer
+                    .add_document(doc!(
+                        basic => text.clone(),
+                        freqs => text.clone(),
+                        positions => text.clone(),
+                        id => next_id,
+                        sort => *sort_key,
+                        stored => text,
+                    ))
+                    .unwrap();
+                next_id += 1;
+            }
+            writer.commit().unwrap();
+            let max_doc = segment_spec.docs.len() as DocId;
+            match segment_spec.filter {
+                Filter::None => custom_alive.push(None),
+                Filter::Delete(modulo) => {
+                    let mut num_deleted = 0;
+                    for doc_id in (first_id..next_id).filter(|doc_id| doc_id % modulo == 0) {
+                        writer.delete_term(Term::from_field_u64(id, doc_id));
+                        num_deleted += 1;
+                    }
+                    writer.commit().unwrap();
+                    // The index drops a segment whose docs were all deleted.
+                    if num_deleted < next_id - first_id {
+                        custom_alive.push(None);
+                    }
+                }
+                Filter::Custom(modulo) => {
+                    let deleted: Vec<DocId> =
+                        (0..max_doc).filter(|doc| doc % modulo == 0).collect();
+                    custom_alive.push(Some((deleted, max_doc)));
+                }
+            }
+        }
+        // Segments in commit order, so the custom alive sets line up.
+        let mut segments = index.searchable_segments().unwrap();
+        segments.sort_by_key(|segment| {
+            let reader = crate::SegmentReader::open(segment).unwrap();
+            let store = reader.get_store_reader(0).unwrap();
+            let doc: crate::TantivyDocument = store.get(0).unwrap();
+            use crate::schema::Value;
+            doc.get_first(id).unwrap().as_u64().unwrap()
+        });
+        let alive_specs = custom_alive;
+        assert_eq!(segments.len(), alive_specs.len());
+
+        let merge = || {
+            let alive_bitsets = alive_specs
+                .iter()
+                .map(|alive| {
+                    alive.as_ref().map(|(deleted, max_doc)| {
+                        AliveBitSet::for_test_from_deleted_docs(deleted, *max_doc)
+                    })
+                })
+                .collect();
+            let merger = IndexMerger::open_with_custom_alive_set(
+                index.schema(),
+                index.settings().clone(),
+                &segments,
+                alive_bitsets,
+            )
+            .unwrap();
+            let segment = index.new_segment();
+            merger.write(&segment).unwrap();
+            [
+                SegmentComponent::Postings,
+                SegmentComponent::Positions,
+                SegmentComponent::Terms,
+                SegmentComponent::FieldNorms,
+                SegmentComponent::FastFields,
+                SegmentComponent::Store,
+            ]
+            .into_iter()
+            .map(|component| {
+                let bytes = segment
+                    .open_read(component.clone())
+                    .unwrap()
+                    .read_bytes()
+                    .unwrap()
+                    .as_slice()
+                    .to_vec();
+                (component, bytes)
+            })
+            .collect::<Vec<_>>()
+        };
+        let mut outputs = Vec::new();
+        take_merged_map_builds();
+        let mut run = |label: &'static str, f: &dyn Fn() -> ComponentBytes| {
+            let bytes = f();
+            outputs.push((label, take_merged_map_builds(), bytes));
+        };
+        run("map once", &merge);
+        run("map per field", &|| with_map_per_field(merge));
+        outputs
+    }
+
+    fn check(segments_spec: &[SegmentSpec], sorted: bool) {
+        let outputs = merge_both_ways(segments_spec, sorted);
+        let (_, builds_once, reference) = &outputs[0];
+        assert_eq!(*builds_once, 1, "map once: one build per merge");
+        for (label, builds, bytes) in &outputs[1..] {
+            let expected_builds = if label.starts_with("map per field") {
+                NUM_INDEXED_FIELDS
+            } else {
+                1
+            };
+            assert_eq!(*builds, expected_builds, "{label}: map builds");
+            for ((component, expected), (_, actual)) in reference.iter().zip(bytes) {
+                assert!(
+                    expected == actual,
+                    "{component:?} differs between `map once` and `{label}`"
+                );
+            }
+        }
+    }
+
+    fn spec(num_docs: usize, filter: Filter) -> SegmentSpec {
+        SegmentSpec {
+            docs: (0..num_docs)
+                .map(|doc| {
+                    let words = (0..1 + doc % 5)
+                        .map(|i| (doc * 7 + i * 3 + doc / 5) % WORDS.len())
+                        .collect();
+                    (words, (doc as u64 * 2_654_435_761) % 1_000)
+                })
+                .collect(),
+            filter,
+        }
+    }
+
+    #[test]
+    fn map_once_matches_per_field_on_fixed_cases() {
+        for sorted in [false, true] {
+            check(&[spec(300, Filter::None)], sorted);
+            check(
+                &[
+                    spec(300, Filter::None),
+                    spec(129, Filter::Delete(3)),
+                    spec(200, Filter::Custom(1)),
+                    spec(257, Filter::Custom(4)),
+                    spec(1, Filter::None),
+                ],
+                sorted,
+            );
+            // A segment fully deleted by the writer, next to an empty (custom) one.
+            check(
+                &[
+                    spec(140, Filter::Delete(1)),
+                    spec(130, Filter::Custom(1)),
+                    spec(128, Filter::Delete(2)),
+                ],
+                sorted,
+            );
+        }
+    }
+
+    fn filter_strategy() -> impl Strategy<Value = Filter> {
+        prop_oneof![
+            2 => Just(Filter::None),
+            1 => (1u64..5).prop_map(Filter::Delete),
+            1 => (1u32..5).prop_map(Filter::Custom),
+        ]
+    }
+
+    fn segment_spec_strategy() -> impl Strategy<Value = SegmentSpec> {
+        let num_docs = prop_oneof![
+            Just(0usize),
+            Just(1),
+            Just(127),
+            Just(128),
+            Just(129),
+            0usize..400,
+        ];
+        (num_docs, filter_strategy())
+            .prop_flat_map(|(num_docs, filter)| {
+                (
+                    proptest::collection::vec(
+                        (proptest::collection::vec(0..WORDS.len(), 0..6), 0u64..1_000),
+                        num_docs,
+                    ),
+                    Just(filter),
+                )
+            })
+            .prop_map(|(docs, filter)| SegmentSpec { docs, filter })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn map_once_matches_per_field(
+            segments in proptest::collection::vec(segment_spec_strategy(), 1..6),
+            sorted in any::<bool>(),
+        ) {
+            prop_assume!(segments.iter().any(|segment| !segment.docs.is_empty()));
+            check(&segments, sorted);
+        }
     }
 }
