@@ -25,6 +25,7 @@ use crate::indexer::doc_id_mapping::{DocIdMapping, SegmentDocIdMapping};
 use crate::indexer::indexing_term::IndexingTerm;
 use crate::json_utils::{index_json_value, IndexingPositionsPerPath};
 use crate::plugin::{PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin};
+use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::postings::{
     compute_table_memory_size, serialize_postings, IndexingContext, IndexingPosition,
     InvertedIndexSerializer, PerFieldPostingsWriter, Postings, PostingsMerger, PostingsWriter,
@@ -582,6 +583,16 @@ fn write_postings_for_field(
         let segment_map = &mut merged_doc_id_map[old_doc_addr.segment_ord as usize];
         segment_map[old_doc_addr.doc_id as usize] = Some(new_doc_id as DocId);
     }
+    // Segments whose docs all map to `base + old_doc_id` (stacked without deletes) can be
+    // remapped a block at a time instead of one `Option<DocId>` lookup per doc.
+    let segment_offsets: Vec<Option<DocId>> = if use_block_remap(doc_id_mapping) {
+        merged_doc_id_map
+            .iter()
+            .map(|segment_map| offset_of_segment_map(segment_map))
+            .collect()
+    } else {
+        vec![None; merged_doc_id_map.len()]
+    };
 
     let total_num_tokens: u64 = estimate_total_num_tokens(readers, indexed_field)?;
 
@@ -649,6 +660,18 @@ fn write_postings_for_field(
         if doc_id_mapping.is_trivial() {
             for (segment_ord, mut postings) in segment_postings_containing_the_term.drain(..) {
                 let mapping = &merged_doc_id_map[segment_ord];
+                if let Some(offset) = segment_offsets[segment_ord] {
+                    if !field_serializer.has_positions() {
+                        write_offset_postings(
+                            &mut field_serializer,
+                            &mut postings,
+                            offset,
+                            mapping.len(),
+                            has_term_freq,
+                        );
+                        continue;
+                    }
+                }
                 while let Some(doc) = crate::postings::next_mapped_doc(&mut postings, mapping) {
                     let term_freq = if has_term_freq {
                         postings.positions(&mut positions_buffer);
@@ -680,6 +703,117 @@ fn write_postings_for_field(
     }
     field_serializer.close()?;
     Ok(())
+}
+
+/// Returns `Some(base)` if `segment_map[i] == Some(base + i)` for every `i`, i.e. the
+/// segment is stacked into the merged segment without deletes; `None` otherwise
+/// (including for an empty segment, which has no postings to remap).
+fn offset_of_segment_map(segment_map: &[Option<DocId>]) -> Option<DocId> {
+    let base = (*segment_map.first()?)?;
+    let is_offset = segment_map
+        .iter()
+        .enumerate()
+        .all(|(old_doc, new_doc)| *new_doc == base.checked_add(old_doc as DocId));
+    is_offset.then_some(base)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch forcing the per-doc remap, to compare its output with the block path.
+    static FORCE_PER_DOC_REMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of `write_offset_postings` calls, to check the fast path is taken.
+    static BLOCK_REMAP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_block_remap_calls() -> usize {
+    BLOCK_REMAP_CALLS.with(|calls| calls.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn with_per_doc_remap<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_PER_DOC_REMAP.with(|flag| flag.set(false));
+        }
+    }
+    FORCE_PER_DOC_REMAP.with(|flag| flag.set(true));
+    let _reset = Reset;
+    f()
+}
+
+fn use_block_remap(doc_id_mapping: &SegmentDocIdMapping) -> bool {
+    #[cfg(test)]
+    if FORCE_PER_DOC_REMAP.with(|flag| flag.get()) {
+        return false;
+    }
+    doc_id_mapping.is_trivial()
+}
+
+/// Block fast path of the stacked merge for a segment whose doc ids map by a plain
+/// `offset` and a field without positions.
+///
+/// Writes exactly what the per-doc loop (`next_mapped_doc` + `write_doc`) writes: every
+/// doc of the posting list, in order, as `doc + offset`, with the block's term frequency
+/// when `has_term_freq` and `0` otherwise. Takes whole decoded blocks from the block
+/// cursor; only a malformed block (frequencies shorter than docs) falls back to the
+/// per-doc accessors, which then read the same values the per-doc loop would.
+fn write_offset_postings<W: std::io::Write>(
+    field_serializer: &mut crate::postings::FieldSerializer<'_, W>,
+    postings: &mut SegmentPostings,
+    offset: DocId,
+    segment_max_doc: usize,
+    has_term_freq: bool,
+) {
+    #[cfg(test)]
+    BLOCK_REMAP_CALLS.with(|calls| calls.set(calls.get() + 1));
+    // A fresh `SegmentPostings` points at the first doc of its first block.
+    debug_assert_eq!(postings.block_cursor.docs().first().copied(), {
+        let doc = postings.doc();
+        (doc != crate::TERMINATED).then_some(doc)
+    });
+    let block_cursor = &mut postings.block_cursor;
+    loop {
+        let docs = block_cursor.docs();
+        // The per-doc loop stops at the first `TERMINATED`; doc ids of a valid segment
+        // are below `max_doc`, so a block holds none before its end.
+        let num_docs = docs
+            .iter()
+            .position(|&doc| doc == crate::TERMINATED)
+            .unwrap_or(docs.len());
+        if num_docs == 0 {
+            break;
+        }
+        let docs = &docs[..num_docs];
+        // Mirrors the per-doc path, which indexes the segment map with each doc and
+        // panics on a doc id out of range. Docs are sorted, so the last one is the max.
+        assert!(
+            (docs[num_docs - 1] as usize) < segment_max_doc,
+            "doc id out of range for its segment"
+        );
+        if has_term_freq {
+            let freqs = block_cursor.freqs();
+            if freqs.len() >= num_docs {
+                field_serializer.write_docs_with_offset(docs, offset, Some(&freqs[..num_docs]));
+            } else {
+                for (idx, &doc) in docs.iter().enumerate() {
+                    field_serializer.write_doc(doc + offset, block_cursor.freq(idx), &[]);
+                }
+            }
+        } else {
+            field_serializer.write_docs_with_offset(docs, offset, None);
+        }
+        if num_docs < COMPRESSION_BLOCK_SIZE {
+            // A partial block is the last one (or ends at `TERMINATED`).
+            break;
+        }
+        block_cursor.advance();
+    }
 }
 
 fn write_postings_merge(
@@ -718,5 +852,242 @@ mod tests {
         assert_eq!(compute_initial_table_size(15_000_000).unwrap(), 1 << 19);
         assert_eq!(compute_initial_table_size(1_000_000_000).unwrap(), 1 << 19);
         assert_eq!(compute_initial_table_size(4_000_000_000).unwrap(), 1 << 19);
+    }
+}
+
+/// The merge's block remap path against the per-doc path: same segments, two merges,
+/// every file of the merged segment compared byte for byte.
+#[cfg(test)]
+mod block_remap_tests {
+    use proptest::prelude::*;
+
+    use super::{take_block_remap_calls, with_per_doc_remap};
+    use crate::index::{Index, SegmentComponent};
+    use crate::indexer::merger::IndexMerger;
+    use crate::indexer::NoMergePolicy;
+    use crate::schema::{
+        IndexRecordOption, Schema, TextFieldIndexing, TextOptions, INDEXED, STORED, TEXT,
+    };
+    use crate::{IndexSettings, IndexWriter, Term};
+
+    /// Few words, so that common terms span several 128-doc blocks; includes non-ASCII.
+    const WORDS: [&str; 7] = ["a", "b", "c", "été", "日本", "straße", "z"];
+
+    #[derive(Debug, Clone)]
+    struct SegmentSpec {
+        /// Each doc is a list of indices into `WORDS`.
+        docs: Vec<Vec<usize>>,
+        /// Delete every doc whose id modulo `delete_modulo` is 0 (`None`: no deletes).
+        delete_modulo: Option<u64>,
+    }
+
+    type ComponentBytes = Vec<(SegmentComponent, Vec<u8>)>;
+
+    /// Merges the segments twice; returns the block-path call count and both outputs.
+    fn merged_component_bytes(
+        segments_spec: &[SegmentSpec],
+        index_settings: IndexSettings,
+    ) -> (usize, ComponentBytes, ComponentBytes) {
+        take_block_remap_calls();
+        let mut schema_builder = Schema::builder();
+        let basic = schema_builder.add_text_field(
+            "basic",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default().set_index_option(IndexRecordOption::Basic),
+            ),
+        );
+        let freqs = schema_builder.add_text_field(
+            "freqs",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default().set_index_option(IndexRecordOption::WithFreqs),
+            ),
+        );
+        let positions = schema_builder.add_text_field("positions", TEXT);
+        let id = schema_builder.add_u64_field("id", INDEXED | STORED);
+        let index = Index::builder()
+            .schema(schema_builder.build())
+            .settings(index_settings)
+            .create_in_ram()
+            .unwrap();
+        let mut writer: IndexWriter = index.writer_for_tests().unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        let mut next_id = 0u64;
+        for segment_spec in segments_spec {
+            let first_id = next_id;
+            for words in &segment_spec.docs {
+                let text = words
+                    .iter()
+                    .map(|&w| WORDS[w])
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                writer
+                    .add_document(doc!(
+                        basic => text.clone(),
+                        freqs => text.clone(),
+                        positions => text,
+                        id => next_id,
+                    ))
+                    .unwrap();
+                next_id += 1;
+            }
+            writer.commit().unwrap();
+            if let Some(modulo) = segment_spec.delete_modulo {
+                for doc_id in (first_id..next_id).filter(|doc_id| doc_id % modulo == 0) {
+                    writer.delete_term(Term::from_field_u64(id, doc_id));
+                }
+                writer.commit().unwrap();
+            }
+        }
+        let segments = index.searchable_segments().unwrap();
+        let merge = |segment| {
+            let merger =
+                IndexMerger::open(index.schema(), index.settings().clone(), &segments).unwrap();
+            merger.write(&segment).unwrap();
+            [
+                SegmentComponent::Postings,
+                SegmentComponent::Positions,
+                SegmentComponent::Terms,
+                SegmentComponent::FieldNorms,
+                SegmentComponent::FastFields,
+                SegmentComponent::Store,
+            ]
+            .into_iter()
+            .map(|component| {
+                let bytes = segment
+                    .open_read(component.clone())
+                    .unwrap()
+                    .read_bytes()
+                    .unwrap()
+                    .as_slice()
+                    .to_vec();
+                (component, bytes)
+            })
+            .collect::<Vec<_>>()
+        };
+        let block_path = merge(index.new_segment());
+        let block_remap_calls = take_block_remap_calls();
+        let per_doc_path = with_per_doc_remap(|| merge(index.new_segment()));
+        assert_eq!(take_block_remap_calls(), 0);
+        (block_remap_calls, block_path, per_doc_path)
+    }
+
+    /// Returns the number of posting lists the block path wrote.
+    fn check(segments_spec: &[SegmentSpec], index_settings: IndexSettings) -> usize {
+        let (block_remap_calls, block_path, per_doc_path) =
+            merged_component_bytes(segments_spec, index_settings);
+        for ((component, block), (_, per_doc)) in block_path.iter().zip(&per_doc_path) {
+            assert!(
+                block == per_doc,
+                "{component:?} differs between the block and the per-doc remap"
+            );
+        }
+        block_remap_calls
+    }
+
+    fn spec(num_docs: usize, words_per_doc: usize, delete_modulo: Option<u64>) -> SegmentSpec {
+        SegmentSpec {
+            docs: (0..num_docs)
+                .map(|doc| {
+                    (0..words_per_doc)
+                        .map(|i| (doc * 7 + i * 3 + doc / 5) % WORDS.len())
+                        .collect()
+                })
+                .collect(),
+            delete_modulo,
+        }
+    }
+
+    #[test]
+    fn block_remap_matches_per_doc_on_fixed_cases() {
+        let settings = IndexSettings::default;
+        // Single segment, block boundaries.
+        for num_docs in [1, 127, 128, 129, 256, 257, 700] {
+            assert!(check(&[spec(num_docs, 3, None)], settings()) > 0);
+        }
+        // Stacked, no deletes; empty docs in between.
+        check(
+            &[
+                spec(300, 4, None),
+                spec(0, 0, None),
+                spec(129, 1, None),
+                spec(1, 9, None),
+            ],
+            settings(),
+        );
+        // Mixed: some segments with deletes (per-doc), others without (block).
+        let calls = check(
+            &[
+                spec(300, 4, Some(3)),
+                spec(260, 2, None),
+                spec(131, 5, Some(2)),
+                spec(140, 3, None),
+            ],
+            settings(),
+        );
+        assert!(calls > 0);
+        // Every doc of a segment deleted.
+        check(&[spec(200, 3, Some(1)), spec(200, 3, None)], settings());
+        // All segments with deletes: only the per-doc path.
+        assert_eq!(
+            check(&[spec(200, 3, Some(2)), spec(200, 3, Some(3))], settings()),
+            0
+        );
+    }
+
+    #[test]
+    fn offset_of_segment_map_detects_offsets() {
+        let map: Vec<Option<crate::DocId>> = (0..10).map(|i| Some(100 + i)).collect();
+        assert_eq!(super::offset_of_segment_map(&map), Some(100));
+        let mut with_gap = map.clone();
+        with_gap[4] = None;
+        assert_eq!(super::offset_of_segment_map(&with_gap), None);
+        let mut shuffled = map.clone();
+        shuffled.swap(2, 3);
+        assert_eq!(super::offset_of_segment_map(&shuffled), None);
+        assert_eq!(super::offset_of_segment_map(&[]), None);
+        assert_eq!(
+            super::offset_of_segment_map(&[Some(u32::MAX)]),
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            super::offset_of_segment_map(&[Some(u32::MAX), Some(0)]),
+            None
+        );
+    }
+
+    fn segment_spec_strategy() -> impl Strategy<Value = SegmentSpec> {
+        let num_docs = prop_oneof![
+            Just(0usize),
+            Just(1),
+            Just(127),
+            Just(128),
+            Just(129),
+            0usize..400,
+        ];
+        (num_docs, prop_oneof![Just(None), (1u64..5).prop_map(Some)])
+            .prop_flat_map(|(num_docs, delete_modulo)| {
+                (
+                    proptest::collection::vec(
+                        proptest::collection::vec(0..WORDS.len(), 0..6),
+                        num_docs,
+                    ),
+                    Just(delete_modulo),
+                )
+            })
+            .prop_map(|(docs, delete_modulo)| SegmentSpec {
+                docs,
+                delete_modulo,
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+        #[test]
+        fn block_remap_matches_per_doc(
+            segments in proptest::collection::vec(segment_spec_strategy(), 1..5),
+        ) {
+            prop_assume!(segments.iter().any(|segment| !segment.docs.is_empty()));
+            check(&segments, IndexSettings::default());
+        }
     }
 }

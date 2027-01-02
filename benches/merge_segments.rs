@@ -21,7 +21,7 @@ use tantivy::directory::{
     WritePtr,
 };
 use tantivy::indexer::{merge_filtered_segments, NoMergePolicy};
-use tantivy::schema::{Schema, FAST, TEXT};
+use tantivy::schema::{IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, TEXT};
 use tantivy::{doc, HasLen, Index, IndexSettings, IndexSortByField, Order, Segment};
 
 #[global_allocator]
@@ -152,8 +152,33 @@ fn build_index(
     tokens_per_doc: usize,
     vocab_size: usize,
 ) -> MergeScenario {
+    build_index_with_record_option(
+        num_segments,
+        docs_per_segment,
+        tokens_per_doc,
+        vocab_size,
+        IndexRecordOption::WithFreqsAndPositions,
+    )
+}
+
+/// Like [`build_index`], with the `body` field indexed with `record_option`.
+///
+/// `Basic` (doc ids only) and `WithFreqs` take the merge's block remap path for stacked
+/// segments without deletes; `WithFreqsAndPositions` (the `TEXT` default) does not.
+fn build_index_with_record_option(
+    num_segments: usize,
+    docs_per_segment: usize,
+    tokens_per_doc: usize,
+    vocab_size: usize,
+    record_option: IndexRecordOption,
+) -> MergeScenario {
     let mut schema_builder = Schema::builder();
-    let body = schema_builder.add_text_field("body", TEXT);
+    let body_options = TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer("default")
+            .set_index_option(record_option),
+    );
+    let body = schema_builder.add_text_field("body", body_options);
     let schema = schema_builder.build();
     let index = Index::create_in_ram(schema.clone());
 
@@ -188,8 +213,8 @@ fn build_index(
     let segments = index.searchable_segments().unwrap();
     let settings = index.settings().clone();
     let label = format!(
-        "segments={}, docs/seg={}, tokens/doc={}, vocab={}",
-        num_segments, docs_per_segment, tokens_per_doc, vocab_size
+        "{:?} segments={}, docs/seg={}, tokens/doc={}, vocab={}",
+        record_option, num_segments, docs_per_segment, tokens_per_doc, vocab_size
     );
 
     MergeScenario {
@@ -286,15 +311,34 @@ fn bench_merge(runner: &mut BenchRunner, group_name: String, scenario: MergeScen
 }
 
 fn main() {
+    let mut runner = BenchRunner::new();
+    runner.add_plugin(PeakMemAllocPlugin::new(GLOBAL));
+
+    // Doc-only and freq-only fields: the block remap path of stacked merges.
+    let remap_scenarios = vec![
+        build_index_with_record_option(8, 50_000, 12, 8, IndexRecordOption::Basic),
+        build_index_with_record_option(16, 100_000, 12, 8, IndexRecordOption::Basic),
+        build_index_with_record_option(8, 50_000, 12, 1_000, IndexRecordOption::Basic),
+        build_index_with_record_option(8, 50_000, 12, 8, IndexRecordOption::WithFreqs),
+        build_index_with_record_option(16, 100_000, 12, 8, IndexRecordOption::WithFreqs),
+        build_index_with_record_option(8, 50_000, 12, 1_000, IndexRecordOption::WithFreqs),
+        // Control: positions keep the per-doc path.
+        build_index_with_record_option(8, 50_000, 12, 8, IndexRecordOption::WithFreqsAndPositions),
+    ];
+    for scenario in remap_scenarios {
+        let name = format!("merge_segments inv_index — {}", scenario.label);
+        bench_merge(&mut runner, name, scenario);
+    }
+    if std::env::var_os("MERGE_BENCH_REMAP_ONLY").is_some() {
+        return;
+    }
+
     let scenarios = vec![
         build_index(8, 50_000, 12, 8),
         build_index(16, 50_000, 12, 8),
         build_index(16, 100_000, 12, 8),
         build_index(8, 50_000, 8, 8 * 50_000 * 8),
     ];
-
-    let mut runner = BenchRunner::new();
-    runner.add_plugin(PeakMemAllocPlugin::new(GLOBAL));
     for scenario in scenarios {
         let name = format!("merge_segments inv_index — {}", scenario.label);
         bench_merge(&mut runner, name, scenario);
