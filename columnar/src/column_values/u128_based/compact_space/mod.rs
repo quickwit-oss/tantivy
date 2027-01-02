@@ -1,21 +1,21 @@
-/// This codec takes a large number space (u128) and reduces it to a compact number space.
-///
-/// It will find spaces in the number range. For example:
-///
-/// 100, 101, 102, 103, 104, 50000, 50001
-/// could be mapped to
-/// 100..104 -> 0..4
-/// 50000..50001 -> 5..6
-///
-/// Compact space 0..=6 requires much less bits than 100..=50001
-///
-/// The codec is created to compress ip addresses, but may be employed in other use cases.
-use std::{
-    cmp::Ordering,
-    collections::BTreeSet,
-    io::{self, Write},
-    ops::{Range, RangeInclusive},
-};
+//! This codec takes a large number space (u128) and reduces it to a compact number space.
+//!
+//! It will find spaces in the number range. For example:
+//!
+//! 100, 101, 102, 103, 104, 50000, 50001
+//! could be mapped to
+//! 100..104 -> 0..4
+//! 50000..50001 -> 5..6
+//!
+//! Compact space 0..=6 requires much less bits than 100..=50001
+//!
+//! The codec is created to compress ip addresses, but may be employed in other use cases.
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::io::{self, Write};
+use std::ops::{Range, RangeInclusive};
+use std::sync::Arc;
 
 mod blank_range;
 mod build_compact_space;
@@ -312,45 +312,63 @@ pub enum CompactHit {
 /// access interface.
 ///
 /// When converting from the internal u64 to u128 `compact_to_u128` can be used.
-pub struct CompactSpaceU64Accessor(CompactSpaceDecompressor);
+pub struct CompactSpaceU64Accessor(Arc<crate::dynamic_column::CachedIpColumn>);
 impl CompactSpaceU64Accessor {
     pub(crate) fn open(data: OwnedBytes) -> io::Result<CompactSpaceU64Accessor> {
-        let decompressor = CompactSpaceU64Accessor(CompactSpaceDecompressor::open(data)?);
-        Ok(decompressor)
+        let decompressor = CompactSpaceDecompressor::open(data)?;
+        Ok(CompactSpaceU64Accessor(Arc::new(
+            crate::dynamic_column::CachedIpColumn {
+                index: crate::ColumnIndex::Full,
+                decompressor,
+            },
+        )))
     }
+
+    pub(crate) fn from_cached(
+        cached: Arc<crate::dynamic_column::CachedIpColumn>,
+    ) -> CompactSpaceU64Accessor {
+        CompactSpaceU64Accessor(cached)
+    }
+
     /// Convert a compact space value to u128
     pub fn compact_to_u128(&self, compact: u32) -> u128 {
-        self.0.compact_to_u128(compact)
+        self.0.decompressor.compact_to_u128(compact)
     }
 
     /// Finds the next compact space value for a given u128 value.
     pub fn u128_to_next_compact(&self, value: u128) -> CompactHit {
-        self.0.u128_to_next_compact(value)
+        self.0.decompressor.u128_to_next_compact(value)
     }
 }
 
 impl ColumnValues<u64> for CompactSpaceU64Accessor {
     #[inline]
     fn get_val(&self, doc: u32) -> u64 {
-        let compact = self.0.get_compact(doc);
+        let compact = self.0.decompressor.get_compact(doc);
         compact as u64
     }
 
     fn min_value(&self) -> u64 {
-        self.0.u128_to_compact(self.0.min_value()).unwrap() as u64
+        self.0
+            .decompressor
+            .u128_to_compact(self.0.decompressor.min_value())
+            .unwrap() as u64
     }
 
     fn max_value(&self) -> u64 {
-        self.0.u128_to_compact(self.0.max_value()).unwrap() as u64
+        self.0
+            .decompressor
+            .u128_to_compact(self.0.decompressor.max_value())
+            .unwrap() as u64
     }
 
     fn num_vals(&self) -> u32 {
-        self.0.params.num_vals
+        self.0.decompressor.params.num_vals
     }
 
     #[inline]
     fn iter(&self) -> Box<dyn Iterator<Item = u64> + '_> {
-        Box::new(self.0.iter_compact().map(|el| el as u64))
+        Box::new(self.0.decompressor.iter_compact().map(|el| el as u64))
     }
 
     #[inline]
@@ -360,9 +378,16 @@ impl ColumnValues<u64> for CompactSpaceU64Accessor {
         position_range: Range<u32>,
         positions: &mut Vec<u32>,
     ) {
-        let value_range = self.0.compact_to_u128(*value_range.start() as u32)
-            ..=self.0.compact_to_u128(*value_range.end() as u32);
+        let value_range = self
+            .0
+            .decompressor
+            .compact_to_u128(*value_range.start() as u32)
+            ..=self
+                .0
+                .decompressor
+                .compact_to_u128(*value_range.end() as u32);
         self.0
+            .decompressor
             .get_row_ids_for_value_range(value_range, position_range, positions)
     }
 }

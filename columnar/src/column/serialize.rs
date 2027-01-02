@@ -84,6 +84,26 @@ pub fn open_column_u64<T: MonotonicallyMappableToU64>(
     })
 }
 
+pub(crate) fn open_column_u128_parts(
+    bytes: OwnedBytes,
+    format_version: Version,
+) -> io::Result<(
+    crate::ColumnIndex,
+    crate::column_values::CompactSpaceDecompressor,
+)> {
+    let (body, column_index_num_bytes_payload) = bytes.rsplit(4);
+    let column_index_num_bytes = u32::from_le_bytes(
+        column_index_num_bytes_payload
+            .as_slice()
+            .try_into()
+            .unwrap(),
+    );
+    let (column_index_data, column_values_data) = body.split(column_index_num_bytes as usize);
+    let column_index = crate::column_index::open_column_index(column_index_data, format_version)?;
+    let decompressor = crate::column_values::open_u128_decompressor(column_values_data)?;
+    Ok((column_index, decompressor))
+}
+
 pub fn open_column_u128<T: MonotonicallyMappableToU128>(
     bytes: OwnedBytes,
     format_version: Version,
@@ -98,29 +118,6 @@ pub fn open_column_u128<T: MonotonicallyMappableToU128>(
     let (column_index_data, column_values_data) = body.split(column_index_num_bytes as usize);
     let column_index = crate::column_index::open_column_index(column_index_data, format_version)?;
     let column_values = crate::column_values::open_u128_mapped(column_values_data)?;
-    Ok(Column {
-        index: column_index,
-        values: column_values,
-    })
-}
-
-/// Open the column as u64.
-///
-/// See [`open_u128_as_compact_u64`] for more details.
-pub fn open_column_u128_as_compact_u64(
-    bytes: OwnedBytes,
-    format_version: Version,
-) -> io::Result<Column<u64>> {
-    let (body, column_index_num_bytes_payload) = bytes.rsplit(4);
-    let column_index_num_bytes = u32::from_le_bytes(
-        column_index_num_bytes_payload
-            .as_slice()
-            .try_into()
-            .unwrap(),
-    );
-    let (column_index_data, column_values_data) = body.split(column_index_num_bytes as usize);
-    let column_index = crate::column_index::open_column_index(column_index_data, format_version)?;
-    let column_values = crate::column_values::open_u128_as_compact_u64(column_values_data)?;
     Ok(Column {
         index: column_index,
         values: column_values,

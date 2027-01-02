@@ -99,13 +99,19 @@ impl U128FastFieldCodecType {
     }
 }
 
-/// Returns the correct codec reader wrapped in the `Arc` for the data.
-pub fn open_u128_mapped<T: MonotonicallyMappableToU128 + Debug>(
+pub(crate) fn open_u128_decompressor(
     mut bytes: OwnedBytes,
-) -> io::Result<Arc<dyn ColumnValues<T>>> {
+) -> io::Result<CompactSpaceDecompressor> {
     let header = U128Header::deserialize(&mut bytes)?;
     assert_eq!(header.codec_type, U128FastFieldCodecType::CompactSpace);
-    let reader = CompactSpaceDecompressor::open(bytes)?;
+    CompactSpaceDecompressor::open(bytes)
+}
+
+/// Returns the correct codec reader wrapped in the `Arc` for the data.
+pub fn open_u128_mapped<T: MonotonicallyMappableToU128 + Debug>(
+    bytes: OwnedBytes,
+) -> io::Result<Arc<dyn ColumnValues<T>>> {
+    let reader = open_u128_decompressor(bytes)?;
     let inverted: StrictlyMonotonicMappingInverter<StrictlyMonotonicMappingToInternal<T>> =
         StrictlyMonotonicMappingToInternal::<T>::new().into();
     Ok(monotonic_map_column(reader, inverted))

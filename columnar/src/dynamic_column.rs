@@ -1,4 +1,7 @@
+use std::collections::HashMap;
 use std::net::Ipv6Addr;
+use std::ops::{Range, RangeInclusive};
+use std::sync::{Arc, RwLock, Weak};
 use std::{fmt, io};
 
 use common::file_slice::FileSlice;
@@ -10,7 +13,10 @@ use crate::column::{
 };
 #[cfg(feature = "plain_codec")]
 use crate::column::{PlainBytesColumn, PlainStrColumn};
-use crate::column_values::{StrictlyMonotonicFn, monotonic_map_column};
+use crate::column_values::{
+    CompactSpaceDecompressor, CompactSpaceU64Accessor, MonotonicallyMappableToU128,
+    StrictlyMonotonicFn, monotonic_map_column,
+};
 use crate::columnar::{ColumnType, ColumnTypeAndCodec, StrColumnCodec};
 use crate::{Cardinality, ColumnIndex, ColumnValues, NumericalType, Version};
 
@@ -304,11 +310,91 @@ codec_dynamic_conversions!(PlainStrColumn, Str, StrColumn, Plain);
 #[cfg(feature = "plain_codec")]
 codec_dynamic_conversions!(PlainBytesColumn, Bytes, BytesColumn, Plain);
 
+/// Decoded IP column shared across concurrent readers (such as multiple IP range queries or
+/// aggregations on the same segment) while at least one handle remains alive.
+pub(crate) struct CachedIpColumn {
+    pub(crate) index: ColumnIndex,
+    pub(crate) decompressor: CompactSpaceDecompressor,
+}
+
+impl ColumnValues<Ipv6Addr> for CachedIpColumn {
+    #[inline]
+    fn get_val(&self, idx: u32) -> Ipv6Addr {
+        Ipv6Addr::from_u128(self.decompressor.get(idx))
+    }
+
+    fn min_value(&self) -> Ipv6Addr {
+        Ipv6Addr::from_u128(self.decompressor.min_value())
+    }
+
+    fn max_value(&self) -> Ipv6Addr {
+        Ipv6Addr::from_u128(self.decompressor.max_value())
+    }
+
+    fn num_vals(&self) -> u32 {
+        self.decompressor.num_vals()
+    }
+
+    #[inline]
+    fn iter(&self) -> Box<dyn Iterator<Item = Ipv6Addr> + '_> {
+        Box::new(ColumnValues::<u128>::iter(&self.decompressor).map(Ipv6Addr::from_u128))
+    }
+
+    #[inline]
+    fn get_row_ids_for_value_range(
+        &self,
+        value_range: RangeInclusive<Ipv6Addr>,
+        position_range: Range<u32>,
+        positions: &mut Vec<u32>,
+    ) {
+        let u128_range = value_range.start().to_u128()..=value_range.end().to_u128();
+        self.decompressor
+            .get_row_ids_for_value_range(u128_range, position_range, positions);
+    }
+}
+
+/// Per-`ColumnarReader` cache of currently live decoded IP columns, keyed by column byte range.
+///
+/// Entries are held weakly so decoded `CompactSpace` tables are freed as soon as the last caller
+/// drops its column handle.
+#[derive(Default)]
+pub(crate) struct IpColumnCache(RwLock<HashMap<Range<u64>, Weak<CachedIpColumn>>>);
+
+impl fmt::Debug for IpColumnCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpColumnCache").finish_non_exhaustive()
+    }
+}
+
+impl IpColumnCache {
+    fn get_or_open(
+        &self,
+        key: Range<u64>,
+        open: impl FnOnce() -> io::Result<CachedIpColumn>,
+    ) -> io::Result<Arc<CachedIpColumn>> {
+        {
+            let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(&key).and_then(Weak::upgrade) {
+                return Ok(cached);
+            }
+        }
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(&key).and_then(Weak::upgrade) {
+            return Ok(cached);
+        }
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let cached = Arc::new(open()?);
+        guard.insert(key, Arc::downgrade(&cached));
+        Ok(cached)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DynamicColumnHandle {
     pub(crate) file_slice: FileSlice,
     pub(crate) column_type_and_codec: ColumnTypeAndCodec,
     pub(crate) format_version: Version,
+    pub(crate) ip_column_cache: Option<(Range<u64>, Arc<IpColumnCache>)>,
 }
 
 fn plain_column_has_no_u64_representation() -> io::Error {
@@ -319,8 +405,31 @@ fn plain_column_has_no_u64_representation() -> io::Error {
 }
 
 impl DynamicColumnHandle {
+    fn open_cached_ip_column(&self) -> io::Result<Arc<CachedIpColumn>> {
+        let open = || {
+            let column_bytes = self.file_slice.read_bytes()?;
+            let (index, decompressor) =
+                crate::column::open_column_u128_parts(column_bytes, self.format_version)?;
+            Ok(CachedIpColumn {
+                index,
+                decompressor,
+            })
+        };
+        match &self.ip_column_cache {
+            Some((range, cache)) => cache.get_or_open(range.clone(), open),
+            None => Ok(Arc::new(open()?)),
+        }
+    }
+
     // TODO rename load
     pub fn open(&self) -> io::Result<DynamicColumn> {
+        if self.column_type() == ColumnType::IpAddr {
+            let cached = self.open_cached_ip_column()?;
+            return Ok(DynamicColumn::IpAddr(Column {
+                index: cached.index.clone(),
+                values: cached,
+            }));
+        }
         // Only the metadata of a plain column is read: its blocks are read lazily.
         #[cfg(feature = "plain_codec")]
         match self.column_type_and_codec {
@@ -374,9 +483,16 @@ impl DynamicColumnHandle {
         if self.column_type_and_codec.is_plain() {
             return Err(plain_column_has_no_u64_representation());
         }
-        let column_bytes = self.file_slice.read_bytes()?;
         match self.column_type() {
+            ColumnType::IpAddr => {
+                let cached = self.open_cached_ip_column()?;
+                Ok(Some(Column {
+                    index: cached.index.clone(),
+                    values: Arc::new(CompactSpaceU64Accessor::from_cached(cached)),
+                }))
+            }
             ColumnType::Str | ColumnType::Bytes => {
+                let column_bytes = self.file_slice.read_bytes()?;
                 let column: DictionaryEncodedBytesColumn =
                     crate::column::open_dictionary_encoded_column_bytes(
                         column_bytes,
@@ -384,18 +500,12 @@ impl DynamicColumnHandle {
                     )?;
                 Ok(Some(column.term_ord_column))
             }
-            ColumnType::IpAddr => {
-                let column = crate::column::open_column_u128_as_compact_u64(
-                    column_bytes,
-                    self.format_version,
-                )?;
-                Ok(Some(column))
-            }
             ColumnType::Bool
             | ColumnType::I64
             | ColumnType::U64
             | ColumnType::F64
             | ColumnType::DateTime => {
+                let column_bytes = self.file_slice.read_bytes()?;
                 let column =
                     crate::column::open_column_u64::<u64>(column_bytes, self.format_version)?;
                 Ok(Some(column))

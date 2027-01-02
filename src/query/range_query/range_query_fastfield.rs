@@ -1828,4 +1828,111 @@ pub(crate) mod ip_range_tests {
 
         Ok(())
     }
+
+    #[test]
+    fn test_ip_multi_range_query_shares_decoded_column_per_segment() -> crate::Result<()> {
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+
+        use crate::indexer::NoMergePolicy;
+        use crate::query::{BooleanQuery, Query, RangeQuery};
+
+        let mut schema_builder = Schema::builder();
+        let ip = schema_builder.add_ip_addr_field("ip", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+
+        // Segment 0: 100 docs with IPv4-mapped addresses, 1 doc missing ip, 1 doc with edge IPv6.
+        for i in 0..100u32 {
+            let addr = Ipv4Addr::from(i * 1000).to_ipv6_mapped();
+            writer.add_document(doc!(ip => addr))?;
+        }
+        writer.add_document(doc!())?;
+        writer.add_document(doc!(ip => Ipv6Addr::from(u128::MAX)))?;
+        writer.commit()?;
+
+        // Segment 1: 100 more docs + multivalued IP doc.
+        for i in 100..200u32 {
+            let addr = Ipv4Addr::from(i * 1000).to_ipv6_mapped();
+            writer.add_document(doc!(ip => addr))?;
+        }
+        writer.add_document(doc!(
+            ip => Ipv4Addr::from(5_000u32).to_ipv6_mapped(),
+            ip => Ipv4Addr::from(150_000u32).to_ipv6_mapped(),
+        ))?;
+        writer.commit()?;
+
+        let searcher = index.reader()?.searcher();
+        assert_eq!(searcher.segment_readers().len(), 2);
+
+        // Repeated opens on the same segment share the decoded IP column; distinct segments do not.
+        let seg0 = searcher.segment_reader(0);
+        let seg1 = searcher.segment_reader(1);
+        let c0_a = seg0.fast_fields().column_opt::<Ipv6Addr>("ip")?.unwrap();
+        let c0_b = seg0.fast_fields().column_opt::<Ipv6Addr>("ip")?.unwrap();
+        let c1 = seg1.fast_fields().column_opt::<Ipv6Addr>("ip")?.unwrap();
+        assert!(Arc::ptr_eq(&c0_a.values, &c0_b.values));
+        assert!(!Arc::ptr_eq(&c0_a.values, &c1.values));
+
+        // Concurrent opens across threads on the same SegmentReader also share the single decode.
+        let seg0_cloned = seg0.clone();
+        let handle = std::thread::spawn(move || {
+            seg0_cloned
+                .fast_fields()
+                .column_opt::<Ipv6Addr>("ip")
+                .unwrap()
+                .unwrap()
+        });
+        let c0_thread = handle.join().unwrap();
+        assert!(Arc::ptr_eq(&c0_a.values, &c0_thread.values));
+
+        let weak = Arc::downgrade(&c0_a.values);
+        drop(c0_a);
+        drop(c0_b);
+        drop(c0_thread);
+        assert!(weak.upgrade().is_none());
+        drop(c1);
+
+        // Multi-range OR query across 50 ranges (every 4th IP) + edge IPv6 range.
+        let mut clauses: Vec<Box<dyn Query>> = (0..50u32)
+            .map(|k| {
+                let addr = Ipv4Addr::from((k * 4) * 1000).to_ipv6_mapped();
+                let term = Term::from_field_ip_addr(ip, addr);
+                Box::new(RangeQuery::new(
+                    Bound::Included(term.clone()),
+                    Bound::Included(term),
+                )) as Box<dyn Query>
+            })
+            .collect();
+        let max_term = Term::from_field_ip_addr(ip, Ipv6Addr::from(u128::MAX));
+        clauses.push(Box::new(RangeQuery::new(
+            Bound::Included(max_term.clone()),
+            Bound::Included(max_term),
+        )));
+        let hits = searcher.search(&BooleanQuery::union(clauses), &Count)?;
+        // 50 distinct single-valued docs (0, 4, ..., 196) + 1 u128::MAX doc = 51.
+        assert_eq!(hits, 51);
+
+        // Multi-valued doc matches ranges covering either of its values (5_000 or 150_000).
+        let t1 = Term::from_field_ip_addr(ip, Ipv4Addr::from(5_000u32).to_ipv6_mapped());
+        let t2 = Term::from_field_ip_addr(ip, Ipv4Addr::from(150_000u32).to_ipv6_mapped());
+        let mv_hits = searcher.search(
+            &BooleanQuery::union(vec![
+                Box::new(RangeQuery::new(
+                    Bound::Included(t1.clone()),
+                    Bound::Included(t1),
+                )),
+                Box::new(RangeQuery::new(
+                    Bound::Included(t2.clone()),
+                    Bound::Included(t2),
+                )),
+            ]),
+            &Count,
+        )?;
+        // doc i=5 (seg 0), doc i=150 (seg 1), and the multivalued doc (seg 1) = 3.
+        assert_eq!(mv_hits, 3);
+
+        Ok(())
+    }
 }

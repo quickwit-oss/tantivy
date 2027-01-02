@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::{fmt, io, mem};
 
 use common::BinarySerializable;
@@ -6,7 +7,7 @@ use common::json_path_writer::JSON_PATH_SEGMENT_SEP;
 use sstable::{Dictionary, RangeSSTable};
 
 use crate::columnar::{ColumnTypeAndCodec, format_version};
-use crate::dynamic_column::DynamicColumnHandle;
+use crate::dynamic_column::{DynamicColumnHandle, IpColumnCache};
 use crate::{RowId, Version};
 
 fn io_invalid_data(msg: String) -> io::Error {
@@ -21,6 +22,7 @@ pub struct ColumnarReader {
     column_data: FileSlice,
     num_docs: RowId,
     format_version: Version,
+    ip_column_cache: Arc<IpColumnCache>,
 }
 
 impl fmt::Debug for ColumnarReader {
@@ -70,6 +72,7 @@ fn read_all_columns_in_stream(
     mut stream: sstable::Streamer<'_, RangeSSTable>,
     column_data: &FileSlice,
     format_version: Version,
+    ip_column_cache: &Arc<IpColumnCache>,
 ) -> io::Result<Vec<DynamicColumnHandle>> {
     let mut results = Vec::new();
     while stream.advance() {
@@ -80,10 +83,13 @@ fn read_all_columns_in_stream(
         let column_type_and_codec = parse_column_code(column_code, format_version)?;
         let range = stream.value();
         let file_slice = column_data.slice(range.start as usize..range.end as usize);
+        let ip_column_cache = (column_type_and_codec == ColumnTypeAndCodec::IpAddr)
+            .then(|| (range.clone(), Arc::clone(ip_column_cache)));
         let dynamic_column_handle = DynamicColumnHandle {
             file_slice,
             column_type_and_codec,
             format_version,
+            ip_column_cache,
         };
         results.push(dynamic_column_handle);
     }
@@ -127,6 +133,7 @@ impl ColumnarReader {
             column_data,
             num_docs: num_rows,
             format_version,
+            ip_column_cache: Arc::new(IpColumnCache::default()),
         })
     }
 
@@ -153,10 +160,13 @@ impl ColumnarReader {
                 let file_slice = self
                     .column_data
                     .slice(range.start as usize..range.end as usize);
+                let ip_column_cache = (column_type_and_codec == ColumnTypeAndCodec::IpAddr)
+                    .then(|| (range, Arc::clone(&self.ip_column_cache)));
                 let column_handle = DynamicColumnHandle {
                     file_slice,
                     column_type_and_codec,
                     format_version: self.format_version,
+                    ip_column_cache,
                 };
                 Some((column_name, column_handle))
             } else {
@@ -180,7 +190,12 @@ impl ColumnarReader {
             .prefix_range(prefix)
             .into_stream_async()
             .await?;
-        read_all_columns_in_stream(stream, &self.column_data, self.format_version)
+        read_all_columns_in_stream(
+            stream,
+            &self.column_data,
+            self.format_version,
+            &self.ip_column_cache,
+        )
     }
 
     /// Get all columns for the given column name.
@@ -190,7 +205,12 @@ impl ColumnarReader {
     pub fn read_columns(&self, column_name: &str) -> io::Result<Vec<DynamicColumnHandle>> {
         let prefix = column_dictionary_prefix_for_column_name(column_name);
         let stream = self.column_dictionary.prefix_range(prefix).into_stream()?;
-        read_all_columns_in_stream(stream, &self.column_data, self.format_version)
+        read_all_columns_in_stream(
+            stream,
+            &self.column_data,
+            self.format_version,
+            &self.ip_column_cache,
+        )
     }
 
     pub async fn read_subpath_columns_async(
@@ -203,7 +223,12 @@ impl ColumnarReader {
             .prefix_range(prefix)
             .into_stream_async()
             .await?;
-        read_all_columns_in_stream(stream, &self.column_data, self.format_version)
+        read_all_columns_in_stream(
+            stream,
+            &self.column_data,
+            self.format_version,
+            &self.ip_column_cache,
+        )
     }
 
     /// Get all inner columns for a given JSON prefix, i.e columns for which the name starts
@@ -217,7 +242,12 @@ impl ColumnarReader {
             .column_dictionary
             .prefix_range(prefix.as_bytes())
             .into_stream()?;
-        read_all_columns_in_stream(stream, &self.column_data, self.format_version)
+        read_all_columns_in_stream(
+            stream,
+            &self.column_data,
+            self.format_version,
+            &self.ip_column_cache,
+        )
     }
 
     /// Return the number of columns in the columnar.
@@ -345,5 +375,165 @@ mod tests {
         let mut columnar_writer = ColumnarWriter::default();
         columnar_writer.record_column_type("count", ColumnType::U64, false);
         columnar_writer.record_numerical(1, "count", 1i64);
+    }
+
+    #[test]
+    fn test_ip_column_shares_decoded_column_while_alive_and_frees_on_drop() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use std::ops::Range;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use common::file_slice::{FileHandle, FileSlice};
+        use common::{HasLen, OwnedBytes};
+
+        use crate::DynamicColumnHandle;
+        use crate::column_values::CompactSpaceU64Accessor;
+
+        #[derive(Debug)]
+        struct CountingFileHandle {
+            bytes: OwnedBytes,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl HasLen for CountingFileHandle {
+            fn len(&self) -> usize {
+                self.bytes.len()
+            }
+        }
+
+        impl FileHandle for CountingFileHandle {
+            fn read_bytes(&self, range: Range<usize>) -> std::io::Result<OwnedBytes> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(self.bytes.slice(range))
+            }
+        }
+
+        let mut writer = ColumnarWriter::default();
+        let src_ips: Vec<Ipv6Addr> = (0..64u32)
+            .map(|i| Ipv4Addr::new(10, 0, (i / 16) as u8, (i % 16) as u8).to_ipv6_mapped())
+            .collect();
+        let dst_ips: Vec<Ipv6Addr> = (0..64u32)
+            .map(|i| Ipv4Addr::new(192, 168, 1, i as u8).to_ipv6_mapped())
+            .collect();
+        for (doc, (&src, &dst)) in src_ips.iter().zip(&dst_ips).enumerate() {
+            // Leave doc 0 missing in `src_ip` so we exercise OptionalIndex too.
+            if doc > 0 {
+                writer.record_ip_addr(doc as u32, "src_ip", src);
+            }
+            writer.record_ip_addr(doc as u32, "dst_ip", dst);
+        }
+        let mut buffer = Vec::new();
+        writer
+            .serialize(src_ips.len() as u32, None, &mut buffer)
+            .unwrap();
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let file_slice = FileSlice::new(Arc::new(CountingFileHandle {
+            bytes: OwnedBytes::new(buffer),
+            reads: Arc::clone(&reads),
+        }));
+        let columnar = ColumnarReader::open(file_slice).unwrap();
+        let columnar_clone = columnar.clone();
+
+        let src_handle = columnar.read_columns("src_ip").unwrap().pop().unwrap();
+        let src_handle_clone = columnar_clone
+            .read_columns("src_ip")
+            .unwrap()
+            .pop()
+            .unwrap();
+        let src_handle_iter = columnar
+            .iter_columns()
+            .unwrap()
+            .find(|(name, _)| name == "src_ip")
+            .unwrap()
+            .1;
+        let dst_handle = columnar.read_columns("dst_ip").unwrap().pop().unwrap();
+
+        let open_handle = |handle: &DynamicColumnHandle| match handle.open().unwrap() {
+            DynamicColumn::IpAddr(col) => col,
+            other => panic!("expected IpAddr column, got {other:?}"),
+        };
+
+        reads.store(0, Ordering::SeqCst);
+        let col1 = open_handle(&src_handle);
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "first open reads once");
+
+        let col2 = open_handle(&src_handle);
+        let col3 = open_handle(&src_handle_clone);
+        let col4 = open_handle(&src_handle_iter);
+        assert!(
+            Arc::ptr_eq(&col1.values, &col2.values),
+            "repeated opens on the same ColumnarReader must share the decoded IP column"
+        );
+        assert!(
+            Arc::ptr_eq(&col1.values, &col3.values),
+            "cloned ColumnarReaders must share the decoded IP column"
+        );
+        assert!(
+            Arc::ptr_eq(&col1.values, &col4.values),
+            "iter_columns handles must share the decoded IP column"
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "cache hits must not re-read column bytes"
+        );
+
+        // Distinct IP columns in the same columnar must not collide.
+        let dst_col = open_handle(&dst_handle);
+        assert!(!Arc::ptr_eq(&col1.values, &dst_col.values));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(col1.first(0), None);
+        assert_eq!(col1.first(5), Some(src_ips[5]));
+        assert_eq!(dst_col.first(5), Some(dst_ips[5]));
+
+        // Compact u64 view (used by aggregations) must share the same cached decode and still
+        // downcast to CompactSpaceU64Accessor.
+        let u64_col = src_handle.open_u64_lenient().unwrap().unwrap();
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "open_u64_lenient must reuse the live cached IP column"
+        );
+        let accessor = u64_col
+            .values
+            .clone()
+            .downcast_arc::<CompactSpaceU64Accessor>()
+            .ok()
+            .expect("u64 lenient IP column must downcast to CompactSpaceU64Accessor");
+        let compact = u64_col.first(5).unwrap() as u32;
+        assert_eq!(
+            Ipv6Addr::from(accessor.compact_to_u128(compact)),
+            src_ips[5]
+        );
+
+        // Holding only the u64 accessor keeps the shared decode alive; dropping all live handles
+        // frees it so SegmentReader/ColumnarReader retains zero decoded CompactSpace memory.
+        let weak = Arc::downgrade(&col1.values);
+        drop(col1);
+        drop(col2);
+        drop(col3);
+        drop(col4);
+        assert!(
+            weak.upgrade().is_some(),
+            "CompactSpaceU64Accessor should keep the shared decoded IP column alive"
+        );
+        drop(accessor);
+        drop(u64_col);
+        assert!(
+            weak.upgrade().is_none(),
+            "decoded IP column must be freed once all live handles drop"
+        );
+
+        // Re-opening after full drop cleanly decodes again and reads exact values.
+        let col_reopened = open_handle(&src_handle);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            3,
+            "re-opening after drop must decode again"
+        );
+        assert_eq!(col_reopened.first(0), None);
+        assert_eq!(col_reopened.first(5), Some(src_ips[5]));
     }
 }
