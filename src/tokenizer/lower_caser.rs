@@ -47,7 +47,15 @@ fn to_lowercase_unicode(text: &str, output: &mut String) {
     for c in text.chars() {
         // Contrary to the std, we do not take care of sigma special case.
         // This will have an normalizationo effect, which is ok for search.
-        output.extend(c.to_lowercase());
+        if c == 'İ' {
+            // 'İ' (U+0130) is the only char whose std lowercase is more than one char:
+            // 'i' followed by a combining dot above (U+0307). We use the simple case
+            // mapping 'i' instead, like the jitexpr `LOWER` function, so that "İstanbul"
+            // and "istanbul" give the same term.
+            output.push('i');
+        } else {
+            output.extend(c.to_lowercase());
+        }
     }
 }
 
@@ -90,6 +98,14 @@ mod tests {
         assert_eq!(tokens.len(), 2);
         assert_token(&tokens[0], 0, "русский", 0, 14);
         assert_token(&tokens[1], 1, "текст", 15, 25);
+    }
+
+    #[test]
+    fn test_to_lower_case_turkish_dotted_i() {
+        let tokens = token_stream_helper("İSTANBUL İzmir");
+        assert_eq!(tokens.len(), 2);
+        assert_token(&tokens[0], 0, "istanbul", 0, 9);
+        assert_token(&tokens[1], 1, "izmir", 10, 16);
     }
 
     fn token_stream_helper(text: &str) -> Vec<Token> {
