@@ -1914,4 +1914,84 @@ mod tests {
             assert_eq!(buckets[1]["total"]["value"], 101.0, "{source}");
         }
     }
+
+    #[test]
+    fn composite_aggregation_term_f64_and_mixed_max_boundaries() -> crate::Result<()> {
+        // 1) Pure f64 fast field at i64::MIN as f64 (-2^63), i64::MAX as f64 (2^63),
+        //    and u64::MAX as f64 (2^64) must normalize without saturating and terminate
+        //    cleanly under all page sizes in both Asc and Desc.
+        let mut schema_builder = Schema::builder();
+        let score = schema_builder.add_f64_field("score", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        {
+            let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+            writer.add_document(doc!(score => i64::MIN as f64))?;
+            writer.add_document(doc!(score => i64::MAX as f64))?;
+            writer.add_document(doc!(score => u64::MAX as f64))?;
+            writer.commit()?;
+        }
+
+        let expected_asc = json!([
+            {"key": {"s": i64::MIN}, "doc_count": 1},
+            {"key": {"s": 1u64 << 63}, "doc_count": 1},
+            {"key": {"s": u64::MAX as f64}, "doc_count": 1},
+        ]);
+        let expected_desc = json!([
+            {"key": {"s": u64::MAX as f64}, "doc_count": 1},
+            {"key": {"s": 1u64 << 63}, "doc_count": 1},
+            {"key": {"s": i64::MIN}, "doc_count": 1},
+        ]);
+
+        exec_and_assert_all_paginations(
+            &index,
+            json!([{"s": {"terms": {"field": "score", "order": "asc"}}}]),
+            expected_asc,
+        );
+        exec_and_assert_all_paginations(
+            &index,
+            json!([{"s": {"terms": {"field": "score", "order": "desc"}}}]),
+            expected_desc,
+        );
+
+        // 2) Mixed-segment JSON field separating i64::MAX < 2^63 < u64::MAX < 2^64.
+        let mut mixed_schema = Schema::builder();
+        let json_field = mixed_schema.add_json_field("j", FAST);
+        let mixed_index = Index::create_in_ram(mixed_schema.build());
+        {
+            let mut writer = mixed_index.writer_with_num_threads(1, 20_000_000)?;
+            writer.add_document(doc!(json_field => json!({"v": i64::MAX})))?;
+            writer.commit()?;
+            writer.add_document(doc!(json_field => json!({"v": u64::MAX})))?;
+            writer.commit()?;
+            writer.add_document(doc!(json_field => json!({"v": i64::MAX as f64})))?;
+            writer.add_document(doc!(json_field => json!({"v": u64::MAX as f64})))?;
+            writer.commit()?;
+        }
+
+        let mixed_asc = json!([
+            {"key": {"v": i64::MAX}, "doc_count": 1},
+            {"key": {"v": 1u64 << 63}, "doc_count": 1},
+            {"key": {"v": u64::MAX}, "doc_count": 1},
+            {"key": {"v": u64::MAX as f64}, "doc_count": 1},
+        ]);
+        let mixed_desc = json!([
+            {"key": {"v": u64::MAX as f64}, "doc_count": 1},
+            {"key": {"v": u64::MAX}, "doc_count": 1},
+            {"key": {"v": 1u64 << 63}, "doc_count": 1},
+            {"key": {"v": i64::MAX}, "doc_count": 1},
+        ]);
+
+        exec_and_assert_all_paginations(
+            &mixed_index,
+            json!([{"v": {"terms": {"field": "j.v", "order": "asc"}}}]),
+            mixed_asc,
+        );
+        exec_and_assert_all_paginations(
+            &mixed_index,
+            json!([{"v": {"terms": {"field": "j.v", "order": "desc"}}}]),
+            mixed_desc,
+        );
+
+        Ok(())
+    }
 }

@@ -59,7 +59,7 @@ pub(super) mod num_cmp {
 
         // If right_f is >= u64::MAX then left_u < right_f (u64::MAX=2^64-1 cannot be exactly)
         let max_as_f = u64::MAX as f64;
-        if right_f > max_as_f {
+        if right_f >= max_as_f {
             return Ok(Ordering::Less);
         }
 
@@ -126,7 +126,7 @@ pub(super) mod num_proj {
     pub fn f64_to_u64(value: f64) -> ProjectedNumber<u64> {
         if value < 0.0 {
             ProjectedNumber::Next(0)
-        } else if value > u64::MAX as f64 {
+        } else if value >= u64::MAX as f64 {
             ProjectedNumber::AfterLast
         } else if value.fract() == 0.0 {
             ProjectedNumber::Exact(value as u64)
@@ -153,6 +153,11 @@ pub(super) mod num_proj {
 
     pub fn i64_to_f64(value: i64) -> ProjectedNumber<f64> {
         let value_f = value as f64;
+        // Values near i64::MAX (>= 2^63 - 512) round up to 2^63 (i64::MAX as f64),
+        // and `2^63 as i64` saturates to i64::MAX, so handle the >= 2^63 boundary explicitly.
+        if value_f >= i64::MAX as f64 {
+            return ProjectedNumber::Next(value_f);
+        }
         let k_roundtrip = value_f as i64;
         if k_roundtrip == value {
             // between -2^53 and 2^53 all i64 are exactly represented as f64
@@ -169,6 +174,11 @@ pub(super) mod num_proj {
 
     pub fn u64_to_f64(value: u64) -> ProjectedNumber<f64> {
         let value_f = value as f64;
+        // Values near u64::MAX (>= 2^64 - 1024) round up to 2^64 (u64::MAX as f64),
+        // and `2^64 as u64` saturates to u64::MAX, so handle the >= 2^64 boundary explicitly.
+        if value_f >= u64::MAX as f64 {
+            return ProjectedNumber::Next(value_f);
+        }
         let k_roundtrip = value_f as u64;
         if k_roundtrip == value {
             // between 0 and 2^53 all u64 are exactly represented as f64
@@ -230,6 +240,25 @@ mod num_cmp_tests {
 
         // NaN comparison results in an error
         assert!(cmp_u64_f64(0, f64::NAN).is_err());
+
+        // u64::MAX as f64 rounds up to 2^64, which is strictly greater than u64::MAX
+        assert_eq!(
+            cmp_u64_f64(u64::MAX, u64::MAX as f64).unwrap(),
+            Ordering::Less
+        );
+        let max_u64_prev_f = (u64::MAX as f64).next_down(); // 2^64 - 2048
+        assert_eq!(
+            cmp_u64_f64(u64::MAX, max_u64_prev_f).unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_u64_f64(u64::MAX - 2047, max_u64_prev_f).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            cmp_u64_f64(u64::MAX - 2048, max_u64_prev_f).unwrap(),
+            Ordering::Less
+        );
     }
 
     #[test]
@@ -374,6 +403,14 @@ mod num_proj_tests {
         assert_eq!(num_proj::f64_to_u64(42.0), ProjectedNumber::Exact(42));
         assert_eq!(num_proj::f64_to_u64(0.5), ProjectedNumber::Next(1));
         assert_eq!(num_proj::f64_to_u64(42.1), ProjectedNumber::Next(43));
+        assert_eq!(
+            num_proj::f64_to_u64(u64::MAX as f64),
+            ProjectedNumber::AfterLast
+        );
+        assert_eq!(
+            num_proj::f64_to_u64((u64::MAX as f64).next_down()),
+            ProjectedNumber::Exact(u64::MAX - 2047)
+        );
     }
 
     #[test]
@@ -395,6 +432,22 @@ mod num_proj_tests {
         assert_eq!(num_proj::f64_to_i64(42.1), ProjectedNumber::Next(43));
         assert_eq!(num_proj::f64_to_i64(-0.5), ProjectedNumber::Next(0));
         assert_eq!(num_proj::f64_to_i64(-42.1), ProjectedNumber::Next(-42));
+        assert_eq!(
+            num_proj::f64_to_i64(i64::MAX as f64),
+            ProjectedNumber::AfterLast
+        );
+        assert_eq!(
+            num_proj::f64_to_i64((i64::MAX as f64).next_down()),
+            ProjectedNumber::Exact(i64::MAX - 1023)
+        );
+        assert_eq!(
+            num_proj::f64_to_i64(i64::MIN as f64),
+            ProjectedNumber::Exact(i64::MIN)
+        );
+        assert_eq!(
+            num_proj::f64_to_i64((i64::MIN as f64).next_down()),
+            ProjectedNumber::Next(i64::MIN)
+        );
     }
 
     #[test]
@@ -431,6 +484,34 @@ mod num_proj_tests {
         } else {
             panic!("Expected ProjectedNumber::Next for large_neg_i64");
         }
+
+        // i64::MAX boundary & rounding thresholds around 2^63 and -2^63
+        assert_eq!(
+            num_proj::i64_to_f64(i64::MAX - 1023),
+            ProjectedNumber::Exact((i64::MAX as f64).next_down())
+        );
+        // 2^63 - 513 rounds down to 2^63 - 1024; next_up() yields 2^63
+        assert_eq!(
+            num_proj::i64_to_f64(i64::MAX - 512),
+            ProjectedNumber::Next(i64::MAX as f64)
+        );
+        // 2^63 - 512 rounds to even up to 2^63; guard handles saturation
+        assert_eq!(
+            num_proj::i64_to_f64(i64::MAX - 511),
+            ProjectedNumber::Next(i64::MAX as f64)
+        );
+        assert_eq!(
+            num_proj::i64_to_f64(i64::MAX),
+            ProjectedNumber::Next(i64::MAX as f64)
+        );
+        assert_eq!(
+            num_proj::i64_to_f64(i64::MIN),
+            ProjectedNumber::Exact(i64::MIN as f64)
+        );
+        assert_eq!(
+            num_proj::i64_to_f64(i64::MIN + 1),
+            ProjectedNumber::Next((i64::MIN as f64).next_up())
+        );
     }
 
     #[test]
@@ -455,6 +536,171 @@ mod num_proj_tests {
             assert!(val - closest_f64 < 2. * f64::EPSILON * closest_f64);
         } else {
             panic!("Expected ProjectedNumber::Next for large_u64");
+        }
+
+        // u64::MAX boundary & rounding thresholds around 2^64
+        assert_eq!(
+            num_proj::u64_to_f64(u64::MAX - 2047),
+            ProjectedNumber::Exact((u64::MAX as f64).next_down())
+        );
+        // 2^64 - 1025 rounds down to 2^64 - 2048; next_up() yields 2^64
+        assert_eq!(
+            num_proj::u64_to_f64(u64::MAX - 1024),
+            ProjectedNumber::Next(u64::MAX as f64)
+        );
+        // 2^64 - 1024 rounds to even up to 2^64; guard handles saturation
+        assert_eq!(
+            num_proj::u64_to_f64(u64::MAX - 1023),
+            ProjectedNumber::Next(u64::MAX as f64)
+        );
+        assert_eq!(
+            num_proj::u64_to_f64(u64::MAX - 1022),
+            ProjectedNumber::Next(u64::MAX as f64)
+        );
+        assert_eq!(
+            num_proj::u64_to_f64(u64::MAX),
+            ProjectedNumber::Next(u64::MAX as f64)
+        );
+    }
+
+    #[test]
+    fn test_num_cmp_and_proj_consistency_grid() {
+        use std::cmp::Ordering;
+
+        use super::num_cmp::*;
+
+        let i64_vals = [
+            i64::MIN,
+            i64::MIN + 1,
+            -(1i64 << 53) - 1,
+            -(1i64 << 53),
+            -1,
+            0,
+            1,
+            1i64 << 53,
+            (1i64 << 53) + 1,
+            i64::MAX - 1023,
+            i64::MAX - 512,
+            i64::MAX - 511,
+            i64::MAX,
+        ];
+        let u64_vals = [
+            0u64,
+            1,
+            1u64 << 53,
+            (1u64 << 53) + 1,
+            i64::MAX as u64,
+            1u64 << 63,
+            (1u64 << 63) + 1,
+            u64::MAX - 2047,
+            u64::MAX - 1024,
+            u64::MAX - 1023,
+            u64::MAX,
+        ];
+        let f64_vals = [
+            f64::NEG_INFINITY,
+            (i64::MIN as f64).next_down(),
+            i64::MIN as f64,
+            (i64::MIN as f64).next_up(),
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            1.0,
+            (1u64 << 53) as f64,
+            (i64::MAX as f64).next_down(),
+            i64::MAX as f64,
+            (u64::MAX as f64).next_down(),
+            u64::MAX as f64,
+            f64::INFINITY,
+        ];
+
+        for &a in &i64_vals {
+            let proj = num_proj::i64_to_f64(a);
+            for &b in &f64_vals {
+                let expected = cmp_i64_f64(a, b).unwrap();
+                let from_proj = match proj {
+                    ProjectedNumber::Exact(p) => p.total_cmp(&b),
+                    ProjectedNumber::Next(p) => {
+                        if b < p {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        }
+                    }
+                    ProjectedNumber::AfterLast => Ordering::Greater,
+                };
+                // Normalize -0.0 == 0.0 when Exact(0.0)
+                let from_proj = if matches!(proj, ProjectedNumber::Exact(p) if p == 0.0) && b == 0.0
+                {
+                    Ordering::Equal
+                } else {
+                    from_proj
+                };
+                assert_eq!(expected, from_proj, "i64_to_f64 mismatch: a={a}, b={b}");
+            }
+        }
+
+        for &a in &u64_vals {
+            let proj = num_proj::u64_to_f64(a);
+            for &b in &f64_vals {
+                let expected = cmp_u64_f64(a, b).unwrap();
+                let from_proj = match proj {
+                    ProjectedNumber::Exact(p) => {
+                        if p == 0.0 && b == 0.0 {
+                            Ordering::Equal
+                        } else {
+                            p.total_cmp(&b)
+                        }
+                    }
+                    ProjectedNumber::Next(p) => {
+                        if b < p {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        }
+                    }
+                    ProjectedNumber::AfterLast => Ordering::Greater,
+                };
+                assert_eq!(expected, from_proj, "u64_to_f64 mismatch: a={a}, b={b}");
+            }
+        }
+
+        for &a in &f64_vals {
+            let proj_u = num_proj::f64_to_u64(a);
+            for &b in &u64_vals {
+                let expected = cmp_u64_f64(b, a).unwrap().reverse();
+                let from_proj = match proj_u {
+                    ProjectedNumber::Exact(p) => p.cmp(&b),
+                    ProjectedNumber::Next(p) => {
+                        if b < p {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        }
+                    }
+                    ProjectedNumber::AfterLast => Ordering::Greater,
+                };
+                assert_eq!(expected, from_proj, "f64_to_u64 mismatch: a={a}, b={b}");
+            }
+
+            let proj_i = num_proj::f64_to_i64(a);
+            for &b in &i64_vals {
+                let expected = cmp_i64_f64(b, a).unwrap().reverse();
+                let from_proj = match proj_i {
+                    ProjectedNumber::Exact(p) => p.cmp(&b),
+                    ProjectedNumber::Next(p) => {
+                        if b < p {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        }
+                    }
+                    ProjectedNumber::AfterLast => Ordering::Greater,
+                };
+                assert_eq!(expected, from_proj, "f64_to_i64 mismatch: a={a}, b={b}");
+            }
         }
     }
 }

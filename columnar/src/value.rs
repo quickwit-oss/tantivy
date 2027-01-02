@@ -51,9 +51,9 @@ impl NumericalValue {
             NumericalValue::I64(val) => NumericalValue::I64(val),
             NumericalValue::F64(val) => {
                 let fract = val.fract();
-                if fract == 0.0 && val >= i64::MIN as f64 && val <= i64::MAX as f64 {
+                if fract == 0.0 && val >= i64::MIN as f64 && val < i64::MAX as f64 {
                     NumericalValue::I64(val as i64)
-                } else if fract == 0.0 && val >= u64::MIN as f64 && val <= u64::MAX as f64 {
+                } else if fract == 0.0 && val >= u64::MIN as f64 && val < u64::MAX as f64 {
                     NumericalValue::U64(val as u64)
                 } else {
                     NumericalValue::F64(val)
@@ -225,6 +225,29 @@ mod tests {
         assert_eq!(
             NumericalValue::from(large_float).normalize(),
             NumericalValue::F64(large_float),
+        );
+        // i64::MAX as f64 rounds up to 2^63, which fits in u64 (not i64).
+        assert_eq!(
+            NumericalValue::from(i64::MAX as f64).normalize(),
+            NumericalValue::U64(1u64 << 63),
+        );
+        assert_eq!(
+            NumericalValue::from((i64::MAX as f64).next_down()).normalize(),
+            NumericalValue::I64(i64::MAX - 1023),
+        );
+        // u64::MAX as f64 rounds up to 2^64, which exceeds u64::MAX and must remain F64.
+        assert_eq!(
+            NumericalValue::from(u64::MAX as f64).normalize(),
+            NumericalValue::F64(u64::MAX as f64),
+        );
+        assert_eq!(
+            NumericalValue::from((u64::MAX as f64).next_down()).normalize(),
+            NumericalValue::U64(u64::MAX - 2047),
+        );
+        // i64::MIN = -2^63 is exactly representable as f64.
+        assert_eq!(
+            NumericalValue::from(i64::MIN as f64).normalize(),
+            NumericalValue::I64(i64::MIN),
         );
     }
 }
