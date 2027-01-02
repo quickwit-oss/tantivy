@@ -34,6 +34,7 @@ pub use u128_based::{
     CompactHit, CompactSpaceU64Accessor, open_u128_as_compact_u64, open_u128_mapped,
     serialize_column_values_u128,
 };
+pub(crate) use u128_based::{CompactSpaceDecompressor, open_u128_decompressor};
 pub use vec_column::VecColumn;
 
 pub use self::monotonic_column::monotonic_map_column;
