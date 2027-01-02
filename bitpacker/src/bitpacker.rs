@@ -174,17 +174,21 @@ impl BitUnpacker {
         /// # Safety
         /// Eight bytes starting at `bit_addr >> 3` must fit in `data`.
         #[inline(always)]
-        unsafe fn load(data: &[u8], bit_addr: usize) -> u64 {
-            // SAFETY: the caller guarantees that this load fits in `data`.
+        unsafe fn load(data: &[u8], bit_addr: u64) -> u64 {
+            // SAFETY: the caller guarantees that this load fits in `data`, so the byte
+            // offset is below `data.len()` and fits in a usize.
             let packed = unsafe {
                 data.as_ptr()
-                    .add(bit_addr >> 3)
+                    .add((bit_addr >> 3) as usize)
                     .cast::<u64>()
                     .read_unaligned()
             };
             u64::from_le(packed) >> (bit_addr & 7)
         }
-        let mut bit_addr = start_idx * self.num_bits;
+        // The bit cursor is a u64: on 32-bit targets, it reaches 2^32 after the last value of
+        // a 512 MiB payload, which a usize cannot hold.
+        let num_bits = self.num_bits as u64;
+        let mut bit_addr: u64 = start_idx as u64 * num_bits;
         // Tantivy's `COLLECT_BLOCK_BUFFER_LEN` is 64, so optimize its common full-block case by
         // decoding eight 1-8 bit values per load. Keep this literal in sync with that constant.
         if output_len == 64 && self.num_bits <= 8 {
@@ -197,7 +201,7 @@ impl BitUnpacker {
                 for (i, out) in chunk.iter_mut().enumerate() {
                     *out = (packed >> (i * self.num_bits)) & self.mask;
                 }
-                bit_addr += VALUES_PER_CHUNK * self.num_bits;
+                bit_addr += VALUES_PER_CHUNK as u64 * num_bits;
             }
             return;
         }
@@ -217,22 +221,22 @@ impl BitUnpacker {
                 // At 32 bits, values are byte-aligned, so there are no leading bits.
                 for (pair_idx, pair) in chunk.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     // SAFETY: the range-end check above guarantees that this load fits in `data`.
-                    let packed = unsafe { load(data, bit_addr + pair_idx * 2 * self.num_bits) };
+                    let packed = unsafe { load(data, bit_addr + pair_idx as u64 * 2 * num_bits) };
                     pair[0] = packed & self.mask;
                     pair[1] = (packed >> self.num_bits) & self.mask;
                 }
             } else {
                 for (i, out) in chunk.iter_mut().enumerate() {
                     // SAFETY: the range-end check above guarantees that this load fits in `data`.
-                    *out = unsafe { load(data, bit_addr + i * self.num_bits) } & self.mask;
+                    *out = unsafe { load(data, bit_addr + i as u64 * num_bits) } & self.mask;
                 }
             }
-            bit_addr += VALUES_PER_CHUNK * self.num_bits;
+            bit_addr += VALUES_PER_CHUNK as u64 * num_bits;
         }
         for out in remainder {
             // SAFETY: the range-end check above guarantees that this load fits in `data`.
             *out = unsafe { load(data, bit_addr) } & self.mask;
-            bit_addr += self.num_bits;
+            bit_addr += num_bits;
         }
     }
 
@@ -560,6 +564,29 @@ mod test {
                     );
                 }
             }
+        }
+    }
+
+    /// 2^26 values of 64 bits fill a 512 MiB payload; reading up to its last value moves
+    /// the bit cursor to exactly 2^32, which overflowed a 32-bit usize.
+    #[test]
+    fn test_get_range_up_to_the_end_of_a_512_mib_payload() {
+        const NUM_VALS: u64 = 1 << 26;
+        // Zero-initialized, so the allocator maps it lazily; only the tail is touched.
+        let mut data = vec![0u8; (NUM_VALS * 8) as usize];
+        let tail_vals: Vec<u64> = (0..64u64)
+            .map(|i| 0x0123_4567_89ab_cdefu64.wrapping_mul(i + 1))
+            .collect();
+        let tail_start = data.len() - tail_vals.len() * 8;
+        for (i, val) in tail_vals.iter().enumerate() {
+            data[tail_start + i * 8..tail_start + i * 8 + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        let bitunpacker = BitUnpacker::new(64);
+        // 1: remainder only; 4: one chunk; 5: chunk and remainder; 64: full block.
+        for len in [1usize, 2, 4, 5, 7, 8, 63, 64] {
+            let mut output = vec![0u64; len];
+            bitunpacker.get_range((NUM_VALS - len as u64) as u32, &data, &mut output);
+            assert_eq!(output, tail_vals[64 - len..], "len {len}");
         }
     }
 }
