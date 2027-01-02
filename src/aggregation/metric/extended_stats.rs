@@ -322,10 +322,24 @@ impl IntermediateExtendedStats {
     fn collect(&mut self, value: f64) {
         self.intermediate_stats.collect(value);
         // kahan algorithm for sum_of_squares_elastic
-        let y = value * value - self.delta_sum_for_squares_elastic;
+        let sq = value * value;
+        let y = sq - self.delta_sum_for_squares_elastic;
         let t = self.sum_of_squares_elastic + y;
-        self.delta_sum_for_squares_elastic = (t - self.sum_of_squares_elastic) - y;
-        self.sum_of_squares_elastic = t;
+        if t.is_finite() {
+            self.delta_sum_for_squares_elastic = (t - self.sum_of_squares_elastic) - y;
+            self.sum_of_squares_elastic = t;
+        } else if !self.delta_sum_for_squares_elastic.is_finite() {
+            // Drop an invalid correction (e.g. from a deserialized legacy state) and fall back to
+            // uncompensated addition.
+            self.sum_of_squares_elastic += sq;
+            self.delta_sum_for_squares_elastic = 0.0;
+        } else {
+            // Since `sq >= 0.0` and `sum_of_squares_elastic >= 0.0`, a non-finite `t` reflects
+            // genuine overflow or NaN; preserve `t` while clearing the correction so subsequent
+            // finite values do not turn `+inf` into `NaN`.
+            self.sum_of_squares_elastic = t;
+            self.delta_sum_for_squares_elastic = 0.0;
+        }
         self.update_variance(value);
     }
 
@@ -870,8 +884,8 @@ mod tests {
 
     #[test]
     fn test_extended_stats_collect_block_keeps_infinite_sum_of_squares() {
-        // The last lane's square sum overflows to +∞ with a NaN correction: merging it must
-        // report +∞, as the value-by-value fold does, not NaN.
+        // The last lane's square sum overflows to +∞: merging it must report +∞,
+        // as the value-by-value fold does, not NaN.
         let field_type = columnar::ColumnType::F64;
         let vals: Vec<u64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2e154]
             .into_iter()
@@ -882,6 +896,59 @@ mod tests {
         stats.collect_block(&vals, field_type);
 
         assert_eq!(stats.finalize().sum_of_squares, Some(f64::INFINITY));
+
+        // Same-lane overflow followed by another finite value inside `collect_block`.
+        let same_lane: Vec<u64> = [2e154, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+            .into_iter()
+            .map(|val| crate::aggregation::f64_to_fastfield_u64(val, &field_type).unwrap())
+            .collect();
+        let mut block_stats = IntermediateExtendedStats::with_sigma(None);
+        block_stats.collect_block(&same_lane, field_type);
+        assert_eq!(block_stats.finalize().sum_of_squares, Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn test_extended_stats_collect_keeps_infinite_sum_of_squares() {
+        let mut single_overflow = IntermediateExtendedStats::with_sigma(None);
+        single_overflow.collect(2e154);
+        single_overflow.collect(1.0);
+        assert_eq!(
+            single_overflow.finalize().sum_of_squares,
+            Some(f64::INFINITY)
+        );
+
+        let mut cumulative_overflow = IntermediateExtendedStats::with_sigma(None);
+        cumulative_overflow.collect(1e154);
+        cumulative_overflow.collect(1e154);
+        cumulative_overflow.collect(1.0);
+        assert_eq!(
+            cumulative_overflow.finalize().sum_of_squares,
+            Some(f64::INFINITY)
+        );
+
+        // Pending Kahan correction pushes `sum_of_squares` into genuine overflow even though
+        // `f64::MAX + 2^968` alone rounds back to `f64::MAX`.
+        let mut compensated_sq_overflow = IntermediateExtendedStats::with_sigma(None);
+        let max_root = f64::MAX.sqrt();
+        assert_eq!(max_root * max_root, f64::MAX - 2.0_f64.powi(971));
+        // Reach `f64::MAX` exactly with `delta = 0.0`, then accumulate `4 * 2^968 = 2^970`.
+        compensated_sq_overflow.collect(max_root);
+        compensated_sq_overflow.collect(2.0_f64.powi(485));
+        compensated_sq_overflow.collect(2.0_f64.powi(485));
+        for _ in 0..4 {
+            compensated_sq_overflow.collect(2.0_f64.powi(484));
+        }
+        compensated_sq_overflow.collect(1.0);
+        assert_eq!(
+            compensated_sq_overflow.finalize().sum_of_squares,
+            Some(f64::INFINITY)
+        );
+
+        let mut with_nan = IntermediateExtendedStats::with_sigma(None);
+        with_nan.collect(2e154);
+        with_nan.collect(f64::NAN);
+        with_nan.collect(1.0);
+        assert!(with_nan.finalize().sum_of_squares.unwrap().is_nan());
     }
 
     #[test]
