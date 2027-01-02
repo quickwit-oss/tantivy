@@ -385,6 +385,7 @@ impl InvertedIndexReader {
         &'a self,
         terms: impl std::ops::RangeBounds<Term>,
         automaton: A,
+        required_substrings: &[Vec<u8>],
         limit: Option<u64>,
         merge_holes_under_bytes: usize,
     ) -> io::Result<impl Iterator<Item = TermInfo> + 'a>
@@ -393,7 +394,10 @@ impl InvertedIndexReader {
     {
         use std::ops::Bound;
         // Matching terms are only used for their `TermInfo`.
-        let range_builder = self.termdict.search(automaton).without_keys();
+        let mut range_builder = self.termdict.search(automaton).without_keys();
+        for substring in required_substrings {
+            range_builder = range_builder.filter_blocks_by_substring(substring);
+        }
         let range_builder = match terms.start_bound() {
             Bound::Included(bound) => range_builder.ge(bound.serialized_value_bytes()),
             Bound::Excluded(bound) => range_builder.gt(bound.serialized_value_bytes()),
@@ -459,7 +463,7 @@ impl InvertedIndexReader {
         with_positions: bool,
     ) -> io::Result<bool> {
         let mut term_info = self
-            .get_term_range_async(terms, AlwaysMatch, limit, 0)
+            .get_term_range_async(terms, AlwaysMatch, &[], limit, 0)
             .await?;
 
         let Some(first_terminfo) = term_info.next() else {
@@ -521,14 +525,43 @@ impl InvertedIndexReader {
     where
         A::State: Clone,
     {
+        self.warm_postings_automaton_with_substrings(automaton, &[], executor)
+            .await
+    }
+
+    /// Warmup postings for an `Automaton` whose matching terms all contain every substring in
+    /// `required_substrings`, using the SSTable trigram block index when available.
+    ///
+    /// Both the async prefetch pass and the subsequent synchronous enumeration pass receive
+    /// the same `required_substrings` so the sync pass reads only prefetched blocks.
+    pub async fn warm_postings_automaton_with_substrings<
+        A: Automaton + Clone + Send + 'static,
+        E: FnOnce(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
+        F: std::future::Future<Output = io::Result<()>>,
+    >(
+        &self,
+        automaton: A,
+        required_substrings: &[Vec<u8>],
+        executor: E,
+    ) -> io::Result<bool>
+    where
+        A::State: Clone,
+    {
         // We build a first iterator to download everything. Simply calling the function already
         // download everything we need from the sstable, but doesn't start iterating over it.
         let _term_info_iter = self
-            .get_term_range_async(.., automaton.clone(), None, MERGE_HOLES_UNDER_BYTES)
+            .get_term_range_async(
+                ..,
+                automaton.clone(),
+                required_substrings,
+                None,
+                MERGE_HOLES_UNDER_BYTES,
+            )
             .await?;
 
         let (sender, posting_ranges_to_load_stream) = futures_channel::mpsc::unbounded();
         let termdict = self.termdict.clone();
+        let required_substrings = required_substrings.to_vec();
         let cpu_bound_task = move || {
             // then we build a 2nd iterator, this one with no holes, so we don't go through blocks
             // we can't match.
@@ -538,7 +571,11 @@ impl InvertedIndexReader {
             // We build things from this closure otherwise we get into lifetime issues that can only
             // be solved with self referential strucs. Returning an io::Result from here is a bit
             // more leaky abstraction-wise, but a lot better than the alternative
-            let mut stream = termdict.search(automaton).without_keys().into_stream()?;
+            let mut builder = termdict.search(automaton).without_keys();
+            for substring in &required_substrings {
+                builder = builder.filter_blocks_by_substring(substring);
+            }
+            let mut stream = builder.into_stream()?;
 
             let posting_ranges = std::iter::from_fn(move || {
                 stream
@@ -581,12 +618,40 @@ impl InvertedIndexReader {
         E: Fn(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
         F: std::future::Future<Output = io::Result<()>>,
     {
+        self.create_bitset_for_automaton_with_substrings(automaton, &[], max_doc, executor)
+            .await
+    }
+
+    /// Same as [`Self::create_bitset_for_automaton`], restricting scanned SSTable blocks
+    /// using the trigram block index when every matching term contains every substring in
+    /// `required_substrings`.
+    pub async fn create_bitset_for_automaton_with_substrings<A, E, F>(
+        &self,
+        automaton: A,
+        required_substrings: &[Vec<u8>],
+        max_doc: u32,
+        executor: E,
+    ) -> io::Result<BitSet>
+    where
+        A: Automaton + Send + 'static,
+        A::State: Clone + Send + 'static,
+        E: Fn(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
+        F: std::future::Future<Output = io::Result<()>>,
+    {
         const TARGET_BYTES_PER_CPU_TASK: usize = 1024 * 1024;
+        let candidate_block_ids = self
+            .termdict
+            .trigram_candidate_block_ids_async(&automaton, required_substrings)
+            .await?;
+        if candidate_block_ids.as_deref() == Some(&[]) {
+            return Ok(BitSet::with_max_value(max_doc));
+        }
         let executor = &CallbackExecutor(executor);
         let termdict = self.termdict.clone();
         let (mut automaton, (byte_ranges, first_ordinals), mut bitset) = executor
             .spawn_blocking(move || {
-                let candidate_blocks = termdict.candidate_block_ranges(&automaton);
+                let candidate_blocks =
+                    termdict.candidate_block_ranges(&automaton, candidate_block_ids.as_deref());
                 let bitset = BitSet::with_max_value(max_doc);
                 (automaton, candidate_blocks, bitset)
             })

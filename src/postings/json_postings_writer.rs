@@ -105,6 +105,18 @@ impl<Rec: Recorder> PostingsWriter for JsonPostingsWriter<Rec> {
         Ok(())
     }
 
+    fn enable_trigram_counter(&mut self) {
+        self.str_posting_writer.enable_trigram_counter();
+    }
+
+    fn trigram_counts(&self) -> Option<Vec<u32>> {
+        self.str_posting_writer.trigram_counts()
+    }
+
+    fn mem_usage(&self) -> usize {
+        self.str_posting_writer.mem_usage()
+    }
+
     fn total_num_tokens(&self) -> u64 {
         self.str_posting_writer.total_num_tokens() + self.non_str_posting_writer.total_num_tokens()
     }

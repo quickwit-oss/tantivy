@@ -20,6 +20,7 @@ pub struct AutomatonWeight<A> {
     // We apply additional filtering based on the given JSON path, when searching within the term
     // dictionary. This prevents terms from unrelated paths from matching the search criteria.
     json_path_bytes: Option<Box<[u8]>>,
+    required_substrings: Vec<Vec<u8>>,
 }
 
 impl<A> AutomatonWeight<A>
@@ -33,6 +34,7 @@ where
             field,
             automaton: automaton.into(),
             json_path_bytes: None,
+            required_substrings: Vec::new(),
         }
     }
 
@@ -46,7 +48,16 @@ where
             field,
             automaton: automaton.into(),
             json_path_bytes: Some(json_path_bytes.to_vec().into_boxed_slice()),
+            required_substrings: Vec::new(),
         }
+    }
+
+    /// Restricts scanned SSTable blocks using the trigram block index for queries where
+    /// every matching term contains each substring in `substrings`.
+    #[must_use]
+    pub fn with_required_substrings(mut self, substrings: Vec<Vec<u8>>) -> Self {
+        self.required_substrings = substrings;
+        self
     }
 
     fn automaton_stream<'a>(
@@ -62,6 +73,9 @@ where
             if let Some(end) = prefix_end(json_path_bytes) {
                 term_stream_builder = term_stream_builder.lt(&end);
             }
+        }
+        for substring in &self.required_substrings {
+            term_stream_builder = term_stream_builder.filter_blocks_by_substring(substring);
         }
 
         term_stream_builder.into_stream()

@@ -11,7 +11,7 @@ use crate::positions::PositionSerializer;
 use crate::postings::compression::{BlockEncoder, VIntEncoder, COMPRESSION_BLOCK_SIZE};
 use crate::postings::skip::SkipSerializer;
 use crate::query::Bm25Weight;
-use crate::schema::{Field, FieldEntry, IndexRecordOption, Schema};
+use crate::schema::{Field, FieldEntry, IndexRecordOption, SSTableTrigramIndexOptions, Schema};
 use crate::termdict::TermDictionaryBuilder;
 use crate::{DocId, Score};
 
@@ -149,6 +149,16 @@ impl<'a, W: Write> FieldSerializer<'a, W> {
             postings_write,
             postings_start_offset,
         })
+    }
+
+    /// Enables building the SSTable trigram block index for this field's term dictionary.
+    pub fn enable_trigram_index(
+        &mut self,
+        options: SSTableTrigramIndexOptions,
+        trigram_counts: Vec<u32>,
+    ) {
+        self.term_dictionary_builder
+            .enable_trigram_index(options, trigram_counts);
     }
 
     fn postings_offset(&self) -> usize {

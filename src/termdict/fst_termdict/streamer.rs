@@ -81,6 +81,11 @@ where
         self
     }
 
+    /// No-op on the FST term dictionary.
+    pub fn filter_blocks_by_substring<T: AsRef<[u8]>>(self, _substring: T) -> Self {
+        self
+    }
+
     /// Creates the stream corresponding to the range
     /// of terms defined using the `TermStreamerBuilder`.
     pub fn into_stream(self) -> io::Result<TermStreamer<'a, A, K>> {
