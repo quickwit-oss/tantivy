@@ -178,8 +178,15 @@ impl IntermediateStats {
         // kahan algorithm for sum
         let y = value - self.delta;
         let t = self.sum + y;
-        self.delta = (t - self.sum) - y;
-        self.sum = t;
+        if t.is_finite() {
+            self.delta = (t - self.sum) - y;
+            self.sum = t;
+        } else {
+            // The sum overflowed (or encountered NaN), leaving a non-finite correction term that
+            // would turn an infinite sum into NaN on the next finite value. Match `merge_fruits`.
+            self.sum += value;
+            self.delta = 0.0;
+        }
 
         self.min = self.min.min(value);
         self.max = self.max.max(value);
@@ -550,6 +557,46 @@ mod tests {
         super::collect_stats_slice::<F64>(&mut stats, &vals);
 
         assert_eq!(stats.finalize().sum, f64::INFINITY);
+    }
+
+    #[test]
+    fn test_stats_collect_keeps_infinite_sum() {
+        let mut pos_overflow = super::IntermediateStats::default();
+        pos_overflow.collect(1e308);
+        pos_overflow.collect(1e308);
+        pos_overflow.collect(1.0);
+        assert_eq!(pos_overflow.finalize().sum, f64::INFINITY);
+
+        let mut neg_overflow = super::IntermediateStats::default();
+        neg_overflow.collect(-1e308);
+        neg_overflow.collect(-1e308);
+        neg_overflow.collect(1.0);
+        assert_eq!(neg_overflow.finalize().sum, f64::NEG_INFINITY);
+
+        let mut inf_cancel = super::IntermediateStats::default();
+        inf_cancel.collect(1e308);
+        inf_cancel.collect(1e308);
+        inf_cancel.collect(f64::NEG_INFINITY);
+        assert!(inf_cancel.finalize().sum.is_nan());
+
+        let mut with_nan = super::IntermediateStats::default();
+        with_nan.collect(1e308);
+        with_nan.collect(1e308);
+        with_nan.collect(f64::NAN);
+        with_nan.collect(1.0);
+        assert!(with_nan.finalize().sum.is_nan());
+
+        // Same-lane cumulative overflow inside `collect_stats_slice`.
+        const F64: u8 = columnar::ColumnType::F64 as u8;
+        let same_lane: Vec<u64> = [1e308, 0.0, 0.0, 0.0, 1e308, 0.0, 0.0, 0.0, 1.0]
+            .into_iter()
+            .map(|val| {
+                crate::aggregation::f64_to_fastfield_u64(val, &columnar::ColumnType::F64).unwrap()
+            })
+            .collect();
+        let mut slice_stats = super::IntermediateStats::default();
+        super::collect_stats_slice::<F64>(&mut slice_stats, &same_lane);
+        assert_eq!(slice_stats.finalize().sum, f64::INFINITY);
     }
 
     #[test]
