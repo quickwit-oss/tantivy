@@ -9,6 +9,7 @@ use crate::fieldnorm::FieldNormReader;
 use crate::index::Segment;
 use crate::positions::PositionSerializer;
 use crate::postings::compression::{BlockEncoder, VIntEncoder, COMPRESSION_BLOCK_SIZE};
+use crate::postings::doc_offset::add_offset;
 use crate::postings::skip::SkipSerializer;
 use crate::query::Bm25Weight;
 use crate::schema::{Field, FieldEntry, IndexRecordOption, Schema};
@@ -216,6 +217,80 @@ impl<'a, W: Write> FieldSerializer<'a, W> {
         }
     }
 
+    /// Returns true if this field records positions.
+    ///
+    /// [`Self::write_docs_with_offset`] is only available when it does not.
+    pub fn has_positions(&self) -> bool {
+        self.positions_serializer_opt.is_some()
+    }
+
+    /// Bulk form of [`Self::write_doc`] for fields without positions: writes
+    /// `docs[i] + offset` with `term_freqs[i]` (or `0` when `term_freqs` is `None`), in
+    /// order. The bytes produced are identical to one `write_doc(doc + offset, tf, &[])`
+    /// call per doc.
+    ///
+    /// `docs[i] + offset` must not overflow `u32`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the field records positions, or if `term_freqs` is given with a length
+    /// different from `docs`.
+    pub fn write_docs_with_offset(
+        &mut self,
+        docs: &[DocId],
+        offset: DocId,
+        term_freqs: Option<&[u32]>,
+    ) {
+        assert!(
+            self.positions_serializer_opt.is_none(),
+            "write_docs_with_offset called on a field with positions"
+        );
+        self.current_term_info.doc_freq += docs.len() as u32;
+        self.postings_serializer
+            .write_docs_with_offset(docs, offset, term_freqs);
+    }
+
+    /// Bulk form of [`Self::write_doc`] for any field: writes `docs[i] + offset` with
+    /// `term_freqs[i]` (or `0` when `term_freqs` is `None`), and, if the field records
+    /// positions, `position_deltas`: the concatenation of each doc's position deltas, in
+    /// doc order.
+    ///
+    /// The bytes produced are identical to one
+    /// `write_doc(docs[i] + offset, term_freqs[i], deltas_of_doc_i)` call per doc, because
+    /// the postings and the positions are two independent streams and the positions
+    /// serializer's output does not depend on how its input is split into calls.
+    ///
+    /// `docs[i] + offset` must not overflow `u32`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `term_freqs` is given with a length different from `docs`, or, when the
+    /// field records positions, if `position_deltas.len()` is not the sum of `term_freqs`
+    /// (`0` when `term_freqs` is `None`), as `write_doc` panics when a doc's deltas do not
+    /// match its term frequency. Panics if the field does not record positions and
+    /// `position_deltas` is not empty.
+    pub fn write_docs_with_offset_and_positions(
+        &mut self,
+        docs: &[DocId],
+        offset: DocId,
+        term_freqs: Option<&[u32]>,
+        position_deltas: &[u32],
+    ) {
+        match self.positions_serializer_opt.as_mut() {
+            Some(positions_serializer) => {
+                let num_positions: u64 = term_freqs
+                    .map(|term_freqs| term_freqs.iter().map(|&tf| tf as u64).sum())
+                    .unwrap_or(0);
+                assert_eq!(num_positions, position_deltas.len() as u64);
+                positions_serializer.write_positions_delta(position_deltas);
+            }
+            None => assert!(position_deltas.is_empty()),
+        }
+        self.current_term_info.doc_freq += docs.len() as u32;
+        self.postings_serializer
+            .write_docs_with_offset(docs, offset, term_freqs);
+    }
+
     /// Finish the serialization for this term postings.
     ///
     /// If the current block is incomplete, it needs to be encoded
@@ -286,6 +361,29 @@ impl Block {
         self.doc_ids[len] = doc;
         self.term_freqs[len] = term_freq;
         self.len = len + 1;
+    }
+
+    /// Appends as many of `docs` as fit, each shifted by `offset`, with the matching
+    /// `term_freqs` (or `0` when `term_freqs` is `None`, as `write_doc(doc, 0)` would).
+    ///
+    /// Equivalent to calling `append_doc(docs[i] + offset, term_freqs[i])` for each
+    /// appended `i`. Returns the number of docs appended.
+    fn extend_with_offset(
+        &mut self,
+        docs: &[DocId],
+        offset: DocId,
+        term_freqs: Option<&[u32]>,
+    ) -> usize {
+        let start = self.len;
+        let n = docs.len().min(COMPRESSION_BLOCK_SIZE - start);
+        let end = start + n;
+        add_offset(&mut self.doc_ids[start..end], &docs[..n], offset);
+        match term_freqs {
+            Some(term_freqs) => self.term_freqs[start..end].copy_from_slice(&term_freqs[..n]),
+            None => self.term_freqs[start..end].fill(0u32),
+        }
+        self.len = end;
+        n
     }
 
     fn is_full(&self) -> bool {
@@ -439,6 +537,34 @@ impl PostingsSerializer {
         }
     }
 
+    /// Bulk form of [`Self::write_doc`]: writes `docs[i] + offset` with `term_freqs[i]`
+    /// (or `0` when `term_freqs` is `None`) for every `i`, in order.
+    ///
+    /// The bytes produced are identical to calling `write_doc` once per doc.
+    /// `docs[i] + offset` must not overflow `u32` (the caller guarantees it).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `term_freqs` is given with a length different from `docs`.
+    pub fn write_docs_with_offset(
+        &mut self,
+        mut docs: &[DocId],
+        offset: DocId,
+        mut term_freqs: Option<&[u32]>,
+    ) {
+        if let Some(term_freqs) = term_freqs {
+            assert_eq!(term_freqs.len(), docs.len());
+        }
+        while !docs.is_empty() {
+            let n = self.block.extend_with_offset(docs, offset, term_freqs);
+            docs = &docs[n..];
+            term_freqs = term_freqs.map(|term_freqs| &term_freqs[n..]);
+            if self.block.is_full() {
+                self.write_block();
+            }
+        }
+    }
+
     /// Finish the serialization for this term.
     pub fn close_term(
         &mut self,
@@ -482,5 +608,280 @@ impl PostingsSerializer {
     fn clear(&mut self) {
         self.block.clear();
         self.last_doc_id_encoded = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::PostingsSerializer;
+    use crate::fieldnorm::FieldNormReader;
+    use crate::schema::IndexRecordOption;
+    use crate::DocId;
+
+    #[derive(Debug)]
+    struct Case {
+        /// Sorted, distinct source doc ids.
+        docs: Vec<DocId>,
+        term_freqs: Vec<u32>,
+        offset: DocId,
+        /// Sizes of the bulk calls; their sum is `docs.len()`.
+        chunks: Vec<usize>,
+        mode: IndexRecordOption,
+        record_term_freq: bool,
+        with_fieldnorms: bool,
+    }
+
+    fn serialize(case: &Case, bulk: bool) -> Vec<u8> {
+        let max_new_doc = case.docs.last().map(|&doc| doc + case.offset).unwrap_or(0);
+        // Block-max scores read the fieldnorm of every doc; keep the table small.
+        let with_fieldnorms = case.with_fieldnorms && max_new_doc < 1 << 18;
+        let fieldnorm_reader = with_fieldnorms.then(|| {
+            let fieldnorms: Vec<u32> = (0..=max_new_doc).map(|doc| 1 + doc % 37).collect();
+            FieldNormReader::for_test(&fieldnorms)
+        });
+        let mut serializer = PostingsSerializer::new(3.5, case.mode, fieldnorm_reader);
+        let doc_freq = case.docs.len() as u32;
+        serializer.new_term(doc_freq, case.record_term_freq);
+        if bulk {
+            let mut start = 0;
+            for &chunk in &case.chunks {
+                let end = start + chunk;
+                let term_freqs = case.record_term_freq.then(|| &case.term_freqs[start..end]);
+                serializer.write_docs_with_offset(&case.docs[start..end], case.offset, term_freqs);
+                start = end;
+            }
+            assert_eq!(start, case.docs.len());
+        } else {
+            for (&doc, &term_freq) in case.docs.iter().zip(&case.term_freqs) {
+                let term_freq = if case.record_term_freq { term_freq } else { 0 };
+                serializer.write_doc(doc + case.offset, term_freq);
+            }
+        }
+        let mut out = Vec::new();
+        serializer.close_term(doc_freq, &mut out).unwrap();
+        out
+    }
+
+    fn split_into_chunks(len: usize, cuts: &[usize]) -> Vec<usize> {
+        let mut cuts: Vec<usize> = cuts.iter().map(|&cut| cut % (len + 1)).collect();
+        cuts.push(0);
+        cuts.push(len);
+        cuts.sort_unstable();
+        cuts.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+
+    fn case_strategy() -> impl Strategy<Value = Case> {
+        let num_docs = prop_oneof![
+            Just(0usize),
+            Just(1),
+            Just(127),
+            Just(128),
+            Just(129),
+            Just(256),
+            Just(257),
+            0usize..600,
+        ];
+        (
+            num_docs,
+            0u32..4,
+            proptest::collection::vec(any::<usize>(), 0..6),
+            prop_oneof![
+                Just(IndexRecordOption::Basic),
+                Just(IndexRecordOption::WithFreqs),
+                Just(IndexRecordOption::WithFreqsAndPositions),
+            ],
+            any::<bool>(),
+            any::<bool>(),
+            prop_oneof![Just(0u32), Just(1), 0u32..100_000],
+        )
+            .prop_flat_map(
+                |(num_docs, gap_kind, cuts, mode, record_term_freq, fieldnorms, offset)| {
+                    let max_gap: u32 = [1, 2, 1_000, 1 << 20][gap_kind as usize];
+                    (
+                        proptest::collection::vec(1..=max_gap, num_docs),
+                        proptest::collection::vec(
+                            prop_oneof![Just(1u32), 1u32..10, Just(u32::MAX >> 8)],
+                            num_docs,
+                        ),
+                        Just((cuts, mode, record_term_freq, fieldnorms, offset)),
+                    )
+                },
+            )
+            .prop_map(
+                |(gaps, term_freqs, (cuts, mode, record_term_freq, fieldnorms, offset))| {
+                    let mut docs = Vec::with_capacity(gaps.len());
+                    let mut doc = 0u32;
+                    for (i, gap) in gaps.into_iter().enumerate() {
+                        if i > 0 {
+                            doc += gap;
+                        }
+                        docs.push(doc);
+                    }
+                    let chunks = split_into_chunks(docs.len(), &cuts);
+                    Case {
+                        docs,
+                        term_freqs,
+                        offset,
+                        chunks,
+                        mode,
+                        record_term_freq,
+                        with_fieldnorms: fieldnorms,
+                    }
+                },
+            )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        #[test]
+        fn bulk_offset_write_is_byte_identical(case in case_strategy()) {
+            prop_assert_eq!(serialize(&case, true), serialize(&case, false));
+        }
+    }
+
+    /// A term's docs with their position deltas, for the `FieldSerializer` test.
+    #[derive(Debug)]
+    struct PositionsCase {
+        /// Per term: sorted distinct docs, each with its position deltas (len = tf).
+        terms: Vec<Vec<(DocId, Vec<u32>)>>,
+        offset: DocId,
+        /// Docs per bulk call, cycled.
+        chunk: usize,
+        mode: IndexRecordOption,
+        record_term_freq: bool,
+    }
+
+    /// Serializes every term of `case` through a `FieldSerializer`, per doc or in bulk
+    /// calls of `case.chunk` docs; returns the term dictionary, postings and positions.
+    fn serialize_field(case: &PositionsCase, bulk: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use common::CountingWriter;
+
+        use crate::postings::FieldSerializer;
+
+        let mut terms_write = CountingWriter::wrap(Vec::new());
+        let mut postings_write = CountingWriter::wrap(Vec::new());
+        let mut positions_write = CountingWriter::wrap(Vec::new());
+        {
+            let mut field_serializer = FieldSerializer::create(
+                case.mode,
+                1_000,
+                &mut terms_write,
+                &mut postings_write,
+                &mut positions_write,
+                None,
+            )
+            .unwrap();
+            let with_positions = field_serializer.has_positions() && case.record_term_freq;
+            for (term_ord, docs) in case.terms.iter().enumerate() {
+                let term = format!("term{term_ord:05}");
+                field_serializer
+                    .new_term(term.as_bytes(), docs.len() as u32, case.record_term_freq)
+                    .unwrap();
+                if bulk {
+                    for chunk in docs.chunks(case.chunk.max(1)) {
+                        let doc_ids: Vec<DocId> = chunk.iter().map(|(doc, _)| *doc).collect();
+                        let term_freqs: Vec<u32> = chunk
+                            .iter()
+                            .map(|(_, deltas)| deltas.len() as u32)
+                            .collect();
+                        let deltas: Vec<u32> = if with_positions {
+                            chunk
+                                .iter()
+                                .flat_map(|(_, deltas)| deltas.clone())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        field_serializer.write_docs_with_offset_and_positions(
+                            &doc_ids,
+                            case.offset,
+                            case.record_term_freq.then_some(&term_freqs[..]),
+                            &deltas,
+                        );
+                    }
+                } else {
+                    for (doc, deltas) in docs {
+                        let (term_freq, deltas): (u32, &[u32]) = if case.record_term_freq {
+                            (
+                                deltas.len() as u32,
+                                if with_positions { deltas } else { &[] },
+                            )
+                        } else {
+                            (0, &[])
+                        };
+                        field_serializer.write_doc(doc + case.offset, term_freq, deltas);
+                    }
+                }
+                field_serializer.close_term().unwrap();
+            }
+            field_serializer.close().unwrap();
+        }
+        (
+            terms_write.finish(),
+            postings_write.finish(),
+            positions_write.finish(),
+        )
+    }
+
+    fn positions_case_strategy() -> impl Strategy<Value = PositionsCase> {
+        let tf = prop_oneof![4 => 1usize..4, 1 => 1usize..300];
+        let deltas = tf.prop_flat_map(|tf| proptest::collection::vec(0u32..1_000, tf));
+        let doc = (1u32..5, deltas);
+        let term = proptest::collection::vec(doc, 0..300).prop_map(|docs| {
+            let mut doc_id = 0u32;
+            docs.into_iter()
+                .map(|(gap, deltas)| {
+                    doc_id += gap;
+                    (doc_id, deltas)
+                })
+                .collect::<Vec<_>>()
+        });
+        (
+            proptest::collection::vec(term, 1..4),
+            prop_oneof![Just(0u32), 0u32..100_000],
+            prop_oneof![Just(1usize), Just(128), 1usize..300],
+            prop_oneof![
+                Just(IndexRecordOption::Basic),
+                Just(IndexRecordOption::WithFreqs),
+                Just(IndexRecordOption::WithFreqsAndPositions),
+            ],
+            any::<bool>(),
+        )
+            .prop_map(
+                |(terms, offset, chunk, mode, record_term_freq)| PositionsCase {
+                    terms,
+                    offset,
+                    chunk,
+                    mode,
+                    record_term_freq,
+                },
+            )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+        #[test]
+        fn bulk_write_with_positions_is_byte_identical(case in positions_case_strategy()) {
+            prop_assert_eq!(serialize_field(&case, true), serialize_field(&case, false));
+        }
+    }
+
+    #[test]
+    fn bulk_offset_write_near_u32_max() {
+        // The last doc lands on the largest valid doc id.
+        let docs: Vec<DocId> = (0..300).collect();
+        let offset = crate::TERMINATED - 1 - 299;
+        let case = Case {
+            term_freqs: vec![2; docs.len()],
+            chunks: vec![1, 127, 0, 172],
+            docs,
+            offset,
+            mode: IndexRecordOption::WithFreqs,
+            record_term_freq: true,
+            with_fieldnorms: false,
+        };
+        assert_eq!(serialize(&case, true), serialize(&case, false));
     }
 }
