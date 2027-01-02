@@ -361,6 +361,37 @@ mod tests {
     use crate::Index;
 
     #[test]
+    fn test_boolean_intersection_retains_only_boxed_scorer_storage() -> crate::Result<()> {
+        use crate::query::term_query::TermScorer;
+        use crate::query::EnableScoring;
+
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("body", TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_for_tests()?;
+        writer.add_document(doc!(field => "alpha beta gamma"))?;
+        writer.add_document(doc!(field => "delta"))?;
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let parser = QueryParser::for_index(&index, vec![field]);
+        for (query, num_terms) in [("+alpha +beta", 2), ("+alpha +beta +gamma", 3)] {
+            for scoring in [
+                EnableScoring::enabled_from_searcher(&searcher),
+                EnableScoring::disabled_from_searcher(&searcher),
+            ] {
+                let weight = parser.parse_query(query)?.weight(scoring)?;
+                let scorer = weight.scorer(searcher.segment_reader(0), 1.0)?;
+                let intersection = scorer.downcast_ref::<Intersection<TermScorer>>().unwrap();
+                assert_eq!(intersection.others.len(), num_terms - 2);
+                // Removing the two lead scorers can leave spare slots, but not a
+                // buffer sized for an entire Vec<TermScorer>.
+                assert!(intersection.others.capacity() <= num_terms);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_intersection() {
         {
             let left = VecDocSet::from(vec![1, 3, 9]);
