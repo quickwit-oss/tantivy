@@ -23,6 +23,7 @@ mod tests {
         RequiredOptionalScorer, Scorer, SumCombiner, TermQuery,
     };
     use crate::schema::*;
+    use crate::tokenizer::{PreTokenizedString, Token};
     use crate::{assert_nearly_equals, DocAddress, DocId, Index, IndexWriter, Score};
 
     fn aux_test_helper() -> crate::Result<(Index, Field)> {
@@ -672,6 +673,67 @@ mod tests {
             "AllScorer in both MUST and SHOULD"
         );
 
+        Ok(())
+    }
+
+    // The term frequency can exceed the fieldnorm: pruning must not skip the best document.
+    #[test]
+    fn test_union_pruning_term_freq_above_fieldnorm() -> crate::Result<()> {
+        let indexing =
+            TextFieldIndexing::default().set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        let mut schema_builder = Schema::builder();
+        let discounted = schema_builder.add_text_field(
+            "discounted",
+            TextOptions::default()
+                .set_indexing_options(indexing.clone().set_discount_overlaps(true)),
+        );
+        let no_fieldnorms = schema_builder.add_text_field(
+            "no_fieldnorms",
+            TextOptions::default().set_indexing_options(indexing.set_fieldnorms(false)),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        for num_repeats in [2, 3] {
+            // All the tokens are at position 0.
+            let tokens: Vec<Token> = ["a", "b"]
+                .into_iter()
+                .flat_map(|text| std::iter::repeat_n(text, num_repeats))
+                .map(|text| Token {
+                    position: 0,
+                    text: text.to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            let mut doc = TantivyDocument::default();
+            for field in [discounted, no_fieldnorms] {
+                doc.add_pre_tokenized_text(
+                    field,
+                    PreTokenizedString {
+                        text: String::new(),
+                        tokens: tokens.clone(),
+                    },
+                );
+            }
+            index_writer.add_document(doc)?;
+        }
+        for _ in 0..8 {
+            index_writer.add_document(TantivyDocument::default())?;
+        }
+        index_writer.commit()?;
+
+        let searcher = index.reader()?.searcher();
+        let mut failures = Vec::new();
+        for field in [discounted, no_fieldnorms] {
+            let query = BooleanQuery::new_multiterms_query(vec![
+                Term::from_field_text(field, "a"),
+                Term::from_field_text(field, "b"),
+            ]);
+            let top_docs = searcher.search(&query, &TopDocs::with_limit(1).order_by_score())?;
+            if top_docs[0].1 != DocAddress::new(0, 1) {
+                failures.push(searcher.schema().get_field_name(field));
+            }
+        }
+        assert!(failures.is_empty(), "wrong top document for {failures:?}");
         Ok(())
     }
 }
