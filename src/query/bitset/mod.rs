@@ -143,6 +143,36 @@ mod tests {
     }
 
     #[test]
+    fn test_empty_max_value_zero() {
+        let mut docset = BitSetDocSet::from(BitSet::with_max_value(0));
+        assert_eq!(docset.doc(), TERMINATED);
+        assert_eq!(docset.size_hint(), 0);
+        assert_eq!(docset.advance(), TERMINATED);
+        assert_eq!(docset.doc(), TERMINATED);
+        assert_eq!(docset.seek(0), TERMINATED);
+        assert_eq!(docset.seek(TERMINATED), TERMINATED);
+        assert_eq!(docset.count_including_deleted(), 0);
+    }
+
+    #[test]
+    fn test_single_bucket_boundary() {
+        let mut empty = BitSetDocSet::from(BitSet::with_max_value(64));
+        assert_eq!(empty.doc(), TERMINATED);
+        assert_eq!(empty.advance(), TERMINATED);
+        assert_eq!(empty.seek(0), TERMINATED);
+        assert_eq!(empty.seek(64), TERMINATED);
+
+        let mut full = BitSetDocSet::from(BitSet::with_max_value_and_full(64));
+        assert_eq!(full.size_hint(), 64);
+        for expected in 0..64 {
+            assert_eq!(full.doc(), expected);
+            full.advance();
+        }
+        assert_eq!(full.doc(), TERMINATED);
+        assert_eq!(full.advance(), TERMINATED);
+    }
+
+    #[test]
     fn test_seek_terminated() {
         let bitset = BitSet::with_max_value(1000);
         let mut empty = BitSetDocSet::from(bitset);
