@@ -79,10 +79,10 @@ impl FastValue for DateTime {
 mod tests {
 
     use std::net::Ipv6Addr;
-    use std::ops::{Range, RangeInclusive};
+    use std::ops::{Bound, Range, RangeInclusive};
     use std::path::Path;
 
-    use columnar::DictionaryEncodedStrColumn;
+    use columnar::{Cardinality, DictionaryEncodedStrColumn};
     use common::{ByteCount, DateTimePrecision, HasLen, TerminatingWrite};
     use once_cell::sync::Lazy;
     use rand::prelude::SliceRandom;
@@ -90,11 +90,15 @@ mod tests {
     use rand::{Rng, SeedableRng};
 
     use super::*;
+    use crate::aggregation::agg_req::Aggregations;
+    use crate::aggregation::AggregationCollector;
+    use crate::collector::Count;
     use crate::directory::{Directory, RamDirectory, WritePtr};
     use crate::index::SegmentId;
     use crate::merge_policy::NoMergePolicy;
+    use crate::query::{AllQuery, ExistsQuery, RangeQuery};
     use crate::schema::{
-        DateOptions, Facet, FacetOptions, Field, FieldType, JsonObjectOptions, Schema,
+        DateOptions, Facet, FacetOptions, Field, FieldType, JsonObjectOptions, OwnedValue, Schema,
         SchemaBuilder, TantivyDocument, TextOptions, FAST, INDEXED, STORED, STRING, TEXT,
     };
     use crate::time::OffsetDateTime;
@@ -102,7 +106,7 @@ mod tests {
         LowerCaser, RawTokenizer, RemoveLongFilter, TextAnalyzer, TokenizerManager,
         RAW_TOKENIZER_NAME,
     };
-    use crate::{Index, IndexWriter, SegmentReader};
+    use crate::{Index, IndexWriter, SegmentReader, Term};
 
     pub static SCHEMA: Lazy<Schema> = Lazy::new(|| {
         let mut schema_builder = Schema::builder();
@@ -1431,5 +1435,225 @@ mod tests {
             .unwrap();
         let vals: Vec<i64> = column.values_for_doc(0u32).collect();
         assert_eq!(&vals, &[33]);
+    }
+
+    /// `None` is null, and `Some(vec![])` is an empty array.
+    fn collect_u64_arrays(index: &Index, field_name: &str) -> Vec<Vec<Option<Vec<u64>>>> {
+        let searcher = index.reader().unwrap().searcher();
+        searcher
+            .segment_readers()
+            .iter()
+            .map(|segment_reader| {
+                let column = segment_reader.fast_fields().u64(field_name).unwrap();
+                segment_reader
+                    .doc_ids_alive()
+                    .map(|doc| column.values_for_doc_opt(doc).map(Iterator::collect))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn u64_array_doc(
+        field: Field,
+        id_field: Field,
+        id: u64,
+        vals: &Option<Vec<u64>>,
+    ) -> TantivyDocument {
+        let mut doc = TantivyDocument::default();
+        doc.add_u64(id_field, id);
+        if let Some(vals) = vals {
+            let array: Vec<OwnedValue> = vals.iter().copied().map(OwnedValue::U64).collect();
+            doc.add_field_value(field, &OwnedValue::Array(array));
+        }
+        doc
+    }
+
+    #[test]
+    fn test_empty_array_is_not_null() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let id_field = schema_builder.add_u64_field("id", INDEXED);
+        let vals_field = schema_builder.add_u64_field("vals", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        index_writer.set_merge_policy(Box::new(NoMergePolicy));
+
+        let segments: Vec<Vec<Option<Vec<u64>>>> = vec![
+            vec![None, Some(vec![]), Some(vec![3]), Some(vec![4, 5])],
+            // Only empty arrays and nulls.
+            vec![Some(vec![]), None],
+            // Only nulls.
+            vec![None],
+            // One value per doc.
+            vec![Some(vec![6]), Some(vec![7])],
+        ];
+        let mut id = 0u64;
+        for segment in &segments {
+            for vals in segment {
+                index_writer.add_document(u64_array_doc(vals_field, id_field, id, vals))?;
+                id += 1;
+            }
+            index_writer.commit()?;
+        }
+        let mut read_back = collect_u64_arrays(&index, "vals");
+        let mut expected = segments.clone();
+        read_back.sort();
+        expected.sort();
+        assert_eq!(read_back, expected);
+
+        // [4, 5] and [6] are deleted, but no empty array is.
+        index_writer.delete_term(Term::from_field_u64(id_field, 3));
+        index_writer.delete_term(Term::from_field_u64(id_field, 7));
+        index_writer.commit()?;
+        index_writer
+            .merge(&index.searchable_segment_ids()?)
+            .wait()?;
+
+        let merged = collect_u64_arrays(&index, "vals");
+        assert_eq!(merged.len(), 1);
+        let mut merged = merged.into_iter().next().unwrap();
+        merged.sort();
+        assert_eq!(
+            merged,
+            vec![
+                None,
+                None,
+                None,
+                Some(vec![]),
+                Some(vec![]),
+                Some(vec![3]),
+                Some(vec![7])
+            ]
+        );
+
+        // Deleting everything but an empty array and a null keeps the difference.
+        for id in [1u64, 2u64, 8u64] {
+            index_writer.delete_term(Term::from_field_u64(id_field, id));
+        }
+        index_writer.commit()?;
+        index_writer
+            .merge(&index.searchable_segment_ids()?)
+            .wait()?;
+        let mut merged = collect_u64_arrays(&index, "vals").remove(0);
+        merged.sort();
+        assert_eq!(merged, vec![None, None, None, Some(vec![])]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_with_a_single_value_stays_full() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let id_field = schema_builder.add_u64_field("id", INDEXED);
+        let vals_field = schema_builder.add_u64_field("vals", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        index_writer.add_document(u64_array_doc(vals_field, id_field, 0, &Some(vec![3])))?;
+        index_writer.add_document(u64_array_doc(vals_field, id_field, 1, &Some(vec![4])))?;
+        index_writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let column = searcher.segment_reader(0).fast_fields().u64("vals")?;
+        assert_eq!(column.get_cardinality(), Cardinality::Full);
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_array_all_fast_field_types() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_u64_field("u64", FAST);
+        schema_builder.add_i64_field("i64", FAST);
+        schema_builder.add_f64_field("f64", FAST);
+        schema_builder.add_bool_field("bool", FAST);
+        schema_builder.add_date_field("date", FAST);
+        schema_builder.add_ip_addr_field("ip", FAST);
+        schema_builder.add_text_field("text", FAST);
+        schema_builder.add_bytes_field("bytes", FAST);
+        #[cfg(feature = "plain_codec")]
+        {
+            use columnar::StrColumnCodec::Plain;
+
+            use crate::schema::BytesOptions;
+
+            schema_builder
+                .add_text_field("plain_text", TextOptions::default().set_fast_codec(Plain));
+            schema_builder
+                .add_bytes_field("plain_bytes", BytesOptions::default().set_fast_codec(Plain));
+        }
+        let schema = schema_builder.build();
+        let index = Index::create_in_ram(schema.clone());
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        index_writer.set_merge_policy(Box::new(NoMergePolicy));
+        for _ in 0..2 {
+            index_writer.add_document(TantivyDocument::default())?;
+            let mut doc = TantivyDocument::default();
+            for (field, _) in schema.fields() {
+                doc.add_field_value(field, &OwnedValue::Array(Vec::new()));
+            }
+            index_writer.add_document(doc)?;
+            index_writer.commit()?;
+        }
+        let assert_empty_arrays = |expected_num_segments: usize, expected: &[bool]| {
+            let searcher = index.reader().unwrap().searcher();
+            assert_eq!(searcher.segment_readers().len(), expected_num_segments);
+            for segment_reader in searcher.segment_readers() {
+                for (_, field_entry) in schema.fields() {
+                    let handles = segment_reader
+                        .fast_fields()
+                        .dynamic_column_handles(field_entry.name())
+                        .unwrap();
+                    assert_eq!(handles.len(), 1, "{}", field_entry.name());
+                    let column = handles[0].open().unwrap();
+                    let column_index = column.column_index();
+                    let mut non_nulls = Vec::new();
+                    for doc in 0..segment_reader.max_doc() {
+                        assert!(!column_index.has_value(doc));
+                        non_nulls.push(column_index.value_row_ids_opt(doc).is_some());
+                    }
+                    assert_eq!(&non_nulls, expected, "{}", field_entry.name());
+                }
+            }
+        };
+        assert_empty_arrays(2, &[false, true]);
+        index_writer
+            .merge(&index.searchable_segment_ids()?)
+            .wait()?;
+        assert_empty_arrays(1, &[false, true, false, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_array_queries_and_aggregation() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let id_field = schema_builder.add_u64_field("id", INDEXED);
+        let vals_field = schema_builder.add_u64_field("vals", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        let mut vals: Vec<Option<Vec<u64>>> = vec![Some(vec![]); 300];
+        vals.extend([
+            None,
+            Some(vec![1]),
+            Some(vec![]),
+            Some(vec![2, 3]),
+            Some(vec![9]),
+        ]);
+        for (id, vals) in vals.iter().enumerate() {
+            index_writer.add_document(u64_array_doc(vals_field, id_field, id as u64, vals))?;
+        }
+        index_writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        // Like a null, an empty array has no value: it does not "exist".
+        let exists_query = ExistsQuery::new("vals".to_string(), false);
+        assert_eq!(searcher.search(&exists_query, &Count)?, 3);
+        let range_query = RangeQuery::new(
+            Bound::Included(Term::from_field_u64(vals_field, 0)),
+            Bound::Included(Term::from_field_u64(vals_field, 3)),
+        );
+        assert_eq!(searcher.search(&range_query, &Count)?, 2);
+        // The `missing` parameter of aggregations applies to empty arrays too.
+        let aggs: Aggregations = serde_json::from_value(json!({
+            "sum": { "sum": { "field": "vals", "missing": 1 } }
+        }))?;
+        let collector = AggregationCollector::from_aggs(aggs, Default::default());
+        let result = serde_json::to_value(searcher.search(&AllQuery, &collector)?)?;
+        assert_eq!(result["sum"]["value"], json!(302.0 + 1.0 + 2.0 + 3.0 + 9.0));
+        Ok(())
     }
 }

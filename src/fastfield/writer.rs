@@ -65,6 +65,8 @@ pub struct FastFieldsWriter {
     columnar_writer: ColumnarWriter,
     fast_field_names: Vec<Option<String>>, //< TODO see if we can hash the field name hash too.
     per_field_tokenizer: Vec<Option<TextAnalyzer>>,
+    // Type of the column of each fast field. `None` for JSON fields, whose columns are dynamic.
+    column_types: Vec<Option<ColumnType>>,
     date_precisions: Vec<DateTimePrecision>,
     expand_dots: Vec<bool>,
     num_docs: DocId,
@@ -91,6 +93,7 @@ impl FastFieldsWriter {
             std::iter::repeat_with(DateTimePrecision::default)
                 .take(schema.num_fields())
                 .collect();
+        let mut column_types: Vec<Option<ColumnType>> = vec![None; schema.num_fields()];
         let mut expand_dots = vec![false; schema.num_fields()];
         let mut per_field_tokenizer: Vec<Option<TextAnalyzer>> = vec![None; schema.num_fields()];
         // TODO see other types
@@ -130,6 +133,7 @@ impl FastFieldsWriter {
             }
             let sort_values_within_row = value_type == Type::Facet;
             if let Some(column_type) = value_type_to_column_type(value_type) {
+                column_types[field_id.field_id() as usize] = Some(column_type);
                 columnar_writer.record_column_type(
                     field_entry.name(),
                     column_type,
@@ -142,6 +146,7 @@ impl FastFieldsWriter {
             fast_field_names,
             per_field_tokenizer,
             num_docs: 0u32,
+            column_types,
             date_precisions,
             expand_dots,
             json_path_buffer: JsonPathWriter::default(),
@@ -254,9 +259,21 @@ impl FastFieldsWriter {
                 }
             },
             ReferenceValue::Array(val) => {
-                // TODO: Check this is the correct behaviour we want.
                 for value in val {
                     self.add_doc_value(doc_id, field, value)?;
+                }
+                // If the array did not yield any value, this is what makes it different from a
+                // missing value.
+                //
+                // TODO: Null elements are dropped, so `[null]` is recorded as `[]`.
+                // TODO: Empty arrays inside of JSON fields are dropped: they have no type, so we
+                // do not know which column they belong to.
+                if let (Some(field_name), Some(column_type)) = (
+                    &self.fast_field_names[field.field_id() as usize],
+                    self.column_types[field.field_id() as usize],
+                ) {
+                    self.columnar_writer
+                        .record_array(doc_id, field_name, column_type);
                 }
             }
             ReferenceValue::Object(val) => {

@@ -15,6 +15,10 @@ Tantivy Upcoming Release
     - Fix composite aggregation counting a document several times when it yields the same key several times, because of a repeated value or of several values in the same histogram interval. `doc_count` is now the number of documents, like in Elasticsearch, so it can be lower than before on multivalued fields. Sub-aggregations also received these documents several times, and could read the values of documents outside of the bucket [#3394](https://github.com/quickwit-oss/tantivy/pull/3394)(@fulmicoton)
     - Fix `value_count` ignoring `missing` on text and IP fields. Documents without a value are now counted, like for the other field types [#3402](https://github.com/quickwit-oss/tantivy/pull/3402)(@fulmicoton)
 
+## Features/Improvements
+- **Fast fields**
+    - Fast fields now make the difference between an empty array and a missing value for typed fields. It is exposed by `Column::values_for_doc_opt` and `ColumnIndex::value_row_ids_opt`, and recorded by `ColumnarWriter::record_array`. The format is unchanged [#3235](https://github.com/quickwit-oss/tantivy/issues/3235)(@jssrom)
+
 
 Tantivy 0.27.0
 ================================

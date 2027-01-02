@@ -21,7 +21,7 @@ use crate::columnar::{ColumnTypeAndCodec, ColumnarReader, StrColumnCodec};
 use crate::dynamic_column::DynamicColumn;
 use crate::{
     BytesColumn, Column, ColumnIndex, ColumnType, ColumnValues, DictionaryEncodedBytesColumn,
-    DynamicColumnHandle, NumericalType, NumericalValue,
+    DynamicColumnHandle, EmptyColumnValues, NumericalType, NumericalValue,
 };
 
 /// Column types are grouped into different categories.
@@ -452,6 +452,20 @@ impl GroupedColumnsHandle {
 
                 if is_empty_after_merge(merge_row_order, &column, columnar_id) {
                     columns.push(None);
+                } else if column.is_numerical()
+                    && !has_values_after_merge(merge_row_order, &column, columnar_id)
+                {
+                    // Only empty arrays are left. The values that are being deleted should not
+                    // influence the merge type either.
+                    let column_index = column.column_index().clone();
+                    let numerical_type = column
+                        .column_type()
+                        .numerical_type()
+                        .expect("the column is numerical");
+                    columns.push(Some(retype_numerical_column_without_values(
+                        numerical_type,
+                        column_index,
+                    )));
                 } else {
                     columns.push(Some(column));
                 }
@@ -506,20 +520,35 @@ fn merged_numerical_columns_type<'a>(
     for column in columns {
         let (min_value, max_value) =
             min_max_if_numerical(column).expect("All columns re required to be numerical");
+        if column.num_values() == 0u32 {
+            // The column only contains empty arrays: it is compatible with any numerical type.
+            continue;
+        }
         compatible_numerical_types.accept_value(min_value);
         compatible_numerical_types.accept_value(max_value);
     }
     compatible_numerical_types.to_numerical_type()
 }
 
+/// Returns true if all of the rows of the column are null after the merge.
+///
+/// A column that only contains empty arrays has no values, but it is not empty.
 fn is_empty_after_merge(
     merge_row_order: &MergeRowOrder,
     column: &DynamicColumn,
     columnar_ord: usize,
 ) -> bool {
     if column.num_values() == 0u32 {
-        // It was empty before the merge.
-        return true;
+        let has_empty_array = match column.column_index() {
+            ColumnIndex::Multivalued(multivalued_index) => {
+                multivalued_index.num_non_null_docs() > 0
+            }
+            _ => false,
+        };
+        if !has_empty_array {
+            // It was empty before the merge.
+            return true;
+        }
     }
     match merge_row_order {
         MergeRowOrder::Stack(_) => {
@@ -542,7 +571,7 @@ fn is_empty_after_merge(
                     }
                     ColumnIndex::Multivalued(multivalued_index) => {
                         for alive_docid in alive_bitset.iter() {
-                            if !multivalued_index.range(alive_docid).is_empty() {
+                            if multivalued_index.range_opt(alive_docid).is_some() {
                                 return false;
                             }
                         }
@@ -556,6 +585,32 @@ fn is_empty_after_merge(
             }
         }
     }
+}
+
+/// Returns false if all of the values of the column are deleted by the merge.
+///
+/// This should only be called on columns for which `is_empty_after_merge` returned false.
+fn has_values_after_merge(
+    merge_row_order: &MergeRowOrder,
+    column: &DynamicColumn,
+    columnar_ord: usize,
+) -> bool {
+    if column.num_values() == 0u32 {
+        return false;
+    }
+    let MergeRowOrder::Shuffled(shuffled) = merge_row_order else {
+        return true;
+    };
+    let Some(alive_bitset) = &shuffled.alive_bitsets[columnar_ord] else {
+        return true;
+    };
+    let ColumnIndex::Multivalued(multivalued_index) = column.column_index() else {
+        // In the other indexes, all of the non-null rows have a value.
+        return true;
+    };
+    alive_bitset
+        .iter()
+        .any(|alive_docid| !multivalued_index.range(alive_docid).is_empty())
 }
 
 /// Groups the columns of the columnar readers by column name and type category.
@@ -605,6 +660,12 @@ fn coerce_columns(
 
 fn coerce_column(column_type: ColumnType, column: DynamicColumn) -> io::Result<DynamicColumn> {
     if let Some(numerical_type) = column_type.numerical_type() {
+        if column.is_numerical() && column.num_values() == 0u32 {
+            return Ok(retype_numerical_column_without_values(
+                numerical_type,
+                column.into_column_index(),
+            ));
+        }
         column
             .coerce_numerical(numerical_type)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, ""))
@@ -619,6 +680,29 @@ fn coerce_column(column_type: ColumnType, column: DynamicColumn) -> io::Result<D
             ));
         }
         Ok(column)
+    }
+}
+
+/// Returns a numerical column without any value.
+///
+/// A column whose rows are all null or empty arrays can be coerced to any numerical type.
+fn retype_numerical_column_without_values(
+    numerical_type: NumericalType,
+    index: ColumnIndex,
+) -> DynamicColumn {
+    match numerical_type {
+        NumericalType::I64 => DynamicColumn::I64(Column {
+            index,
+            values: Arc::new(EmptyColumnValues),
+        }),
+        NumericalType::U64 => DynamicColumn::U64(Column {
+            index,
+            values: Arc::new(EmptyColumnValues),
+        }),
+        NumericalType::F64 => DynamicColumn::F64(Column {
+            index,
+            values: Arc::new(EmptyColumnValues),
+        }),
     }
 }
 

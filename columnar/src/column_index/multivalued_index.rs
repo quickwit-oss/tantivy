@@ -146,6 +146,9 @@ impl MultiValueIndexV1 {
 #[derive(Clone)]
 /// Index to resolve value range for given doc_id.
 /// Starts at 0.
+///
+/// `optional_index` contains the documents that are not null. A document that is an empty array is
+/// not null, but its range of values is empty.
 pub struct MultiValueIndexV2 {
     pub optional_index: OptionalIndex,
     pub start_index_column: Arc<dyn crate::ColumnValues<RowId>>,
@@ -205,12 +208,34 @@ impl MultiValueIndex {
         }
     }
 
+    /// Returns the values range of the given document, or `None` if the document is null.
+    ///
+    /// An empty array is returned as an empty range. `MultiValueIndexV1` does not store the
+    /// difference between the two: a document without any value is then considered null.
+    #[inline]
+    pub(crate) fn range_opt(&self, doc_id: DocId) -> Option<Range<RowId>> {
+        match self {
+            MultiValueIndex::MultiValueIndexV1(idx) => {
+                Some(idx.range(doc_id)).filter(|range| !range.is_empty())
+            }
+            MultiValueIndex::MultiValueIndexV2(idx) => idx.range_opt(doc_id),
+        }
+    }
+
     /// Returns the number of documents in the index.
     #[inline]
     pub fn num_docs(&self) -> u32 {
         match self {
             MultiValueIndex::MultiValueIndexV1(idx) => idx.start_index_column.num_vals() - 1,
             MultiValueIndex::MultiValueIndexV2(idx) => idx.optional_index.num_docs(),
+        }
+    }
+
+    /// Returns the number of documents that are not null, empty arrays included.
+    pub(crate) fn num_non_null_docs(&self) -> u32 {
+        match self {
+            MultiValueIndex::MultiValueIndexV1(_) => self.iter_non_null_docs().count() as u32,
+            MultiValueIndex::MultiValueIndexV2(idx) => idx.optional_index.num_non_nulls(),
         }
     }
 
@@ -226,7 +251,14 @@ impl MultiValueIndex {
             MultiValueIndex::MultiValueIndexV1(idx) => {
                 (target..idx.num_docs()).find(|&doc| !idx.range(doc).is_empty())
             }
-            MultiValueIndex::MultiValueIndexV2(idx) => idx.optional_index.next_non_null_doc(target),
+            MultiValueIndex::MultiValueIndexV2(idx) => {
+                // The optional index also contains the empty arrays.
+                let mut doc = idx.optional_index.next_non_null_doc(target)?;
+                while idx.range(doc).is_empty() {
+                    doc = idx.optional_index.next_non_null_doc(doc + 1)?;
+                }
+                Some(doc)
+            }
         }
     }
 
@@ -250,7 +282,19 @@ impl MultiValueIndex {
                 }))
             }
             MultiValueIndex::MultiValueIndexV2(idx) => {
-                Box::new(idx.optional_index.iter_non_null_docs())
+                // The optional index also contains the empty arrays.
+                let mut start_offsets = idx.start_index_column.iter();
+                let mut start = start_offsets.next().unwrap_or(0u32);
+                Box::new(
+                    idx.optional_index
+                        .iter_non_null_docs()
+                        .zip(start_offsets)
+                        .filter_map(move |(doc, end)| {
+                            let has_value = end > start;
+                            start = end;
+                            has_value.then_some(doc)
+                        }),
+                )
             }
         }
     }
@@ -282,11 +326,15 @@ impl MultiValueIndexV2 {
     /// the given document are `start..end`.
     #[inline]
     pub(crate) fn range(&self, doc_id: DocId) -> Range<RowId> {
-        let Some(rank) = self.optional_index.rank_if_exists(doc_id) else {
-            return 0..0;
-        };
+        self.range_opt(doc_id).unwrap_or(0..0)
+    }
+
+    /// Returns `None` if the document is null, and an empty range if it is an empty array.
+    #[inline]
+    pub(crate) fn range_opt(&self, doc_id: DocId) -> Option<Range<RowId>> {
+        let rank = self.optional_index.rank_if_exists(doc_id)?;
         let (start, end) = self.start_index_column.get_pair(rank);
-        start..end
+        Some(start..end)
     }
 
     /// Returns the number of documents in the index.
@@ -313,7 +361,7 @@ impl MultiValueIndexV2 {
         let mut cur_pos_in_idx = self.optional_index.rank(docid_start);
         let mut last_doc = None;
 
-        assert!(cur_pos_in_idx <= ranks[0]);
+        assert!(self.start_index_column.get_val(cur_pos_in_idx) <= ranks[0]);
 
         let mut write_doc_pos = 0;
         for i in 0..ranks.len() {

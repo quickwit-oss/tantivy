@@ -1,7 +1,7 @@
 use std::iter;
 
 use crate::column_index::{
-    SerializableColumnIndex, SerializableMultivalueIndex, SerializableOptionalIndex, Set,
+    SerializableColumnIndex, SerializableMultivalueIndex, SerializableOptionalIndex,
 };
 use crate::iterable::Iterable;
 use crate::{Cardinality, ColumnIndex, RowId, ShuffleMergeOrder};
@@ -67,11 +67,9 @@ impl Iterable<u32> for ShuffledIndex<'_> {
                 .filter_map(|(new_row_id, old_row_addr)| {
                     let column_index = &self.column_indexes[old_row_addr.segment_ord as usize];
                     let row_id = new_row_id as u32;
-                    if column_index.has_value(old_row_addr.row_id) {
-                        Some(row_id)
-                    } else {
-                        None
-                    }
+                    column_index
+                        .value_row_ids_opt(old_row_addr.row_id)
+                        .map(|_| row_id)
                 }),
         )
     }
@@ -92,39 +90,30 @@ struct ShuffledMultivaluedIndex<'a> {
     merge_order: &'a ShuffleMergeOrder,
 }
 
+/// Iterates over the number of values of the rows that are not null.
 fn iter_num_values<'a>(
     column_indexes: &'a [ColumnIndex],
     merge_order: &'a ShuffleMergeOrder,
 ) -> impl Iterator<Item = u32> + 'a {
-    merge_order.iter_new_to_old_row_addrs().map(|row_addr| {
-        let column_index = &column_indexes[row_addr.segment_ord as usize];
-        match column_index {
-            ColumnIndex::Empty { .. } => 0u32,
-            ColumnIndex::Full => 1,
-            ColumnIndex::Optional(optional_index) => {
-                u32::from(optional_index.contains(row_addr.row_id))
-            }
-            ColumnIndex::Multivalued(multivalued_index) => {
-                multivalued_index.range(row_addr.row_id).len() as u32
-            }
-        }
-    })
+    merge_order
+        .iter_new_to_old_row_addrs()
+        .filter_map(|row_addr| {
+            let column_index = &column_indexes[row_addr.segment_ord as usize];
+            let value_row_ids = column_index.value_row_ids_opt(row_addr.row_id)?;
+            Some(value_row_ids.len() as u32)
+        })
 }
 
-/// Transforms an iterator containing the number of vals per row (with `num_rows` elements)
+/// Transforms an iterator containing the number of vals per non-null row (with `num_rows` elements)
 /// into a `start_offset` iterator starting at 0 and (with `num_rows + 1` element)
 ///
-/// This will filter values with 0 values as these are covered by the optional index in the
-/// multivalue index.
+/// Null rows are covered by the optional index in the multivalue index, and should not be part of
+/// `num_vals`. A row with 0 values is an empty array.
 fn integrate_num_vals(num_vals: impl Iterator<Item = u32>) -> impl Iterator<Item = RowId> {
-    iter::once(0u32).chain(
-        num_vals
-            .filter(|num_vals| *num_vals != 0)
-            .scan(0, |state, num_vals| {
-                *state += num_vals;
-                Some(*state)
-            }),
-    )
+    iter::once(0u32).chain(num_vals.scan(0, |state, num_vals| {
+        *state += num_vals;
+        Some(*state)
+    }))
 }
 
 impl Iterable<u32> for ShuffledMultivaluedIndex<'_> {
@@ -152,7 +141,7 @@ mod tests {
 
     #[test]
     fn test_integrate_num_vals_several() {
-        assert!(integrate_num_vals([3, 0, 10, 20].into_iter()).eq([0, 3, 13, 33].into_iter()));
+        assert!(integrate_num_vals([3, 0, 10, 20].into_iter()).eq([0, 3, 3, 13, 33].into_iter()));
     }
 
     #[test]

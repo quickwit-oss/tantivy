@@ -11,7 +11,7 @@ mod tests {
     use crate::postings::Postings;
     use crate::query::QueryParser;
     use crate::schema::{
-        self, BytesOptions, Facet, FacetOptions, IndexRecordOption, NumericOptions,
+        self, BytesOptions, Facet, FacetOptions, IndexRecordOption, NumericOptions, OwnedValue,
         TextFieldIndexing, TextOptions, Value, FAST, INDEXED, STRING,
     };
     use crate::{
@@ -922,6 +922,71 @@ mod tests {
             let mut expected: Vec<Option<u64>> = segments.into_iter().flatten().collect();
             expected.sort_by(|left, right| compare_option_values(left, right, order));
             prop_assert_eq!(values, expected);
+        }
+    }
+
+    // Nulls and empty arrays both have no value, and are sorted together. In a multivalued column,
+    // they should prevent the segments from being stacked, like nulls do in an optional column.
+    #[test]
+    fn test_merge_sorted_index_u64_empty_arrays_and_nulls() {
+        for order in [Order::Asc, Order::Desc] {
+            let mut schema_builder = schema::Schema::builder();
+            let int_field = schema_builder.add_u64_field("intval", FAST);
+            let index = Index::builder()
+                .schema(schema_builder.build())
+                .settings(IndexSettings {
+                    sort_by_field: Some(IndexSortByField {
+                        field: "intval".to_string(),
+                        order,
+                    }),
+                    ..Default::default()
+                })
+                .create_in_ram()
+                .unwrap();
+            let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+            index_writer.set_merge_policy(Box::new(NoMergePolicy));
+            // The range of values of the segments are disjunct.
+            for start in [10u64, 20u64] {
+                index_writer.add_document(TantivyDocument::new()).unwrap();
+                let mut empty_array_doc = TantivyDocument::new();
+                empty_array_doc.add_field_value(int_field, &OwnedValue::Array(Vec::new()));
+                index_writer.add_document(empty_array_doc).unwrap();
+                for val in [start, start + 1] {
+                    index_writer.add_document(doc!(int_field => val)).unwrap();
+                }
+                index_writer.commit().unwrap();
+            }
+            let segment_ids = index.searchable_segment_ids().unwrap();
+            index_writer.merge(&segment_ids).wait().unwrap();
+
+            let mut expected = vec![
+                None,
+                None,
+                None,
+                None,
+                Some(10),
+                Some(11),
+                Some(20),
+                Some(21),
+            ];
+            if order.is_desc() {
+                expected.reverse();
+            }
+            assert_eq!(collect_u64_values(&index), expected);
+            let searcher = index.reader().unwrap().searcher();
+            let column = searcher
+                .segment_reader(0)
+                .fast_fields()
+                .u64("intval")
+                .unwrap();
+            let num_empty_arrays = (0..8)
+                .filter(|doc| {
+                    column
+                        .values_for_doc_opt(*doc)
+                        .is_some_and(|mut vals| vals.next().is_none())
+                })
+                .count();
+            assert_eq!(num_empty_arrays, 2);
         }
     }
 

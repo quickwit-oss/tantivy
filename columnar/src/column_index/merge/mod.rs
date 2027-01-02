@@ -26,10 +26,13 @@ fn detect_cardinality_single_column_index(
     }
     let mut cardinality_so_far = Cardinality::Full;
     for doc_id in alive_bitset.iter() {
-        let num_values = column_index.value_row_ids(doc_id).len();
-        let row_cardinality = match num_values {
-            0 => Cardinality::Optional,
-            1 => Cardinality::Full,
+        let num_values_opt = column_index
+            .value_row_ids_opt(doc_id)
+            .map(|value_row_ids| value_row_ids.len());
+        let row_cardinality = match num_values_opt {
+            None => Cardinality::Optional,
+            Some(1) => Cardinality::Full,
+            // Empty arrays require a multivalued index too.
             _ => Cardinality::Multivalued,
         };
         cardinality_so_far = cardinality_so_far.max(row_cardinality);
